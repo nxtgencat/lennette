@@ -570,6 +570,7 @@ pub struct Daemon {
     startup_notice: Mutex<Option<String>>,
     /// Serializes rolling-notes chunking and recap generation (no duplicate chunks).
     notes: tokio::sync::Mutex<()>,
+    exporting: tokio::sync::Mutex<()>,
     /// Serialises calendar lookups so an older `gog` result never overwrites a newer one.
     calendar_gate: tokio::sync::Mutex<()>,
     voice: VoiceCheck,
@@ -1384,6 +1385,7 @@ impl Daemon {
             locked: Mutex::new(Vec::new()),
             startup_notice: Mutex::new(startup_notice),
             notes: tokio::sync::Mutex::new(()),
+            exporting: tokio::sync::Mutex::new(()),
             calendar_gate: tokio::sync::Mutex::new(()),
             voice: {
                 let v = VoiceCheck::default();
@@ -4352,6 +4354,7 @@ impl Daemon {
 
     async fn delete_screenshot(&self, id: i64) -> Result<Value, String> {
         let _serial = self.notes.lock().await;
+        let exporting = self.exporting.lock().await;
         let db_path = self.db_path.clone();
         let (meeting, exported, mut export_error) = tokio::task::spawn_blocking(move || {
             let db = Database::open(&db_path).map_err(|e| e.to_string())?;
@@ -4378,6 +4381,7 @@ impl Daemon {
         })
         .await
         .map_err(|e| e.to_string())??;
+        drop(exporting);
         if let Some(folder) = exported {
             let (auto_export, root) = {
                 let g = self.inner.lock();
@@ -4420,6 +4424,7 @@ impl Daemon {
     }
 
     async fn export_meeting(&self, meeting: &str) -> Result<PathBuf, String> {
+        let _exporting = self.exporting.lock().await;
         let (root, db_path) = {
             let g = self.inner.lock();
             let root = g.settings.export_folder.trim();
@@ -4475,7 +4480,7 @@ impl Daemon {
                 Vec::new()
             };
             let summary = match meetings::recap(c, &id).map_err(|e| e.to_string())? {
-                Some(r) if r.status == "ready" => r.content,
+                Some(r) if r.has_content() => r.content,
                 _ => meetings::chunks(c, &id)
                     .map_err(|e| e.to_string())?
                     .into_iter()
@@ -4606,35 +4611,43 @@ impl Daemon {
                 }
             }
         };
-        let Some(config) = config else {
-            if local {
-                self.error(no_model(true));
-            }
-            finalize().await;
-            return;
-        };
         if !regenerate
             && !named
             && !body.trim().is_empty()
-            && let Some(title) =
-                titling::request_title(&engine::http_client(), &config, &body).await
+            && let Some(config) = &config
+            && let Some(title) = titling::request_title(&engine::http_client(), config, &body).await
         {
             let title = neutral_title(title, interview, &said);
             let g = self.inner.lock();
             let _ = meetings::rename(g.db.connection(), meeting, &title);
         }
-        if regenerate
-            && let Err(error) =
-                recap::refresh_chunks(&self.db_path, meeting, &config, &language).await
-        {
-            self.error(format!("Could not refresh the meeting notes: {error}"));
-            return;
-        }
-        match recap::generate(&self.db_path, meeting, Some(config), &language, !regenerate).await {
-            Ok(()) => {
-                self.emit("notes.updated", json!({"meeting": meeting}));
-            }
-            Err(error) => self.error(format!("Could not write the meeting notes: {error}")),
+        let missing_local = local && config.is_none();
+        let result = recap::generate_attempt(
+            &self.db_path,
+            meeting,
+            config,
+            &language,
+            regenerate,
+            !regenerate,
+            |status| {
+                if status == "ready" {
+                    Self::refresh_restored_source(&mut self.inner.lock(), meeting);
+                }
+                let event = if status == "pending" {
+                    "notes.attempt_started"
+                } else {
+                    "notes.updated"
+                };
+                self.emit(event, json!({"meeting": meeting, "status": status}));
+            },
+        )
+        .await;
+        if let Err(error) = result {
+            self.error(if missing_local {
+                no_model(true)
+            } else {
+                format!("Could not write the meeting notes: {error}")
+            });
         }
         finalize().await;
     }
@@ -5057,7 +5070,7 @@ impl Daemon {
         };
         let recap = meetings::recap(c, &id)
             .map_err(|e| e.to_string())?
-            .filter(|r| r.status == "ready")
+            .filter(meetings::Recap::has_content)
             .map_or_else(String::new, |r| r.content.chars().take(3000).collect());
         Ok(
             json!({"meeting": id, "title": title, "started_at": started_at, "recap": recap, "items": open}),
@@ -5170,9 +5183,8 @@ impl Daemon {
             .ok_or("This session no longer exists.")?;
         // Keep the recap plus beginning and recent speech as bounded background.
         let recap = meetings::recap(c, id)
-            .ok()
-            .flatten()
-            .filter(|r| r.status == "ready")
+            .map_err(|e| e.to_string())?
+            .filter(meetings::Recap::has_content)
             .map(|r| r.content)
             .unwrap_or_default();
         let mut text = format!(
@@ -5189,6 +5201,21 @@ impl Daemon {
             format!("Restored meeting: {}", record.title),
             text,
         ))
+    }
+
+    fn refresh_restored_source(g: &mut Inner, id: &str) {
+        if g.resume_meeting.as_deref() != Some(id) {
+            return;
+        }
+        let source_id = format!("restored-meeting:{id}");
+        if let Some(index) = g.sources.iter().position(|s| s.id == source_id) {
+            match Self::restored_source(g.db.connection(), id, &g.speaker_names) {
+                Ok(source) => g.sources[index] = source,
+                Err(error) => {
+                    tracing::warn!(%error, "could not refresh the restored meeting source")
+                }
+            }
+        }
     }
 
     fn restore_chat(&self, g: &mut Inner, id: &str) -> Result<(), String> {
@@ -6193,11 +6220,14 @@ impl Daemon {
                 "Stop the recording and wait for the notes before deleting this interview.".into(),
             );
         }
-        // An in-flight notes run holds this lock and would write notes_fts after the delete.
+        // Let in-flight notes and exports finish before deleting the interview.
         let Ok(_serial) = self.notes.try_lock() else {
             return Err(
                 "Notes are still being written for this interview. Try again shortly.".into(),
             );
+        };
+        let Ok(_exporting) = self.exporting.try_lock() else {
+            return Err("A meeting is being exported. Try again shortly.".into());
         };
         candidates::delete_all(g.db.connection(), id).map_err(|e| e.to_string())?;
         // The session may hold the interview's sources and chat (or its question bank in prompts).
@@ -6288,11 +6318,11 @@ impl Daemon {
                 timeline.push(json!({"t0": 0.0, "t1": t1, "body": "", "line": line}));
             }
         }
-        let ready = meetings::recap(c, meeting)
-            .map_err(|e| e.to_string())?
-            .filter(|r| r.status == "ready");
-        let (text, written_at) = match ready {
-            Some(r) => (r.content, Some(r.read_at.unwrap_or(r.updated_at))),
+        let recap = meetings::recap(c, meeting).map_err(|e| e.to_string())?;
+        let saved = recap.as_ref().filter(|r| r.has_content());
+        let unknown_coverage = saved.is_some_and(|r| r.read_at.is_none());
+        let (text, written_at) = match saved {
+            Some(r) => (r.content.clone(), r.read_at.clone()),
             // No recap yet: show the rolling notes written so far.
             None => {
                 let written_at = chunks.last().map(|chunk| {
@@ -6310,11 +6340,13 @@ impl Daemon {
             }
         };
         let changed_at = meetings::changed_at(c, meeting).map_err(|e| e.to_string())?;
-        // Also stale when a correction landed after the chunk covering it was read: that catches
-        // an edit made while Regenerate re-summarised other chunks (the recap's own read time is later).
-        let stale = matches!((changed_at, written_at), (Some(r), Some(w)) if r >= w)
+        // A recap can still include an older chunk that predates a line edit.
+        let stale = unknown_coverage
+            || matches!((changed_at, written_at), (Some(r), Some(w)) if r >= w)
             || meetings::edited_after_chunk(c, meeting).map_err(|e| e.to_string())?;
-        Ok(json!({"text": text, "stale": stale, "chunks": timeline}))
+        Ok(json!({"text": text, "stale": stale, "chunks": timeline,
+            "status": recap.as_ref().map(|r| r.status.as_str()),
+            "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}))
     }
 
     fn bookmark_set(&self, args: protocol::BookmarkSet) -> Result<Value, String> {
@@ -6366,19 +6398,7 @@ impl Daemon {
         {
             entry.text.clone_from(&edited.text);
         }
-        if g.resume_meeting.as_deref() == Some(&edited.meeting_id) {
-            let source_id = format!("restored-meeting:{}", edited.meeting_id);
-            if let Some(index) = g.sources.iter().position(|s| s.id == source_id) {
-                // The edit is already saved: a failed rebuild keeps the old source, never the event.
-                match Self::restored_source(g.db.connection(), &edited.meeting_id, &g.speaker_names)
-                {
-                    Ok(source) => g.sources[index] = source,
-                    Err(error) => {
-                        tracing::warn!(%error, "could not refresh the restored meeting source")
-                    }
-                }
-            }
-        }
+        Self::refresh_restored_source(&mut g, &edited.meeting_id);
         self.emit(
             "transcript.edited",
             json!({"id": args.id, "text": edited.text, "edited": true, "heard": edited.heard}),
@@ -7123,9 +7143,6 @@ impl Daemon {
             }
             "meetings.export" => {
                 let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
-                let Ok(_serial) = self.notes.try_lock() else {
-                    return Err("The notes are being written; try again in a moment.".into());
-                };
                 let path = self.export_meeting(&meeting).await?;
                 Ok(json!({"path": path}))
             }
@@ -9383,10 +9400,7 @@ mod command_tests {
         let result = d
             .handle("meetings.export", json!({"meeting": "x"}), None)
             .await;
-        assert_eq!(
-            result.unwrap_err(),
-            "The notes are being written; try again in a moment."
-        );
+        assert_eq!(result.unwrap_err(), "Choose an export folder first.");
         let result = d
             .handle(
                 "settings.set",
@@ -11168,7 +11182,8 @@ mod command_tests {
             let c = g.db.connection();
             let mk = |t: &str| meetings::start(c, t, "", "en", None, Default::default()).unwrap();
             let (a, b, hid) = (mk("Alpha"), mk("Beta"), mk("Ada"));
-            meetings::index_notes(c, &a, "ship the zebra release").unwrap();
+            let cutoff = meetings::begin_recap(c, &a).unwrap();
+            meetings::finish_recap(c, &a, Ok(("ship the zebra release", &cutoff))).unwrap();
             meetings::add_line(c, &b, "me", None, "the quokka plan", 0.0, 1.0).unwrap();
             meetings::add_line(c, &hid, "me", None, "secret quokka", 0.0, 1.0).unwrap();
             let cand = candidates::create(c, "Ada").unwrap();
@@ -11660,6 +11675,15 @@ mod command_tests {
         };
         assert!(before.iter().all(|i| i.draft));
         d.finish_meeting_artifacts(&meeting, false, true).await;
+        let notes = d.notes_get(&meeting).unwrap();
+        assert_eq!(notes["status"], "failed");
+        assert_eq!(notes["text"], "");
+        assert!(
+            notes["error"]
+                .as_str()
+                .unwrap()
+                .contains("configured AI provider")
+        );
         let g = d.inner.lock();
         // Nothing merged or rewritten: only `draft` is cleared, so the items carry over.
         let after = items::list(g.db.connection(), items::Scope::Meeting(&meeting), None).unwrap();
@@ -12129,8 +12153,8 @@ mod command_tests {
             let g = d.inner.lock();
             let c = g.db.connection();
             let m_recap = meetings::start(c, "Recap", "", "en", None, Default::default()).unwrap();
-            meetings::begin_recap(c, &m_recap).unwrap();
-            meetings::finish_recap(c, &m_recap, Ok("recap body")).unwrap();
+            let cutoff = meetings::begin_recap(c, &m_recap).unwrap();
+            meetings::finish_recap(c, &m_recap, Ok(("recap body", &cutoff))).unwrap();
 
             let m_chunk = meetings::start(c, "Chunk", "", "en", None, Default::default()).unwrap();
             meetings::add_chunk(
@@ -12319,6 +12343,10 @@ mod command_tests {
             let c = g.db.connection();
             let meeting = meetings::start(c, "Test", "", "en", None, Default::default()).unwrap();
             meetings::add_line(c, &meeting, "them", None, "heard words", 0.0, 1.0).unwrap();
+            let cutoff = meetings::begin_recap(c, &meeting).unwrap();
+            meetings::finish_recap(c, &meeting, Ok(("Last good recap", &cutoff))).unwrap();
+            meetings::begin_recap(c, &meeting).unwrap();
+            meetings::finish_recap(c, &meeting, Err("provider failed")).unwrap();
             meeting
         };
         let mut events = d.subscribe();
@@ -12348,14 +12376,13 @@ mod command_tests {
         {
             let g = d.inner.lock();
             assert_eq!(g.transcript[0].text, "corrected words");
-            assert!(
-                g.sources
-                    .iter()
-                    .find(|s| s.id == format!("restored-meeting:{meeting}"))
-                    .unwrap()
-                    .text
-                    .contains("Them: corrected words")
-            );
+            let source = g
+                .sources
+                .iter()
+                .find(|s| s.id == format!("restored-meeting:{meeting}"))
+                .unwrap();
+            assert!(source.text.contains("Them: corrected words"));
+            assert!(source.text.contains("Last good recap"));
             let (_, _, cited) = d.cite_window(&g, None);
             assert!(cited.contains("Them: corrected words"));
         }

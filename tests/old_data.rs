@@ -181,8 +181,13 @@ fn data_written_before_the_rewrite_reads_back() {
     let recap = meetings::recap(c, &meeting.id).unwrap().unwrap();
     assert!(recap.content.contains("ship the walrus release"));
     assert_eq!(meetings::search(c, "walrus", 10).unwrap().len(), 1);
-    // Only in the notes index, so this goes through notes_fts.
-    assert_eq!(meetings::search(c, "okapi", 10).unwrap().len(), 1);
+    assert_eq!(
+        meetings::search(c, "ship the walrus release", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(meetings::search(c, "okapi", 10).unwrap().is_empty());
 
     let conversation = &conversations::list(c, 10).unwrap()[0];
     assert_eq!(conversation.title, "Fixture chat");
@@ -247,8 +252,12 @@ fn data_written_before_the_rewrite_reads_back() {
         6.0,
     )
     .unwrap();
-    meetings::index_notes(c, &meeting.id, "narwhal follow-up").unwrap();
-    assert_eq!(meetings::search(c, "narwhal", 10).unwrap().len(), 1);
+    let cutoff = meetings::begin_recap(c, &meeting.id).unwrap();
+    meetings::finish_recap(c, &meeting.id, Ok(("narwhal follow-up", &cutoff))).unwrap();
+    assert_eq!(
+        meetings::search(c, "narwhal follow-up", 10).unwrap().len(),
+        1
+    );
 }
 
 #[test]
@@ -270,9 +279,19 @@ fn write_fixture() {
     meetings::add_line(c, &id, "me", None, "What ships next?", 0.0, 2.0).unwrap();
     meetings::add_line(c, &id, "them", Some(1), "The walrus release.", 2.0, 4.0).unwrap();
     meetings::finish(c, &id, 90).unwrap();
-    meetings::begin_recap(c, &id).unwrap();
-    meetings::finish_recap(c, &id, Ok("We agreed to ship the walrus release.")).unwrap();
-    meetings::index_notes(c, &id, "Decision: the okapi plan.").unwrap();
+    let cutoff = meetings::begin_recap(c, &id).unwrap();
+    meetings::finish_recap(
+        c,
+        &id,
+        Ok(("We agreed to ship the walrus release.", &cutoff)),
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE notes_fts SET body='Decision: the okapi plan.' WHERE meeting_id=?1",
+        [&id],
+    )
+    .unwrap();
+    c.execute_batch("PRAGMA user_version=1").unwrap();
 
     let chat = conversations::create(c, "Fixture chat", 1_700_000_000).unwrap();
     conversations::append_message(c, &chat, "user", "What is due?", 1_700_000_001).unwrap();
