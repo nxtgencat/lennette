@@ -54,9 +54,10 @@ Item {
             property string actionName: ""
             property string then: ""
             property double key: 0
+            property double handoff: 0
             property string meeting: ""
             stdout: StdioCollector {
-                onStreamFinished: if (String(text).trim() === p.actionName) root.act(p.then, p.key, p.meeting)
+                onStreamFinished: if (String(text).trim() === p.actionName) root.act(p.then, p.key, p.meeting, p.handoff)
             }
             onExited: p.destroy()
         }
@@ -80,9 +81,10 @@ Item {
 
     // An old notification must not act on a later call: Take needs the offered call still on, Stop must not hit a newer call's notes.
     // Keep carries the daemon's gen, so a stale answer is refused there.
-    function act(what, key, meeting) {
+    function act(what, key, meeting, handoff) {
         if (what === "start") {
-            if (calls.call === "call" && (calls.since || 1) === key) root.startNotes(true, calls.title);
+            if (calls.call === "call" && (calls.since || 1) === key && !client.recording && client.state.handoff_pending !== true && handoff === root.handledHandoff)
+                root.startNotes(true, calls.title);
         } else if (what === "stop") {
             if (!(calls.call === "call" && (calls.since || 1) !== key) && client.recording && root.recId() === meeting)
                 client.send("record.stop", { reason: "notification" });
@@ -94,7 +96,7 @@ Item {
         }
     }
 
-    function offer(body, action, label, key, meeting, timeoutMs) {
+    function offer(body, action, label, key, meeting, timeoutMs, handoff) {
         var command = ["notify-send", "-a", "nixarchy-meetingai", "-A", action + "=" + label];
         if (action !== "no" && action !== "keep") command.push("-A", "no=Not now");
         if (timeoutMs !== undefined) command.push("-t", String(timeoutMs));
@@ -104,6 +106,7 @@ Item {
             running: true,
             actionName: action,
             key: key,
+            handoff: handoff === undefined ? root.handledHandoff : handoff,
             meeting: meeting || "",
             then: action === "take" ? "start" : action === "chipstop" ? "chipstop" : action
         });
@@ -175,6 +178,7 @@ Item {
         target: "meetingai"
         function offer(): string {
             calls.reloadNow();   // an IPC may beat the file watcher
+            root.checkHandoff();
             return root.react();
         }
         function show(): string {

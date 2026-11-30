@@ -30,8 +30,26 @@ BarWidget {
 
     Client { id: client }
     readonly property var calls: client.calls
+    property double handoffGen: 0
+    property bool stateSeen: false
     readonly property bool busy: client.recording || root.finishing
-    readonly property bool offering: client.connected && calls.call === "call" && !root.busy && CallOffer.dismissed !== (calls.since || 1)
+    readonly property bool offering: client.connected && calls.call === "call" && !root.busy && client.state.handoff_pending !== true && CallOffer.dismissed !== (calls.since || 1)
+
+    Connections {
+        target: client
+        function onStateChanged() {
+            var h = client.state.handoff;
+            if (!root.stateSeen) {
+                root.stateSeen = true;
+                if (typeof h === "number") root.handoffGen = h;
+                return;
+            }
+            if (typeof h === "number" && h !== root.handoffGen) {
+                root.handoffGen = h;
+                CallOffer.dismissed = -1;
+            }
+        }
+    }
     readonly property string callGlyph: {
         var a = calls.app.toLowerCase();
         return a.indexOf("discord") >= 0 || a.indexOf("vesktop") >= 0 ? "\u{F066F}" : a.indexOf("slack") >= 0 ? "\u{F04B1}" : a.indexOf("skype") >= 0 ? "\u{F036F}" : "\u{F0567}";

@@ -12,6 +12,7 @@ pub struct CallReading {
     pub window_class: String,
     pub showing: bool,
     pub window_seq: u64,
+    pub call_identity: Option<String>,
 }
 
 impl Default for CallReading {
@@ -27,6 +28,7 @@ impl Default for CallReading {
             window_class: String::new(),
             showing: false,
             window_seq: 0,
+            call_identity: None,
         }
     }
 }
@@ -99,6 +101,23 @@ pub fn parse(bytes: &[u8], now: i64, probe: impl Fn(u32) -> bool) -> CallReading
         .get("callWindowSeq")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    if reading.schema >= 2
+        && pid > 0
+        && reading.call == "call"
+        && matches!(reading.by.as_str(), "native" | "webapp" | "title")
+    {
+        reading.call_identity = raw
+            .get("callIdentity")
+            .and_then(Value::as_str)
+            .filter(|identity| {
+                !identity.is_empty()
+                    && identity.len() <= 128
+                    && identity
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+            .map(str::to_owned);
+    }
     reading
 }
 
@@ -107,6 +126,42 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn only_a_live_confirmed_detector_can_supply_an_opaque_identity() {
+        let state = serde_json::json!({
+            "schema": 2, "pid": 8, "call": "call", "callBy": "native", "callIdentity": "session_A"
+        });
+        let bytes = state.to_string();
+        assert_eq!(
+            parse(bytes.as_bytes(), NOW, |_| true)
+                .call_identity
+                .as_deref(),
+            Some("session_A")
+        );
+        assert!(
+            parse(bytes.as_bytes(), NOW, |_| false)
+                .call_identity
+                .is_none()
+        );
+        for (key, invalid) in [
+            ("schema", serde_json::json!(1)),
+            ("pid", serde_json::json!(0)),
+            ("call", serde_json::json!("maybe")),
+            ("callBy", serde_json::json!("fallback")),
+            ("callIdentity", serde_json::json!("https://example.invalid")),
+            ("callIdentity", serde_json::json!("a".repeat(129))),
+        ] {
+            let mut state = state.clone();
+            state[key] = invalid;
+            assert!(
+                parse(state.to_string().as_bytes(), NOW, |_| true)
+                    .call_identity
+                    .is_none(),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn callstate_schemas_and_fields() {

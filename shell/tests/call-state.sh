@@ -174,4 +174,22 @@ manualstop() { case $1 in base) wr "$(st call $$ "" "$cs")" ;; go) user record.s
 run manualstop "--live --auto --for-call" manualstop
 [ "$(starts manualstop)" = 0 ] || fail manualstop "a manual stop restarted the notes"
 
+# stale "Take notes" notification answered after a handoff with unchanged callSince must not start notes
+staletake() { case $1 in base) wr "$(st none $$ "" "$cs")" ;; go) wr "$(st call $$ "" "$cs")"; sleep 0.5; user record.start; newcall 500; sleep 3.5 ;; esac; }
+NOTIFY_ANSWER=take NOTIFY_DELAY=2.5 run staletake "" staletake
+[ "$(starts staletake)" = 1 ] || fail staletake "stale Take notes started a second recording after handoff"
+[ "$(grep -c -- '-A take=Take notes' "$work/staletake.notify")" = 2 ] || fail staletake "expected two Take notes offers across handoff"
+
+# interviewer mode across a handoff with unchanged callSince keeps consent manual (offers instead of auto-recording)
+ivhandoff() { case $1 in base) wr "$(st call $$ "" "$cs")" ;; go) newcall 1000; sleep 3 ;; esac; }
+run ivhandoff "--live --auto --for-call --interviewer" ivhandoff
+no_record ivhandoff
+grep -q -- '-A take=Take notes' "$work/ivhandoff.notify" || fail ivhandoff "no Take notes offer on handoff in interviewer mode"
+
+# consecutive handoffs with unchanged callSince each start once
+twohandoffs() { case $1 in base) wr "$(st call $$ "" "$cs")" ;; go) newcall 500; sleep 2; newcall 500; sleep 2.5 ;; esac; }
+run twohandoffs "--live --auto --for-call" twohandoffs
+[ "$(starts twohandoffs)" = 2 ] || fail twohandoffs "expected two accepted record.start across two handoffs, got $(starts twohandoffs)"
+! grep -q REFUSED "$work/twohandoffs.log" || fail twohandoffs "a start was tried while the old notes were being saved"
+
 echo "call-state ok"
