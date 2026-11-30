@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 107
 spec: spec/2026-11-30-107-recover-interrupted-meetings.md
 coders:
