@@ -21,8 +21,25 @@ Item {
     readonly property var cand: client.cand   // candidate.get of the shown candidate
     readonly property bool linked: root.cand !== null && !!root.cand.candidate.meeting_id
     readonly property string candId: root.cand !== null ? String(root.cand.candidate.id) : ""
+    property bool meetingProcessing: false
+    readonly property string meetingId: root.cand && root.cand.candidate.meeting_id ? String(root.cand.candidate.meeting_id) : ""
+    onMeetingIdChanged: {
+        root.meetingProcessing = false;
+        if (root.meetingId !== "") {
+            var m = root.meetingId;
+            root.client.send("notes.get", { meeting: m }, function(r) {
+                if (root.meetingId === m) root.meetingProcessing = !!(r.ok && r.data && r.data.processing === true);
+            });
+        }
+    }
+    Connections {
+        target: root.client
+        function onNotesProcessing(meeting, processing) {
+            if (root.meetingId !== "" && String(meeting) === root.meetingId) root.meetingProcessing = processing;
+        }
+    }
     // this candidate's interview is being recorded (or its notes written): it cannot be deleted under the recording
-    readonly property bool inUse: root.candId !== "" && root.client.currentCandidate === root.candId && (root.client.recording || root.client.state.finishing === true)
+    readonly property bool inUse: (root.candId !== "" && root.client.currentCandidate === root.candId && (root.client.recording || root.client.state.finishing === true)) || root.meetingProcessing
     property bool newOpen: false         // the inline "new candidate" name row
     property string attachKind: ""       // "cv" | "job": which document the open path row attaches
     property bool generating: false
@@ -322,7 +339,7 @@ Item {
                         width: parent.width
                         IconButton { objectName: "deleteCandidate"; ts: root.theme.ts; text: "Delete candidate…"; bordered: true; enabled: !root.inUse; opacity: enabled ? 1 : 0.5; tooltipText: "Remove this candidate and everything linked to them"; onClicked: root.askDelete() }
                     }
-                    Note { visible: root.inUse; width: parent.width; text: "This candidate is being recorded. Stop the recording to delete them." }
+                    Note { visible: root.inUse; width: parent.width; text: root.meetingProcessing && !(root.client.recording || root.client.state.finishing === true) ? "This candidate's notes are still processing. Wait for them to finish to delete this candidate." : "This candidate is being recorded. Stop the recording to delete them." }
                 }
             }
         }

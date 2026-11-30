@@ -47,4 +47,4 @@ Revert code without undoing additive ownership metadata. Removed plaintext files
 ## Deviations
 
 - The migration adds the export metadata through the existing database column-upgrade loop for both existing and fresh profiles.
-- The draft branch passed targeted Rust tests in a disposable guest. A focused shell MicroVM check covers both UI entry points. Guard integration with #109 and independent review of the final filesystem behavior remain open. Review found that ordinary re-export must keep its existing unedited notes filename and support configured roots with symlinked ancestors.
+- The draft branch passed targeted Rust tests in a disposable guest. A focused shell MicroVM check covers both UI entry points. The deletion reservation checks both rolling and final notes jobs from #109. Independent review of the final filesystem behavior remains open. Review found that ordinary re-export must keep its existing unedited notes filename and support configured roots with symlinked ancestors.

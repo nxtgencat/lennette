@@ -22,11 +22,21 @@ async fn fake_provider() -> String {
 
 /// Like [`fake_provider`], but the reply is computed from the request text.
 async fn fake_provider_with(reply: fn(&str) -> String) -> String {
+    provider_with(move |request| async move { reply(&request) }).await
+}
+
+async fn provider_with<F, R>(reply: F) -> String
+where
+    F: Fn(String) -> R + Send + Sync + 'static,
+    R: std::future::Future<Output = String> + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let reply = std::sync::Arc::new(reply);
     tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
+            let reply = reply.clone();
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 loop {
@@ -48,7 +58,7 @@ async fn fake_provider_with(reply: fn(&str) -> String) -> String {
                         break;
                     }
                 }
-                let content = reply(&String::from_utf8_lossy(&bytes));
+                let content = reply(String::from_utf8_lossy(&bytes).into_owned()).await;
                 let body = format!(
                     "data: {}\n\ndata: [DONE]\n",
                     json!({"choices": [{"delta": {"content": content}}]})
@@ -112,13 +122,41 @@ impl Client {
     }
 
     async fn event(&mut self, name: &str) -> Value {
+        self.event_where(|e| e["event"] == name).await
+    }
+
+    async fn event_where(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
         loop {
-            if let Some(i) = self.events.iter().position(|e| e["event"] == name) {
+            if let Some(i) = self.events.iter().position(&matches) {
                 return self.events.remove(i);
             }
             let value = self.line().await.expect("socket closed");
             self.events.push(value);
         }
+    }
+
+    async fn processing_done(&mut self, meeting: &str) {
+        self.event_where(|e| {
+            e["event"] == "notes.processing" && e["meeting"] == meeting && e["processing"] == false
+        })
+        .await;
+    }
+
+    async fn recording_id(&mut self) -> String {
+        let state = self.call("state.get", json!({})).await;
+        assert_eq!(state["data"]["recording"], true, "{state}");
+        state["data"]["meeting"].as_str().unwrap().to_owned()
+    }
+
+    async fn ok(&mut self, cmd: &str, args: Value) -> Value {
+        let response = self.call(cmd, args).await;
+        assert_eq!(response["ok"], true, "{response}");
+        response["data"].clone()
+    }
+
+    async fn set(&mut self, key: &str, value: &str) {
+        self.ok("settings.set", json!({"key": key, "value": value}))
+            .await;
     }
 }
 
@@ -280,8 +318,7 @@ async fn daemon_flow_scripted_session() {
     assert!(closed.is_ok(), "the daemon kept an oversize client open");
 
     assert_eq!(client.call("record.stop", json!({})).await["ok"], true);
-    // Finalization is under way: switching sessions is refused, and quit waits for it.
-    assert_eq!(client.call("session.new", json!({})).await["ok"], false);
+    // Quit waits for the final transcript and notes.
     assert_eq!(client.call("quit", json!({})).await["ok"], true);
     let notes = client.event("notes.updated").await;
     let meeting = notes["meeting"].as_str().unwrap().to_owned();
@@ -392,7 +429,7 @@ async fn team_series_carries_an_action_into_the_next_meeting() {
         .unwrap()
         .to_owned();
     assert_eq!(client.call("record.stop", json!({})).await["ok"], true);
-    client.event("notes.updated").await;
+    client.processing_done(&first).await;
     let listed = client.call("items.list", json!({"meeting": first})).await["data"].clone();
     let item = &listed[0];
     assert_eq!(
@@ -948,4 +985,354 @@ async fn a_slow_request_does_not_hold_up_the_next_one_on_the_socket() {
     }
     assert_eq!(order, ["stop", "slow"]);
     assert_eq!(client.call("quit", json!({})).await["ok"], true);
+}
+
+async fn handoff_daemon(
+    providers: &[(&str, &str)],
+) -> (
+    std::sync::Arc<Daemon>,
+    Client,
+    nixarchy_meetingai::db::Database,
+) {
+    let root = std::env::temp_dir().join(format!("nm-handoff-{}", uuid::Uuid::new_v4()));
+    let vault_dir = root.join("data");
+    let vault = Vault::open(&vault_dir).unwrap();
+    for &(id, url) in providers {
+        let mut credential = credentials::Credential::chat(id, SECRET);
+        credential.model = if id == "ollama-cloud" {
+            "gpt-oss:120b"
+        } else {
+            "mock"
+        }
+        .into();
+        credential.base_url = url.into();
+        credentials::save(&vault, &credential).unwrap();
+    }
+    let db_path = vault_dir.join("test.db");
+    let daemon = Daemon::new(Options {
+        db_path: db_path.clone(),
+        vault_dir,
+        capture: false,
+    })
+    .unwrap();
+    let socket = cli::socket_path_in(&root.join("run"));
+    let (server_socket, server_daemon) = (socket.clone(), daemon.clone());
+    tokio::spawn(async move { server::serve(&server_socket, server_daemon).await.unwrap() });
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut client = Client::connect(&socket).await;
+    client.set("auto_response", "off").await;
+    client.set("live_provider", "ollama").await;
+    (
+        daemon,
+        client,
+        nixarchy_meetingai::db::Database::open(&db_path).unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_keeps_capture_and_privacy_scoped_to_each_meeting() {
+    use nixarchy_meetingai::db::meetings;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::sync::{Semaphore, mpsc};
+
+    for local in [true, false] {
+        let gate = Arc::new(Semaphore::new(0));
+        let held = Arc::new(AtomicBool::new(false));
+        let (requests, mut observed) = mpsc::unbounded_channel();
+        let provider = |id: &'static str| {
+            let (gate, held, requests) = (gate.clone(), held.clone(), requests.clone());
+            provider_with(move |request| {
+                let (gate, held, requests) = (gate.clone(), held.clone(), requests.clone());
+                async move {
+                    let from_a = request.contains("Private handoff sample");
+                    let recap = request.contains("Recap this finished meeting");
+                    if !recap && !request.contains("Give this conversation a title") {
+                        return "Unrequested automatic reply.".into();
+                    }
+                    requests.send((id, request)).unwrap();
+                    if recap && from_a && !held.swap(true, Ordering::AcqRel) {
+                        gate.acquire().await.unwrap().forget();
+                        if !local {
+                            // An interview assessment would normally trigger a second provider request.
+                            return "I would hire her. 8/10.".into();
+                        }
+                    }
+                    "Saved recap.".into()
+                }
+            })
+        };
+        let (ollama, cloud) = tokio::join!(provider("ollama"), provider("ollama-cloud"));
+        let (daemon, mut client, db) =
+            handoff_daemon(&[("ollama", &ollama), ("ollama-cloud", &cloud)]).await;
+        client.set("chat_provider", "ollama-cloud").await;
+        client.set("speech_base_url", &ollama).await;
+        client.set("speech_model", "fixture").await;
+        client.set("speech_provider", "openai-compatible-stt").await;
+        let candidate = client
+            .ok("candidate.create", json!({"name": "Candidate A"}))
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        client
+            .ok(
+                "candidate.local_only",
+                json!({"id": candidate, "on": local}),
+            )
+            .await;
+        client
+            .ok("session.new", json!({"candidate": candidate}))
+            .await;
+        client
+            .ok("meeting.language.set", json!({"language": "pl"}))
+            .await;
+        client
+            .ok("record.start", json!({"consent": true, "title": "Named A"}))
+            .await;
+        let a = client.recording_id().await;
+        // The mic line avoids the interviewer's automatic probe.
+        daemon.inject_live(final_line(0, "Private handoff sample.", 0.0));
+        client.ok("record.stop", json!({})).await;
+        let (id, request) = tokio::time::timeout(Duration::from_secs(5), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, if local { "ollama" } else { "ollama-cloud" });
+        assert!(
+            request.contains("Private handoff sample") && request.contains("Polish"),
+            "{request}"
+        );
+        assert!(
+            meetings::get(db.connection(), &a)
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
+        let state = client.call("state.get", json!({})).await;
+        assert_eq!(state["data"]["finishing"], false);
+        assert_eq!(state["data"]["resume_blocked"], true);
+        assert_eq!(
+            client.ok("notes.get", json!({"meeting": a})).await["processing"],
+            true
+        );
+        assert_eq!(client.call("record.start", json!({})).await["ok"], false);
+        assert_eq!(
+            client.call("session.restore", json!({"id": a})).await["ok"],
+            false
+        );
+        assert_eq!(
+            client.call("session.delete", json!({"id": a})).await["ok"],
+            false
+        );
+
+        // B may start with cloud speech settings and without A's candidate or consent.
+        client.set("speech_provider", "deepgram-stt").await;
+        client
+            .ok("record.start", json!({"new": true, "title": "Named B"}))
+            .await;
+        let b = client.recording_id().await;
+        assert_ne!(a, b);
+        daemon.inject_live(final_line(1, "Ordinary handoff sample.", 0.0));
+        let lines = meetings::lines(db.connection(), &b).unwrap();
+        assert_eq!(
+            lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["Ordinary handoff sample."]
+        );
+        assert_eq!(
+            meetings::lines(db.connection(), &a).unwrap()[0].text,
+            "Private handoff sample."
+        );
+        assert_eq!(
+            client.ok("notes.get", json!({"meeting": a})).await["processing"],
+            true
+        );
+        if !local {
+            for on in [true, false] {
+                client
+                    .ok("candidate.local_only", json!({"id": candidate, "on": on}))
+                    .await;
+            }
+        }
+        gate.add_permits(1);
+        client.processing_done(&a).await;
+        if !local {
+            let error = client
+                .event_where(|e| e["event"] == "error" && e["meeting"] == a)
+                .await;
+            assert!(
+                error["message"].as_str().unwrap().contains("local-only"),
+                "{error}"
+            );
+        }
+        assert!(
+            observed.try_recv().is_err(),
+            "A made a second recap request"
+        );
+        assert_eq!(client.recording_id().await, b);
+        client.ok("record.stop", json!({})).await;
+        let (id, request) = tokio::time::timeout(Duration::from_secs(5), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, "ollama-cloud");
+        assert!(
+            request.contains("Ordinary handoff sample")
+                && !request.contains("Private handoff sample")
+        );
+        client.processing_done(&b).await;
+        assert_eq!(
+            meetings::get(db.connection(), &a).unwrap().unwrap().title,
+            "Named A"
+        );
+        assert_eq!(
+            meetings::get(db.connection(), &b).unwrap().unwrap().title,
+            "Named B"
+        );
+        client.ok("session.restore", json!({"id": a})).await;
+        client.ok("quit", json!({})).await;
+    }
+}
+
+#[tokio::test]
+async fn handoff_recovers_when_the_end_write_fails() {
+    use nixarchy_meetingai::db::meetings;
+    let (daemon, mut client, db) = handoff_daemon(&[]).await;
+    client.ok("record.start", json!({})).await;
+    let a = client.recording_id().await;
+    daemon.inject_live(final_line(1, "Keep the saved line.", 0.0));
+    db.connection()
+        .execute_batch(
+            "CREATE TRIGGER fail_end BEFORE UPDATE OF ended_at ON meetings
+         WHEN NEW.ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'test end failure'); END;",
+        )
+        .unwrap();
+    client.ok("record.stop", json!({})).await;
+    let error = client.event("error").await;
+    assert_eq!(error["meeting"], a);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("test end failure")
+    );
+    db.connection()
+        .execute_batch("DROP TRIGGER fail_end")
+        .unwrap();
+    let state = client.call("state.get", json!({})).await;
+    assert_eq!(state["data"]["finishing"], false);
+    assert_eq!(state["data"]["resume_blocked"], false);
+    client.ok("record.start", json!({"new": true})).await;
+    assert_ne!(a, client.recording_id().await);
+    assert_eq!(
+        meetings::lines(db.connection(), &a).unwrap()[0].text,
+        "Keep the saved line."
+    );
+    assert!(
+        meetings::get(db.connection(), &a)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
+    client.ok("quit", json!({})).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_preserves_b_first_earlier_item_while_a_continuation_is_held() {
+    use nixarchy_meetingai::{
+        core::settings::MeetingMode,
+        db::{items, meetings},
+    };
+    use std::sync::Arc;
+    use tokio::sync::{Notify, Semaphore};
+
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Semaphore::new(0));
+    let provider = {
+        let (entered, gate) = (entered.clone(), gate.clone());
+        provider_with(move |request| {
+            let (entered, gate) = (entered.clone(), gate.clone());
+            async move {
+                if request.contains("Summarise this slice")
+                    && request.contains("A resumes the budget")
+                {
+                    entered.notify_one();
+                    gate.acquire().await.unwrap().forget();
+                }
+                team_reply(&request)
+            }
+        })
+        .await
+    };
+    let (daemon, mut client, db) = handoff_daemon(&[("ollama", &provider)]).await;
+    client.set("chat_provider", "ollama").await;
+    client.set("meeting_mode", "team_meeting").await;
+    let series = items::series_create(db.connection(), "Budget meetings").unwrap();
+    let old = meetings::start(
+        db.connection(),
+        "Old",
+        "",
+        "en",
+        Some(&series),
+        MeetingMode::TeamMeeting,
+    )
+    .unwrap();
+    let earlier = items::insert(
+        db.connection(),
+        &items::NewItem {
+            meeting_id: &old,
+            series_id: Some(&series),
+            kind: "action",
+            text: "Send the budget to finance",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    items::finalize(db.connection(), &old).unwrap();
+    meetings::finish(db.connection(), &old, 60).unwrap();
+
+    let mut meetings = Vec::new();
+    for label in ["A", "B"] {
+        client.ok("session.new", json!({"series": series})).await;
+        client.ok("record.start", json!({"title": label})).await;
+        meetings.push(client.recording_id().await);
+        // A single synthetic line spans enough speech time to trigger a rolling chunk.
+        let mut line = final_line(1, &format!("{label} resumes the budget."), 0.0);
+        if let LiveEvent::Transcript(line) = &mut line {
+            line.end = 400.0;
+        }
+        daemon.inject_live(line);
+        if label == "A" {
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap();
+            client.ok("record.stop", json!({})).await;
+            client
+                .event_where(|e| e["event"] == "state" && e["resume_blocked"] == true)
+                .await;
+        }
+    }
+    assert_eq!(
+        nixarchy_meetingai::db::meetings::lines(db.connection(), &meetings[1]).unwrap()[0].text,
+        "B resumes the budget."
+    );
+    gate.add_permits(1);
+    let event = client.event("earlier_item").await;
+    assert_eq!(event["meeting"], meetings[1]);
+    assert_eq!(event["quote"], "B resumes the budget.");
+    assert_eq!(event["item"]["id"], earlier);
+    client.processing_done(&meetings[0]).await;
+    let a_items = items::list(db.connection(), items::Scope::Meeting(&meetings[0]), None).unwrap();
+    assert_eq!(a_items[0].origin_item.as_deref(), Some(earlier.as_str()));
+    client.ok("record.stop", json!({})).await;
+    client.ok("quit", json!({})).await;
 }

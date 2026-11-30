@@ -33,6 +33,7 @@ Item {
     readonly property string iCog: String.fromCodePoint(0xf0493)
 
     readonly property bool finishing: !root.daemon.recording && root.daemon.state.finishing === true
+    readonly property bool resumeBlocked: !root.daemon.recording && !root.finishing && root.daemon.state.resume_blocked === true && root.daemon.calls.call !== "call"
     readonly property bool live: root.daemon.recording || root.finishing
     property real pulse: 1
     Rec { id: rec }
@@ -63,10 +64,22 @@ Item {
             objectName: "record"
             ts: root.theme.ts
             iconText: root.live ? root.iStop : root.iRecord   // the red dot beside it shows the state
-            enabled: !root.finishing
-            Accessible.name: root.finishing ? "Finishing the recording" : root.daemon.recording ? "Stop recording, " + root.minutes + " minutes" : "Start recording"
-            tooltipText: root.finishing ? "Finishing: writing the notes" : root.daemon.recording ? "Stop recording" : "Start recording"
+            enabled: !root.finishing && !root.resumeBlocked
+            Accessible.name: root.finishing ? "Finishing the recording" : root.resumeBlocked ? "Notes still processing" : root.daemon.recording ? "Stop recording, " + root.minutes + " minutes" : "Start recording"
+            tooltipText: root.finishing ? "Finishing: saving the transcript" : root.resumeBlocked ? "Notes are still processing — start a new meeting" : root.daemon.recording ? "Stop recording" : "Start recording"
             onClicked: { if (root.daemon.recording) root.daemon.send("record.stop", {}); else root.daemon.startRecording(false); }
+        }
+        IconButton {   // fresh meeting while the previous meeting's notes are still processing
+            id: newBtn
+            objectName: "recordNew"
+            ts: root.theme.ts
+            visible: root.resumeBlocked
+            iconText: root.iRecord
+            text: "New"
+            bordered: true
+            Accessible.name: "Start new recording"
+            tooltipText: "Start a new meeting while the previous notes finish"
+            onClicked: root.daemon.startRecording(false, true)
         }
         Rectangle {   // the recording dot: red, pulsing while recording, steady while finishing
             visible: root.live
