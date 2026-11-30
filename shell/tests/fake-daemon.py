@@ -427,6 +427,8 @@ def iv_cmd(cmd, a):
     if cmd == "candidate.local_only":
         c["row"]["local_only"] = a["on"]
         return True, c["row"], None
+    if cmd == "candidates.delete.preview":
+        return True, {"path": None, "token": None}, None
     if cmd == "candidates.delete":
         del CANDS[a["id"]]
         DATA["candidates.list"] = [k["row"] for k in CANDS.values()]

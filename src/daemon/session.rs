@@ -467,6 +467,9 @@ struct Inner {
     meeting_id: Option<String>,
     /// Set from the moment recording ends until its notes are written.
     finishing_meeting: Option<String>,
+    deleting_meeting: Option<String>,
+    /// Keep only the latest confirmation and its pinned filesystem handles.
+    delete_preview: Option<DeletePreview>,
     handoff: Option<Handoff>,
     handoff_seq: u64,
     resume_meeting: Option<String>,
@@ -569,12 +572,31 @@ pub struct Daemon {
     /// Shown to the first client that connects, then cleared.
     startup_notice: Mutex<Option<String>>,
     /// Serializes rolling-notes chunking and recap generation (no duplicate chunks).
-    notes: tokio::sync::Mutex<()>,
+    notes: Arc<tokio::sync::Mutex<()>>,
     /// Serialises calendar lookups so an older `gog` result never overwrites a newer one.
     calendar_gate: tokio::sync::Mutex<()>,
     voice: VoiceCheck,
     enrolling: AtomicBool,
     inner: Mutex<Inner>,
+}
+
+struct DeletePreview {
+    token: String,
+    meeting: String,
+    candidate: Option<String>,
+    tracked: exports::TrackedExport,
+    cleanup: export::ExportCleanup,
+}
+
+struct DeleteReservation {
+    daemon: Arc<Daemon>,
+    _serial: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for DeleteReservation {
+    fn drop(&mut self) {
+        self.daemon.inner.lock().deleting_meeting = None;
+    }
 }
 
 /// Mic and system loudness from interleaved stereo (L = mic, R = system),
@@ -1383,7 +1405,7 @@ impl Daemon {
             local_only: AtomicBool::new(false),
             locked: Mutex::new(Vec::new()),
             startup_notice: Mutex::new(startup_notice),
-            notes: tokio::sync::Mutex::new(()),
+            notes: Arc::new(tokio::sync::Mutex::new(())),
             calendar_gate: tokio::sync::Mutex::new(()),
             voice: {
                 let v = VoiceCheck::default();
@@ -1421,6 +1443,8 @@ impl Daemon {
                 effective: (String::new(), String::new()),
                 loading: false,
                 finishing_meeting: None,
+                deleting_meeting: None,
+                delete_preview: None,
                 handoff: None,
                 // tokens never repeat across daemon restarts: the shell remembers the last one it handled
                 handoff_seq: now_ms().max(0) as u64,
@@ -3809,6 +3833,13 @@ impl Daemon {
             if self.enrolling.load(Ordering::Acquire) {
                 return Err("Wait for your voice sample to finish recording.".into());
             }
+            if let Some(deleting) = &g.deleting_meeting
+                && !(new && g.resume_meeting.is_some())
+                && (g.resume_meeting.as_ref() == Some(deleting)
+                    || Self::selected_candidate_meeting(g)?.as_ref() == Some(deleting))
+            {
+                return Err("This meeting is being deleted.".into());
+            }
             g.settings = Settings::load(&g.db).unwrap_or_default();
             let chosen = if new && g.resume_meeting.is_some() {
                 None
@@ -4359,19 +4390,27 @@ impl Daemon {
             let shot = screenshots::get(c, id)
                 .map_err(|e| e.to_string())?
                 .ok_or("Screenshot not found.")?;
-            let folder = exports::get(c, &shot.meeting_id)
-                .map_err(|e| e.to_string())?
-                .map(PathBuf::from)
+            let tracked = exports::tracked(c, &shot.meeting_id).map_err(|e| e.to_string())?;
+            let folder = tracked
+                .as_ref()
+                .map(|export| PathBuf::from(&export.dir))
                 .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()));
             // Another row with the same bytes may own this file; its next export renumbers them.
             let shared = screenshots::list(c, &shot.meeting_id)
                 .map_err(|e| e.to_string())?
                 .iter()
                 .any(|row| row.id != id && row.data == shot.data);
-            let export_error = folder
+            let export_error = tracked
                 .as_ref()
-                .filter(|_| !shared)
-                .and_then(|folder| export::remove_shot(folder, &shot.data).err())
+                .filter(|_| folder.is_some() && !shared)
+                .and_then(|tracked| {
+                    export::remove_tracked_shot(
+                        tracked,
+                        &shot.meeting_id,
+                        &export::sha256(&shot.data),
+                    )
+                    .err()
+                })
                 .map(|error| error.to_string());
             screenshots::delete(c, id).map_err(|e| e.to_string())?;
             Ok::<_, String>((shot.meeting_id, folder, export_error))
@@ -4515,7 +4554,7 @@ impl Daemon {
                     data: s.data,
                 })
                 .collect();
-            let previous = exports::get(c, &id).map_err(|e| e.to_string())?;
+            let previous = exports::tracked(c, &id).map_err(|e| e.to_string())?;
             let export = Export {
                 meeting_id: id.clone(),
                 title,
@@ -4539,15 +4578,15 @@ impl Daemon {
                 docs,
             };
 
-            let folder = export::place(&root, previous.as_deref().map(Path::new), &export)
+            let placed = export::place_tracked(&root, previous.as_ref(), &export)
                 .map_err(|e| e.to_string())?;
+            let folder = placed.path();
             // Remember the folder before filling it, so a failed fill never orphans it.
-            exports::set(c, &id, &folder.to_string_lossy()).map_err(|e| e.to_string())?;
-            let stored = exports::notes_hash(c, &id).map_err(|e| e.to_string())?;
-            let hash = export::fill_tracked(&folder, &export, stored.as_deref())
+            let write_id = exports::begin_write(c, &id, &folder.to_string_lossy())
                 .map_err(|e| e.to_string())?;
-            exports::set_notes_hash(c, &id, &hash).map_err(|e| e.to_string())?;
-            Ok::<_, String>(folder)
+            let ownership = placed.fill(&export).map_err(|e| e.to_string())?;
+            exports::publish(c, &id, &write_id, &ownership).map_err(|e| e.to_string())?;
+            Ok::<_, String>(folder.to_owned())
         })
         .await
         .map_err(|e| e.to_string())?
@@ -4566,6 +4605,9 @@ impl Daemon {
         let (config, language, body, local, interview, said, named) = {
             let g = self.inner.lock();
             let c = g.db.connection();
+            if !matches!(meetings::get(c, meeting), Ok(Some(_))) {
+                return;
+            }
             let local = self.local_for(c, Some(meeting));
             let names = meetings::speaker_names(c, meeting).unwrap_or_default();
             (
@@ -5298,21 +5340,191 @@ impl Daemon {
     fn session_delete(&self, id: &str) -> Result<Value, String> {
         let mut guard = self.inner.lock();
         let g = &mut *guard;
-        if g.meeting_id.as_deref() == Some(id) {
-            return Err("Stop recording before deleting this meeting.".into());
-        }
+        Self::check_meeting_delete(g, id)?;
         // Deleting an interview is deleting its candidate's data, with the same guarantees.
         if let Some(c) =
             candidates::for_meeting(g.db.connection(), id).map_err(|e| e.to_string())?
         {
             return self.candidate_delete_in(g, &c.id);
         }
+        self.delete_session_rows(g, id)
+    }
+
+    fn selected_candidate_meeting(g: &Inner) -> Result<Option<String>, String> {
+        let Some(id) = &g.candidate else {
+            return Ok(None);
+        };
+        candidates::get(g.db.connection(), id)
+            .map(|row| row.and_then(|candidate| candidate.meeting_id))
+            .map_err(|e| e.to_string())
+    }
+
+    fn check_meeting_delete(g: &Inner, id: &str) -> Result<(), String> {
+        if g.deleting_meeting.as_deref() == Some(id) {
+            return Err("This meeting is already being deleted.".into());
+        }
+        if g.meeting_id.as_deref() == Some(id)
+            || (g.recording.is_some()
+                && (g.resume_meeting.as_deref() == Some(id)
+                    || Self::selected_candidate_meeting(g)?.as_deref() == Some(id)))
+        {
+            return Err("Stop recording before deleting this meeting.".into());
+        }
+        if g.finishing_meeting.as_deref() == Some(id) {
+            return Err("Wait for the notes before deleting this meeting.".into());
+        }
+        Ok(())
+    }
+
+    fn delete_session_rows(&self, g: &mut Inner, id: &str) -> Result<Value, String> {
         if g.chat.conversation_id() == Some(id) || g.resume_meeting.as_deref() == Some(id) {
             self.reset_session(g);
         }
         conversations::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         meetings::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         Ok(json!({}))
+    }
+
+    async fn delete_preview(&self, id: String, is_candidate: bool) -> Result<Value, String> {
+        let candidate = is_candidate.then(|| id.clone());
+        let (meeting, tracked) = {
+            let g = self.inner.lock();
+            let c = g.db.connection();
+            let meeting = if is_candidate {
+                candidates::get(c, &id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("No such candidate.")?
+                    .meeting_id
+            } else {
+                Some(id)
+            };
+            let Some(meeting) = meeting else {
+                return Ok(json!({"path": null, "token": null}));
+            };
+            let Some(tracked) = exports::tracked(c, &meeting).map_err(|e| e.to_string())? else {
+                return Ok(json!({"path": null, "token": null}));
+            };
+            (meeting, tracked)
+        };
+        let path = tracked.dir.clone();
+        let preview = tokio::task::spawn_blocking(move || {
+            let cleanup = export::prepare_cleanup(&tracked)?;
+            Ok::<_, std::io::Error>(DeletePreview {
+                token: uuid::Uuid::new_v4().to_string(),
+                meeting,
+                candidate,
+                tracked,
+                cleanup,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        match preview {
+            Ok(preview) => {
+                let reply = json!({"path": path, "token": preview.token});
+                let superseded = self.inner.lock().delete_preview.replace(preview);
+                drop(superseded);
+                Ok(reply)
+            }
+            Err(error) => {
+                Ok(json!({"path": path, "token": null, "cleanup_error": error.to_string()}))
+            }
+        }
+    }
+
+    async fn delete_with_export(
+        self: &Arc<Self>,
+        id: String,
+        token: String,
+        is_candidate: bool,
+    ) -> Result<Value, String> {
+        let serial = self.notes.clone().try_lock_owned().map_err(|_| {
+            "Notes or exports are still being written. Try again shortly.".to_owned()
+        })?;
+        let stale = "The export confirmation is stale. Review it again before deleting.";
+        let (preview, candidate) = {
+            let mut g = self.inner.lock();
+            let c = g.db.connection();
+            let candidate = if is_candidate {
+                Some(
+                    candidates::get(c, &id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or(stale)?,
+                )
+            } else {
+                candidates::for_meeting(c, &id).map_err(|e| e.to_string())?
+            };
+            let meeting = if is_candidate {
+                candidate
+                    .as_ref()
+                    .and_then(|c| c.meeting_id.as_deref())
+                    .ok_or(stale)?
+            } else {
+                &id
+            };
+            Self::check_meeting_delete(&g, meeting)?;
+            let preview = g
+                .delete_preview
+                .take_if(|preview| {
+                    preview.token == token
+                        && preview.meeting == meeting
+                        && preview.candidate.as_deref() == is_candidate.then_some(id.as_str())
+                })
+                .ok_or(stale)?;
+            g.deleting_meeting = Some(preview.meeting.clone());
+            (preview, candidate)
+        };
+        let reservation = DeleteReservation {
+            daemon: self.clone(),
+            _serial: serial,
+        };
+        tokio::task::spawn_blocking(move || {
+            {
+                let g = reservation.daemon.inner.lock();
+                let tracked = exports::tracked(g.db.connection(), &preview.meeting)
+                    .map_err(|e| e.to_string())?;
+                if tracked.as_ref() != Some(&preview.tracked) {
+                    return Err(stale.into());
+                }
+            }
+            let (report, error) = match preview.cleanup.run() {
+                Ok(report) => (report, None),
+                Err(error) => {
+                    let message = error.to_string();
+                    (error.report, Some(message))
+                }
+            };
+            let error = error.or_else(|| {
+                let daemon = &reservation.daemon;
+                let mut g = daemon.inner.lock();
+                let result = match candidate {
+                    Some(candidate) => daemon.delete_candidate_rows(&mut g, &candidate),
+                    None => daemon.delete_session_rows(&mut g, &preview.meeting),
+                };
+                result.err()
+            });
+            let paths = |paths: Vec<PathBuf>| {
+                paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            };
+            let mut reply = json!({
+                "deleted": error.is_none(),
+                "path": preview.tracked.dir,
+                "cleanup": {
+                    "removed": paths(report.removed),
+                    "absent": paths(report.absent),
+                    "retained": paths(report.retained),
+                },
+            });
+            if let Some(error) = error {
+                reply["cleanup_error"] = json!(error);
+            }
+            Ok(reply)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     // ----- settings, providers, prompts ---------------------------------
@@ -6186,12 +6398,8 @@ impl Daemon {
         let candidate = candidates::get(g.db.connection(), id)
             .map_err(|e| e.to_string())?
             .ok_or("No such candidate.")?;
-        if let Some(m) = &candidate.meeting_id
-            && (g.meeting_id.as_ref() == Some(m) || g.finishing_meeting.as_ref() == Some(m))
-        {
-            return Err(
-                "Stop the recording and wait for the notes before deleting this interview.".into(),
-            );
+        if let Some(m) = &candidate.meeting_id {
+            Self::check_meeting_delete(g, m)?;
         }
         // An in-flight notes run holds this lock and would write notes_fts after the delete.
         let Ok(_serial) = self.notes.try_lock() else {
@@ -6199,6 +6407,15 @@ impl Daemon {
                 "Notes are still being written for this interview. Try again shortly.".into(),
             );
         };
+        self.delete_candidate_rows(g, &candidate)
+    }
+
+    fn delete_candidate_rows(
+        &self,
+        g: &mut Inner,
+        candidate: &candidates::Candidate,
+    ) -> Result<Value, String> {
+        let id = &candidate.id;
         candidates::delete_all(g.db.connection(), id).map_err(|e| e.to_string())?;
         // The session may hold the interview's sources and chat (or its question bank in prompts).
         if g.candidate.as_deref() == Some(id)
@@ -6910,7 +7127,22 @@ impl Daemon {
             }
             "session.list" => self.session_list(false),
             "meetings.search" => self.meetings_search(parse(args)?),
-            "session.delete" => self.session_delete(&parse::<protocol::IdArg>(args)?.id),
+            "session.delete.preview" | "candidates.delete.preview" => {
+                self.delete_preview(
+                    parse::<protocol::IdArg>(args)?.id,
+                    cmd == "candidates.delete.preview",
+                )
+                .await
+            }
+            "session.delete" | "candidates.delete" => {
+                let a: protocol::DeleteArg = parse(args)?;
+                let candidate = cmd == "candidates.delete";
+                match a.token {
+                    Some(token) => self.delete_with_export(a.id, token, candidate).await,
+                    None if candidate => self.candidate_delete(&a.id),
+                    None => self.session_delete(&a.id),
+                }
+            }
             "record.start" => {
                 let a = parse::<protocol::RecordStart>(args)?;
                 let reason = if a.reason.as_deref() == Some("call") {
@@ -6954,7 +7186,6 @@ impl Daemon {
             "questions.add" | "questions.update" | "questions.reorder" | "questions.delete" => {
                 self.questions(cmd, args)
             }
-            "candidates.delete" => self.candidate_delete(&parse::<protocol::IdArg>(args)?.id),
             "record.keep" => {
                 self.record_keep(args["gen"].as_u64().ok_or("record.keep needs gen")?, origin)
             }
@@ -7110,6 +7341,9 @@ impl Daemon {
                             .is_some_and(|c| c.local_only)
                     {
                         return Err("This interview is local-only".into());
+                    }
+                    if g.deleting_meeting.as_deref() == Some(meeting.as_str()) {
+                        return Err("This meeting is being deleted.".into());
                     }
                     if g.recording.is_some() && g.meeting_id.as_deref() == Some(&meeting) {
                         return Err("That meeting is still recording.".into());
@@ -14543,7 +14777,6 @@ mod autoshots_tests {
         d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
         let folder = d.export_meeting(&meeting).await.unwrap();
         let notes = std::fs::read(folder.join("notes.md")).unwrap();
-        let manifest = std::fs::read(folder.join("screenshots/.owned-files")).unwrap();
         screenshots::add(
             d.inner.lock().db.connection(),
             &meeting,
@@ -14560,10 +14793,7 @@ mod autoshots_tests {
             "The exported notes still mention this screenshot until you export the meeting again."
         );
         assert_eq!(std::fs::read(folder.join("notes.md")).unwrap(), notes);
-        assert_eq!(
-            std::fs::read(folder.join("screenshots/.owned-files")).unwrap(),
-            manifest
-        );
+        assert!(!folder.join("screenshots/.owned-files").exists());
         assert!(!folder.join("screenshots/shot-01.png").exists());
         assert!(!folder.join("screenshots/shot-02.png").exists());
     }

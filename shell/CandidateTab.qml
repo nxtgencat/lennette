@@ -16,7 +16,7 @@ Item {
     required property var client
     required property var theme
 
-    signal confirmRequested(string message, string label, var yes)
+    signal confirmRequested(string message, string label, var yes, var options)
 
     readonly property var cand: client.cand   // candidate.get of the shown candidate
     readonly property bool linked: root.cand !== null && !!root.cand.candidate.meeting_id
@@ -27,6 +27,7 @@ Item {
     property string attachKind: ""       // "cv" | "job": which document the open path row attaches
     property bool generating: false
     property string genNote: ""
+    property string deleteOutcome: ""
 
     property var errors: ({})   // the last failed request per section, shown under that section's header
     function fail(r, section) { var e = Object.assign({}, root.errors); e[section] = r.ok ? "" : String(r.error); root.errors = e; }
@@ -49,8 +50,22 @@ Item {
     function askDelete() {
         var c = root.cand;
         if (c === null || root.inUse) return;
-        root.confirmRequested("Delete " + (c.candidate.name || "this candidate") + "? This removes their " + root.plural(c.documents.length, "document") + " and " + root.plural(c.questions.length, "question") + (root.linked ? ", and the recorded interview with its notes and transcript" : "") + ". It cannot be undone.", "Delete",
-            function() { root.client.send("candidates.delete", { id: c.candidate.id }, function(r) { root.fail(r, "danger"); if (!r.ok) return; root.client.viewId = ""; root.client.refreshCand(); root.client.refreshCandidates(); }); });
+        root.deleteOutcome = "";
+        root.client.deleteWithPreview({
+            previewCmd: "candidates.delete.preview",
+            deleteCmd: "candidates.delete",
+            id: c.candidate.id,
+            baseMessage: "Delete " + (c.candidate.name || "this candidate") + "? This removes their " + root.plural(c.documents.length, "document") + " and " + root.plural(c.questions.length, "question") + (root.linked ? ", and the recorded interview with its notes and transcript" : "") + ". It cannot be undone.",
+            confirmRequested: root.confirmRequested,
+            onPreviewError: function(err) { root.fail({ ok: false, error: err }, "danger"); },
+            onError: function(err) { root.fail({ ok: false, error: err }, "danger"); },
+            onSuccess: function(outcome) {
+                root.client.viewId = "";
+                root.client.refreshCand();
+                root.client.refreshCandidates();
+                root.deleteOutcome = outcome;
+            }
+        });
     }
     onCandIdChanged: { root.attachKind = ""; root.genNote = ""; root.errors = ({}); }   // another candidate, not a refetch of this one
 
@@ -95,6 +110,8 @@ Item {
             id: col
             width: sv.availableWidth - root.theme.gap   // room for the scroll bar
             spacing: root.theme.section
+
+            Note { width: parent.width; visible: root.deleteOutcome !== ""; text: root.deleteOutcome }
 
             Column {   // Candidate
                 width: parent.width

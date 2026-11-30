@@ -14,29 +14,64 @@ FocusScope {
     required property var theme
     property bool opened: false
     property string message: ""
+    property string detail: ""
     property string confirmText: "Confirm"
+    property string altText: ""
     property var yes: null
+    property var alt: null
+    property bool asyncMode: false
+    property bool busy: false
     property Item returnTo: null   // what had the focus when the dialog opened; it gets it back on close
 
-    function ask(message, confirmText, yes) {
+    function ask(message, confirmText, yes, options) {
         if (!root.opened) root.returnTo = root.Window.window ? root.Window.window.activeFocusItem : null;
-        root.message = message; root.confirmText = confirmText; root.yes = yes;
+        var opts = options || {};
+        root.message = message;
+        root.detail = String(opts.detail || "");
+        root.confirmText = confirmText;
+        root.altText = String(opts.altText || "");
+        root.yes = yes;
+        root.alt = opts.alt || null;
+        root.asyncMode = opts.async === true;
+        root.busy = false;
         root.opened = true;
         cancel.forceActiveFocus();
     }
     function close() {
         var back = root.returnTo;
-        root.returnTo = null; root.opened = false; root.yes = null;
+        root.returnTo = null; root.opened = false; root.yes = null; root.alt = null;
+        root.altText = ""; root.detail = ""; root.asyncMode = false; root.busy = false;
         // a hidden FocusScope keeps no focus: without this Escape would reach nothing
         if (back && back.visible) back.forceActiveFocus(); else root.parent.forceActiveFocus();
+    }
+    function finish(ok, errMsg, disableAlt) {
+        root.busy = false;
+        if (ok) { root.close(); return; }
+        root.detail = String(errMsg || "Request failed.");
+        if (disableAlt) { root.altText = ""; root.alt = null; }
+        cancel.forceActiveFocus();
+    }
+    function run(fn) {
+        if (!fn || root.busy) return;
+        if (root.asyncMode) {
+            root.busy = true;
+            root.detail = "";
+            fn(root.finish);
+        } else {
+            root.close();
+            fn();
+        }
     }
 
     visible: opened
     Keys.onPressed: function(e) {
         if (!root.opened) return;
-        if (e.key === Qt.Key_Escape) { root.close(); e.accepted = true; }
+        if (e.key === Qt.Key_Escape) { if (!root.busy) root.close(); e.accepted = true; }
         else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab || e.key === Qt.Key_Left || e.key === Qt.Key_Right) {
-            if (cancel.activeFocus) ok.forceActiveFocus(); else cancel.forceActiveFocus();
+            var btns = altBtn.visible ? [cancel, ok, altBtn] : [cancel, ok];
+            var idx = btns.indexOf(btns.filter(function(b) { return b.activeFocus; })[0]);
+            var step = (e.key === Qt.Key_Backtab || e.key === Qt.Key_Left) ? -1 : 1;
+            btns[(idx < 0 ? 0 : (idx + step + btns.length) % btns.length)].forceActiveFocus();
             e.accepted = true;
         }
     }
@@ -45,7 +80,7 @@ FocusScope {
         anchors.fill: parent
         radius: root.theme.radius
         color: Qt.alpha(Commons.Color.background, 0.75)
-        MouseArea { anchors.fill: parent; onClicked: root.close() }
+        MouseArea { anchors.fill: parent; onClicked: { if (!root.busy) root.close(); } }
     }
     Rectangle {
         anchors.centerIn: parent
@@ -64,11 +99,25 @@ FocusScope {
             width: parent.width - root.theme.padX * 2
             spacing: root.theme.section
             UiText { width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.message; color: Commons.Color.popups.text; font.pixelSize: root.theme.body; lineHeight: root.theme.leading }
-            Row {
-                anchors.right: parent.right
+            UiText {
+                objectName: "confirmDetail"
+                visible: root.detail !== ""
+                width: parent.width
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                text: root.detail
+                color: Commons.Color.popups.text
+                opacity: root.theme.dim
+                font.pixelSize: root.theme.caption
+                lineHeight: root.theme.leading
+            }
+            Flow {
+                width: parent.width
+                layoutDirection: Qt.RightToLeft
                 spacing: root.theme.gap
-                IconButton { id: cancel; objectName: "confirmCancel"; ts: root.theme.ts; text: "Cancel"; bordered: true; onClicked: root.close() }
-                IconButton { id: ok; objectName: "confirmOk"; ts: root.theme.ts; text: root.confirmText; bordered: true; onClicked: { var f = root.yes; root.close(); if (f) f(); } }
+                IconButton { id: altBtn; objectName: "confirmAlt"; visible: root.altText !== ""; enabled: !root.busy; opacity: enabled ? 1 : 0.5; ts: root.theme.ts; text: root.altText; bordered: true; onClicked: root.run(root.alt) }
+                IconButton { id: ok; objectName: "confirmOk"; enabled: !root.busy; opacity: enabled ? 1 : 0.5; ts: root.theme.ts; text: root.confirmText; bordered: true; onClicked: root.run(root.yes) }
+                IconButton { id: cancel; objectName: "confirmCancel"; enabled: !root.busy; opacity: enabled ? 1 : 0.5; ts: root.theme.ts; text: "Cancel"; bordered: true; onClicked: root.close() }
             }
         }
     }

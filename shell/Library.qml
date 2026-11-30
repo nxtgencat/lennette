@@ -96,7 +96,7 @@ Item {
         if (cur.selected) { root.client.setSetting("personal_context", a); root.client.setSetting("meeting_context", b); }
     }
     property string promptKind: "answer"
-    signal confirmRequested(string message, string label, var yes)
+    signal confirmRequested(string message, string label, var yes, var options)
     function candidateHook(what) { candTab.hook(what); }
     function exportMeeting(id) {
         root.notesMeeting = id;
@@ -515,8 +515,27 @@ Item {
                                 height: visible ? root.theme.ctl : 0
                                 spacing: root.theme.gap
                                 layoutDirection: Qt.RightToLeft
-                                IconButton { objectName: "deleteSession"; ts: root.theme.ts; text: "Delete"; onClicked: { var id = rrow.modelData.id, rid = rrow.rowId, kind = rrow.modelData.kind;   // the row may be rebuilt while the dialog is open
-                                    root.confirmRequested("Delete \"" + rrow.modelData.title + "\"? " + (kind === "meeting" ? "The transcript, notes and items of this meeting are removed." : "This chat is removed."), "Delete", function() { root.client.send("session.delete", { id: id }); if (root.selectedId === rid) { root.selectedId = ""; root.narrowNotes = false; root.notes = ""; root.notesStale = false; root.notesPhase = ""; } root.menuFor = ""; root.load(); }); } }
+                                IconButton { objectName: "deleteSession"; ts: root.theme.ts; text: "Delete"; onClicked: { var id = rrow.modelData.id, rid = rrow.rowId, kind = rrow.modelData.kind, title = rrow.modelData.title;   // the row may be rebuilt while the dialog is open
+                                    var clearSel = function() { if (root.selectedId === rid) { root.selectedId = ""; root.narrowNotes = false; root.notes = ""; root.notesStale = false; root.notesPhase = ""; } root.menuFor = ""; root.load(); };
+                                    if (kind !== "meeting") {
+                                        root.confirmRequested("Delete \"" + title + "\"? This chat is removed.", "Delete", function(done) {
+                                            root.client.send("session.delete", { id: id }, function(r) {
+                                                if (!r.ok) { var e = root.client.plainError(r.error || "Delete failed."); root.exportStatus = e; done(false, e, false); return; }
+                                                done(true); clearSel();
+                                            });
+                                        }, { async: true });
+                                        return;
+                                    }
+                                    root.client.deleteWithPreview({
+                                        previewCmd: "session.delete.preview",
+                                        deleteCmd: "session.delete",
+                                        id: id,
+                                        baseMessage: "Delete \"" + title + "\"? The transcript, notes and items of this meeting are removed.",
+                                        confirmRequested: root.confirmRequested,
+                                        onPreviewError: function(err) { root.exportStatus = err; },
+                                        onError: function(err) { root.exportStatus = err; },
+                                        onSuccess: function(outcome) { if (outcome !== "") root.exportStatus = outcome; clearSel(); }
+                                    }); } }
                                 IconButton { objectName: "exportNow"; ts: root.theme.ts; text: "Export now"; visible: rrow.modelData.kind === "meeting"; onClicked: root.exportMeeting(rrow.modelData.id) }
                             }
                         }
@@ -923,7 +942,7 @@ Item {
             visible: root.tab === "candidate"
             client: root.client
             theme: root.theme
-            onConfirmRequested: function(message, label, yes) { root.confirmRequested(message, label, yes); }
+            onConfirmRequested: function(message, label, yes, options) { root.confirmRequested(message, label, yes, options); }
             width: parent.width; height: parent.height - y
         }
 

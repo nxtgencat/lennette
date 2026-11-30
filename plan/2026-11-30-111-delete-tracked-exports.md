@@ -43,3 +43,8 @@ Use an isolated Nixarchy MicroVM for every test and debug run. Create a fresh gu
 ## Rollback
 
 Revert code without undoing additive ownership metadata. Removed plaintext files can be recovered only from a separate backup. Preserve legacy tracked folders and never broaden deletion during rollback.
+
+## Deviations
+
+- The migration adds the export metadata through the existing database column-upgrade loop for both existing and fresh profiles.
+- The draft branch passed targeted Rust tests in a disposable guest. The shell coverage for both UI entry points, guard integration with #109, and independent review of the final filesystem behavior remain open. Review found that ordinary re-export must keep its existing unedited notes filename and support configured roots with symlinked ancestors.
