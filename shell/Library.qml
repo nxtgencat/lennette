@@ -27,6 +27,7 @@ Item {
     property string promptMode: "general"
     property string notes: ""
     property bool notesStale: false   // notes.get: names or lines changed after the notes were written
+    property bool notesProcessing: false   // notes.get / notes.processing: background recap/export in flight
     property var notesChunks: []      // notes.get chunks: the timeline
     property var meetingItems: []     // items.list of the selected meeting
     property var meetingBookmarks: [] // bookmarks.list of the selected meeting
@@ -136,6 +137,7 @@ Item {
         root.menuFor = "";
         root.notes = "";
         root.notesStale = false;
+        root.notesProcessing = false;
         root.notesChunks = []; root.meetingItems = []; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
         if (s.kind !== "meeting") { root.notesPhase = ""; return; }
         if (!root.wideNotes) notesBack.forceActiveFocus();
@@ -162,6 +164,7 @@ Item {
             if (root.selectedId !== id) return;
             root.notes = r.ok ? String((r.data && r.data.text !== undefined) ? r.data.text : r.data) : String(r.error || "request failed");
             root.notesStale = r.ok && !!r.data && r.data.stale === true;
+            root.notesProcessing = r.ok && !!r.data && r.data.processing === true;
             root.notesChunks = r.ok && r.data && Array.isArray(r.data.chunks) ? r.data.chunks : [];
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
         });
@@ -343,6 +346,12 @@ Item {
             root.load();
             if (String(meeting) === root.selectedId) { root.fetchNotes(meeting); root.fetchMeetingView(meeting); }   // in place: no "Loading", the menu stays
         }
+        function onNotesProcessing(meeting, processing) {
+            if (String(meeting) === root.selectedId) root.notesProcessing = processing;
+        }
+        function onMeetingError(meeting, message) {
+            if (meeting === root.selectedId) root.error = message;
+        }
         function onExportDone(meeting, path) { if (root.notesMeeting !== null && String(root.notesMeeting) === String(meeting) && path !== "") root.exportStatus = "Exported to " + path; }
         function onProvidersChanged() { root.load(); }
     }
@@ -516,7 +525,7 @@ Item {
                                 spacing: root.theme.gap
                                 layoutDirection: Qt.RightToLeft
                                 IconButton { objectName: "deleteSession"; ts: root.theme.ts; text: "Delete"; onClicked: { var id = rrow.modelData.id, rid = rrow.rowId, kind = rrow.modelData.kind;   // the row may be rebuilt while the dialog is open
-                                    root.confirmRequested("Delete \"" + rrow.modelData.title + "\"? " + (kind === "meeting" ? "The transcript, notes and items of this meeting are removed." : "This chat is removed."), "Delete", function() { root.client.send("session.delete", { id: id }); if (root.selectedId === rid) { root.selectedId = ""; root.narrowNotes = false; root.notes = ""; root.notesStale = false; root.notesPhase = ""; } root.menuFor = ""; root.load(); }); } }
+                                    root.confirmRequested("Delete \"" + rrow.modelData.title + "\"? " + (kind === "meeting" ? "The transcript, notes and items of this meeting are removed." : "This chat is removed."), "Delete", function() { root.client.send("session.delete", { id: id }, function(r) { if (!r.ok) { root.error = String(r.error || "request failed"); return; } if (root.selectedId === rid) { root.selectedId = ""; root.narrowNotes = false; root.notes = ""; root.notesStale = false; root.notesProcessing = false; root.notesPhase = ""; } root.menuFor = ""; root.load(); }); }); } }
                                 IconButton { objectName: "exportNow"; ts: root.theme.ts; text: "Export now"; visible: rrow.modelData.kind === "meeting"; onClicked: root.exportMeeting(rrow.modelData.id) }
                             }
                         }
@@ -671,9 +680,22 @@ Item {
                                 ts: root.theme.ts
                                 text: "Regenerate"
                                 bordered: true
-                                tooltipText: "Write the notes again from the corrected transcript"
+                                enabled: !root.notesProcessing
+                                opacity: enabled ? 1 : 0.5
+                                tooltipText: root.notesProcessing ? "Notes are processing" : "Write the notes again from the corrected transcript"
                                 onClicked: root.client.send("notes.regenerate", { meeting: root.selectedId }, function(r) { if (!r.ok) root.error = String(r.error || "request failed"); })
                             }
+                        }
+                        UiText {
+                            objectName: "notesProcessing"
+                            visible: root.notesProcessing && root.notesPhase === "ready"
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            text: "Processing notes…"
+                            color: Commons.Color.popups.text
+                            opacity: root.theme.dim
+                            font.italic: true
+                            font.pixelSize: root.theme.caption
                         }
                         UiText {
                             objectName: "notesStateText"
@@ -681,7 +703,7 @@ Item {
                             width: parent.width
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
-                            text: root.notesPhase === "loading" ? "Loading notes…" : (root.notesPhase === "empty" ? "No notes yet for this meeting." : "Notes failed: " + root.notes)
+                            text: root.notesPhase === "loading" ? "Loading notes…" : (root.notesPhase === "empty" ? (root.notesProcessing ? "Processing notes…" : "No notes yet for this meeting.") : "Notes failed: " + root.notes)
                             color: Commons.Color.popups.text
                             opacity: root.theme.dim
                             font.pixelSize: root.theme.body

@@ -174,4 +174,25 @@ manualstop() { case $1 in base) wr "$(st call $$ "" "$cs")" ;; go) user record.s
 run manualstop "--live --auto --for-call" manualstop
 [ "$(starts manualstop)" = 0 ] || fail manualstop "a manual stop restarted the notes"
 
+# A different call may arrive during an ordinary capture drain, without any handoff token.
+manualdrain() { case $1 in base) wr "$(st none)" ;; go)
+    user test.manual_drain
+    wr "$(st call)"
+    sleep 1
+    [ "$(starts drain)" = 0 ] || fail drain "started while capture was draining"
+    sleep 3
+    ;; esac; }
+run drain "--live --auto" manualdrain
+once_by_call drain
+
+endedduringdrain() { case $1 in base) wr "$(st none)" ;; go)
+    user test.manual_drain
+    wr "$(st call)"
+    sleep 1
+    wr "$(st none)"
+    sleep 3
+    ;; esac; }
+run endeddrain "--live --auto" endedduringdrain
+no_record endeddrain
+
 echo "call-state ok"
