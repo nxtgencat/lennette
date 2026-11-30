@@ -192,4 +192,25 @@ run twohandoffs "--live --auto --for-call" twohandoffs
 [ "$(starts twohandoffs)" = 2 ] || fail twohandoffs "expected two accepted record.start across two handoffs, got $(starts twohandoffs)"
 ! grep -q REFUSED "$work/twohandoffs.log" || fail twohandoffs "a start was tried while the old notes were being saved"
 
+# A different call may arrive during an ordinary capture drain, without any handoff token.
+manualdrain() { case $1 in base) wr "$(st none)" ;; go)
+    user test.manual_drain
+    wr "$(st call)"
+    sleep 1
+    [ "$(starts drain)" = 0 ] || fail drain "started while capture was draining"
+    sleep 3
+    ;; esac; }
+run drain "--live --auto" manualdrain
+once_by_call drain
+
+endedduringdrain() { case $1 in base) wr "$(st none)" ;; go)
+    user test.manual_drain
+    wr "$(st call)"
+    sleep 1
+    wr "$(st none)"
+    sleep 3
+    ;; esac; }
+run endeddrain "--live --auto" endedduringdrain
+no_record endeddrain
+
 echo "call-state ok"
