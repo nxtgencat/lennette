@@ -42,12 +42,16 @@ Item {
     property var candidates: []    // candidates.list rows (interviewer mode)
     property var cand: null        // candidate.get of the current candidate: { candidate, documents, questions }
     property string consentPrompt: ""   // set while the daemon asks for "recording is announced"
+    property bool consentNew: false     // whether the pending consent prompt was for a fresh meeting
+    onConsentPromptChanged: if (consentPrompt === "") consentNew = false
     property var voice: ({ enrolled: false, model: "", created: 0, paused: false })
     property bool voiceEnrolling: false
     property string voiceError: ""
     property string exportPromptMeeting: ""   // set once per session when the daemon emits export.folder_needed
     property bool exportPromptAnswered: false
     signal notesUpdated(var meeting)
+    signal notesProcessing(var meeting, bool processing)
+    signal meetingError(string meeting, string message)
     signal exportDone(var meeting, string path)
     signal providersChanged()
     signal lineRequested(string id)   // Transcript scrolls to the row and flashes it
@@ -150,18 +154,19 @@ Item {
     }
 
     // consent_required opens the banner; local_only becomes an error row in the transcript.
-    function startRecording(consent) {
+    function startRecording(consent, forceNew) {
+        var useNew = forceNew === true || (consent === true && root.consentNew);
         var args = consent ? { consent: true } : {};
-        if (callState.call === "call") {   // a call on: a fresh meeting named after it
+        if (useNew || callState.call === "call") {   // a call on: a fresh meeting named after it
             args.new = true;
-            if (callState.title) args.title = callState.title;
+            if (callState.call === "call" && callState.title) args.title = callState.title;
         }
         root.send("record.start", args, function(r) {
             var e = String(r.error || "");
-            if (r.ok) root.consentPrompt = "";
-            else if (e.indexOf("consent_required: ") === 0) root.consentPrompt = e.slice(18);
-            else if (e.indexOf("local_only: ") === 0) { root.consentPrompt = ""; root.addRow("error", "", e.slice(12), false); }
-            else root.failed(r);
+            if (r.ok) { root.consentNew = false; root.consentPrompt = ""; }
+            else if (e.indexOf("consent_required: ") === 0) { root.consentNew = useNew; root.consentPrompt = e.slice(18); }
+            else if (e.indexOf("local_only: ") === 0) { root.consentNew = false; root.consentPrompt = ""; root.addRow("error", "", e.slice(12), false); }
+            else { root.consentNew = false; root.failed(r); }
         });
     }
 
@@ -225,7 +230,7 @@ Item {
         root.staleTurn = -1;
         root.minTurn = -1;
         root.awaitingStart = false;
-        root.answering = false; root.suggestions = []; root.itemEditing = false; root.pendingItems = null; root.items = []; root.earlierItem = null; root.consentPrompt = "";
+        root.answering = false; root.suggestions = []; root.itemEditing = false; root.pendingItems = null; root.items = []; root.earlierItem = null; root.consentPrompt = ""; root.consentNew = false;
         root.micLevel = 0; root.systemLevel = 0;
         root.now = ({ turn: -1, question: "", automatic: false, asker: "", provider: "", model: "", body: "", error: "" });
     }
@@ -392,13 +397,20 @@ Item {
         case "items.updated": if (ev.meeting === root.state.meeting) root.refreshItems(ev.meeting); break;
         case "earlier_item": if (ev.meeting === root.state.meeting) root.earlierItem = { item: ev.item || ({}), quote: String(ev.quote || ""), line: ev.line, meeting: ev.meeting, new_item: ev.new_item }; break;
         case "questions.updated": if (ev.candidate === root.shownCandidate) root.refreshCand(); break;
+        case "notes.attempt_started":
         case "notes.updated": root.notesUpdated(ev.meeting); break;
+        case "notes.processing": root.notesProcessing(ev.meeting, ev.processing === true); break;
         case "export.folder_needed":
             if (!root.exportPromptAnswered && !root.isLocked("export_folder")) root.exportPromptMeeting = String(ev.meeting || "");
             break;
         case "export.done": root.exportDone(ev.meeting, String(ev.path || "")); break;
         case "providers.changed": root.providersChanged(); break;
-        case "error": root.addRow("error", "", String(ev.message || ""), false); break;
+        case "error":
+            var meeting = String(ev.meeting || "");
+            var message = String(ev.message || "");
+            if (meeting !== "") root.meetingError(meeting, message);
+            if (meeting === "" || meeting === root.currentMeeting) root.addRow("error", "", message, false);
+            break;
         }
     }
 

@@ -52,6 +52,7 @@ pub fn run() -> Result<(), String> {
             let mut db = Database::open_existing(&db_path).map_err(|e| e.to_string())?;
             let tx = db.connection_mut().transaction().map_err(|e| e.to_string())?;
             meetings::interrupt_open_captures(&tx).map_err(|e| e.to_string())?;
+            meetings::interrupt_pending_recaps(&tx).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
         }
         if let Some(path) = nix_settings::path() {

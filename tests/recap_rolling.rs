@@ -1,10 +1,17 @@
 //! A 3-hour meeting is recapped from rolling chunks, not one giant prompt.
 use nixarchy_meetingai::ai::{catalog::custom::CustomProvider, providers::ProviderConfig, recap};
-use nixarchy_meetingai::db::{Database, items, meetings};
+use nixarchy_meetingai::core::{credentials, vault::Vault};
+use nixarchy_meetingai::daemon::{Daemon, Options};
+use nixarchy_meetingai::db::{Database, exports, items, meetings};
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+};
+use std::time::Duration;
 
 /// Fake provider: answers every request with each `DECISION-*` token it sees.
 fn fake_provider(largest: Arc<Mutex<usize>>) -> String {
@@ -12,19 +19,38 @@ fn fake_provider(largest: Arc<Mutex<usize>>) -> String {
 }
 
 fn fake_provider_editing(largest: Arc<Mutex<usize>>, edit: Option<(PathBuf, String)>) -> String {
+    fake_provider_with(largest, move |_| {
+        if let Some((path, line)) = &edit {
+            std::thread::sleep(Duration::from_millis(5));
+            let db = Database::open(path).unwrap();
+            meetings::edit_line(db.connection(), line, "DECISION-LATER").unwrap();
+        }
+        None
+    })
+}
+
+fn fake_provider_with(
+    largest: Arc<Mutex<usize>>,
+    reply: impl Fn(&str) -> Option<(u16, String)> + Send + Sync + 'static,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/test", listener.local_addr().unwrap());
+    let reply = Arc::new(reply);
     std::thread::spawn(move || {
         for socket in listener.incoming().flatten() {
             let largest = largest.clone();
-            let edit = edit.clone();
-            std::thread::spawn(move || answer(socket, largest, edit));
+            let reply = reply.clone();
+            std::thread::spawn(move || answer(socket, largest, reply.as_ref()));
         }
     });
     url
 }
 
-fn answer(mut socket: TcpStream, largest: Arc<Mutex<usize>>, edit: Option<(PathBuf, String)>) {
+fn answer(
+    mut socket: TcpStream,
+    largest: Arc<Mutex<usize>>,
+    reply: impl Fn(&str) -> Option<(u16, String)>,
+) {
     let mut request = Vec::new();
     let mut chunk = [0; 16384];
     loop {
@@ -70,17 +96,220 @@ fn answer(mut socket: TcpStream, largest: Arc<Mutex<usize>>, edit: Option<(PathB
     } else {
         body
     };
-    if let Some((path, line)) = edit {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let db = Database::open(&path).unwrap();
-        meetings::edit_line(db.connection(), &line, "DECISION-LATER").unwrap();
-    }
+    let (status, body) = reply(&text).unwrap_or((200, body));
     write!(
         socket,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} Test\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
+}
+
+async fn recap_event(events: &mut tokio::sync::broadcast::Receiver<Value>, name: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event["event"] == name {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn failed_recap_retries_keep_search_and_explicit_export_on_the_last_success() {
+    let dir = std::env::temp_dir().join(format!("recap-retry-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("history.db");
+    let db = Database::open(&path).unwrap();
+    let c = db.connection();
+    let series = items::series_create(c, "Review").unwrap();
+    let id = meetings::start(c, "Title", "", "en", Some(&series), Default::default()).unwrap();
+    let line = meetings::add_line(c, &id, "them", None, "DECISION-OLD", 0.0, 1.0).unwrap();
+    meetings::finish(c, &id, 1).unwrap();
+    meetings::add_chunk(
+        c,
+        &id,
+        &meetings::NoteChunk {
+            last_line: c.last_insert_rowid(),
+            body: "DECISION-OLD".into(),
+            read_at: Some("2000-01-01 00:00:00.000".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let phase = Arc::new(AtomicU8::new(0));
+    let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let url = fake_provider_with(Arc::new(Mutex::new(0)), {
+        let phase = phase.clone();
+        move |request| {
+            let phase = phase.load(Ordering::SeqCst);
+            if phase == 1 {
+                return Some((502, "private provider response".into()));
+            }
+            if !request.contains("Recap this finished meeting") {
+                return None;
+            }
+            if phase == 0 {
+                return Some((200, "Original recap".into()));
+            }
+            entered.send(phase).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Some(if phase == 2 {
+                (503, "private provider response".into())
+            } else {
+                (200, "Replacement recap".into())
+            })
+        }
+    });
+    let vault = Vault::open(&dir).unwrap();
+    let mut credential = credentials::Credential::chat("custom-recap", "");
+    credential.model = "model".into();
+    credential.base_url = url;
+    credential.custom = Some(CustomProvider {
+        auth: "none".into(),
+        response_format: "text".into(),
+        ..Default::default()
+    });
+    credentials::save(&vault, &credential).unwrap();
+    recap::generate(&path, &id, Some(credential.to_config()), "en", false)
+        .await
+        .unwrap();
+    let original = meetings::recap(c, &id).unwrap().unwrap();
+    assert_eq!(original.content, "Original recap");
+    let daemon = Daemon::new(Options {
+        db_path: path.clone(),
+        vault_dir: dir.clone(),
+        capture: false,
+    })
+    .unwrap();
+    for (key, value) in [
+        ("chat_provider", json!("custom-recap")),
+        ("export_folder", json!(dir.join("exports"))),
+    ] {
+        daemon
+            .handle("settings.set", json!({"key": key, "value": value}), None)
+            .await
+            .unwrap();
+    }
+    let mut events = daemon.subscribe();
+    let args = json!({"meeting": id});
+    let export_dir = dir.join("exports");
+    meetings::edit_line(c, &line, "DECISION-FIRST-EDIT").unwrap();
+    let original_chunks = meetings::chunks(c, &id).unwrap();
+
+    for step in 1..=3 {
+        phase.store(step, Ordering::SeqCst);
+        daemon
+            .handle("notes.regenerate", args.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            recap_event(&mut events, "notes.attempt_started").await["meeting"],
+            id
+        );
+        if step > 1 {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(10), entered_rx.recv())
+                    .await
+                    .unwrap(),
+                Some(step)
+            );
+            let pending = daemon
+                .handle("notes.get", args.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(pending["status"], "pending");
+            assert_eq!(pending["text"], original.content);
+            assert_eq!(pending["stale"], true);
+            assert_eq!(meetings::search(c, "Original recap", 10).unwrap()[0].id, id);
+            let last = daemon
+                .handle("last_time.get", json!({"series": series}), None)
+                .await
+                .unwrap();
+            assert_eq!(last["recap"], original.content);
+            let saved = daemon
+                .handle("meetings.export", args.clone(), None)
+                .await
+                .unwrap();
+            let exported = PathBuf::from(saved["path"].as_str().unwrap()).join("notes.md");
+            assert!(
+                std::fs::read_to_string(exported)
+                    .unwrap()
+                    .contains("## Summary\n\nOriginal recap")
+            );
+            meetings::edit_line(c, &line, &format!("DECISION-EDIT-{step}")).unwrap();
+            release.send(()).unwrap();
+        } else {
+            assert!(!export_dir.exists());
+        }
+        let done = recap_event(&mut events, "notes.updated").await;
+        assert_eq!(done["meeting"], id);
+        let stored = meetings::recap(c, &id).unwrap().unwrap();
+        let notes = daemon
+            .handle("notes.get", args.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(notes["stale"], true);
+        if step < 3 {
+            assert_eq!(done["status"], "failed");
+            assert_eq!(notes["status"], "failed");
+            assert_eq!(notes["text"], original.content);
+            let error = notes["error"].as_str().unwrap();
+            assert!(
+                error.contains(if step == 1 { "refresh" } else { "503" }),
+                "{error}"
+            );
+            assert!(!error.contains("private provider response"));
+            assert_eq!(
+                (&stored.content, &stored.read_at, &stored.updated_at),
+                (&original.content, &original.read_at, &original.updated_at)
+            );
+            assert_eq!(meetings::search(c, "Original recap", 10).unwrap()[0].id, id);
+            if step == 1 {
+                assert_eq!(meetings::chunks(c, &id).unwrap(), original_chunks);
+            } else {
+                assert!(
+                    meetings::chunks(c, &id).unwrap()[0]
+                        .body
+                        .contains("DECISION-FIRST-EDIT")
+                );
+            }
+        } else {
+            assert_eq!(done["status"], "ready");
+            assert_eq!(notes["text"], "Replacement recap");
+            assert!(stored.read_at > original.read_at);
+            assert!(
+                meetings::search(c, "Original recap", 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                meetings::search(c, "Replacement recap", 10).unwrap()[0].id,
+                id
+            );
+        }
+    }
+    let previous = PathBuf::from(exports::get(c, &id).unwrap().unwrap()).join("notes.md");
+    assert!(
+        std::fs::read_to_string(previous)
+            .unwrap()
+            .contains("## Summary\n\nOriginal recap")
+    );
+    let saved = daemon.handle("meetings.export", args, None).await.unwrap();
+    let exported = PathBuf::from(saved["path"].as_str().unwrap()).join("notes.md");
+    let body = std::fs::read_to_string(exported).unwrap();
+    assert!(body.contains("## Summary\n\nReplacement recap"));
+    assert!(!body.contains("Original recap"));
 }
 
 fn config() -> ProviderConfig {

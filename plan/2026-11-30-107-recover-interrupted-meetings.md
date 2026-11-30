@@ -38,3 +38,8 @@ Use an isolated Nixarchy MicroVM for every test and debug run. Create a fresh gu
 ## Rollback
 
 Back up the database and keep additive recovery fields. Verify old binaries can open it and avoid retrying a restored pending or failed recap until #110 is present. Preserve transcript and index rows when reverting.
+
+## Deviations
+
+- The interrupted recap regression kills the live daemon after its loopback provider receives the request and observes the durable pending state before the kill. The shell check uses the Library notes harness.
+- Guest test binaries were compiled against the pinned environment and executed in disposable MicroVMs. The guest Nix store was mounted read-only.

@@ -26,10 +26,12 @@ Item {
     property var found: []        // settings.search results: { key, label, value }
     property string promptMode: "general"
     property string notes: ""
-    property bool notesStale: false   // notes.get: names or lines changed after the notes were written
-    property string notesAttemptStatus: ""   // notes.get: "", "ready", "pending", "failed"
-    property string notesAttemptError: ""    // notes.get: error from the last recap attempt
     property bool notesCaptureInterrupted: false   // notes.get: meeting capture ended without a normal stop
+    property bool notesStale: false
+    property string recapStatus: ""
+    property string recapError: ""
+    property int notesRequest: 0
+    property bool notesProcessing: false   // notes.get / notes.processing: background recap/export in flight
     property var notesChunks: []      // notes.get chunks: the timeline
     property var meetingItems: []     // items.list of the selected meeting
     property var meetingBookmarks: [] // bookmarks.list of the selected meeting
@@ -42,10 +44,8 @@ Item {
     readonly property bool selectedHasLines: (root.selectedSession && Number(root.selectedSession.line_count) > 0) || root.notesChunks.length > 0
     readonly property string notesBannerText: {
         if (root.notesPhase !== "ready" && root.notesPhase !== "empty") return "";
-        if (root.notesAttemptStatus === "pending") return "Generating notes\u2026";
-        if (root.notesAttemptStatus === "failed") return (root.notesCaptureInterrupted ? "Recording was interrupted. " : "") + "Notes generation failed" + (root.notesAttemptError !== "" ? ": " + root.notesAttemptError : ".");
         if (root.notesCaptureInterrupted) return root.selectedHasLines ? "Recording was interrupted. Saved transcript lines are available." : "Recording was interrupted before any transcript lines were saved.";
-        if (root.notesStale) return "Names or lines changed after these notes were written";
+        if (root.notesStale) return "These notes may be out of date.";
         return "";
     }
     property string menuFor: ""
@@ -147,11 +147,13 @@ Item {
         root.selectedId = id;
         root.narrowNotes = s.kind === "meeting" && !root.wideNotes;
         root.menuFor = "";
+        root.error = "";
         root.notes = "";
         root.notesStale = false;
-        root.notesAttemptStatus = "";
-        root.notesAttemptError = "";
         root.notesCaptureInterrupted = !!(s && s.capture_interrupted);
+        root.recapStatus = ""; root.recapError = "";
+        root.notesRequest++;
+        root.notesProcessing = false;
         root.notesChunks = []; root.meetingItems = []; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
         if (s.kind !== "meeting") { root.notesPhase = ""; return; }
         if (!root.wideNotes) notesBack.forceActiveFocus();
@@ -174,13 +176,15 @@ Item {
     // The reply lands only while that meeting is still selected; a live refresh keeps the old text until it does.
     function fetchNotes(meeting) {
         var id = String(meeting);
+        var request = ++root.notesRequest;
         root.client.send("notes.get", { meeting: meeting }, function(r) {
-            if (root.selectedId !== id) return;
+            if (root.selectedId !== id || root.notesRequest !== request) return;
             root.notes = r.ok ? String((r.data && r.data.text !== undefined) ? r.data.text : r.data) : String(r.error || "request failed");
             root.notesStale = r.ok && !!r.data && r.data.stale === true;
-            root.notesAttemptStatus = r.ok && r.data && r.data.attempt_status ? String(r.data.attempt_status) : "";
-            root.notesAttemptError = r.ok && r.data && r.data.attempt_error ? String(r.data.attempt_error) : "";
             root.notesCaptureInterrupted = r.ok && !!r.data && r.data.capture_interrupted === true;
+            root.recapStatus = r.ok && r.data ? String(r.data.status || "") : "";
+            root.recapError = r.ok && r.data ? String(r.data.error || "") : "";
+            root.notesProcessing = r.ok && !!r.data && r.data.processing === true;
             root.notesChunks = r.ok && r.data && Array.isArray(r.data.chunks) ? r.data.chunks : [];
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
         });
@@ -188,19 +192,22 @@ Item {
     function deleteSession(s) {
         var id = s.id, rid = String(s.id), kind = s.kind;
         root.confirmRequested("Delete \"" + s.title + "\"? " + (kind === "meeting" ? "The transcript, notes and items of this meeting are removed." : "This chat is removed."), "Delete", function() {
-            root.client.send("session.delete", { id: id });
-            if (root.selectedId === rid) {
-                root.selectedId = "";
-                root.narrowNotes = false;
-                root.notes = "";
-                root.notesStale = false;
-                root.notesAttemptStatus = "";
-                root.notesAttemptError = "";
-                root.notesCaptureInterrupted = false;
-                root.notesPhase = "";
-            }
-            root.menuFor = "";
-            root.load();
+            root.client.send("session.delete", { id: id }, function(r) {
+                if (!r.ok) { root.error = String(r.error || "Delete failed."); return; }
+                if (root.selectedId === rid) {
+                    root.selectedId = "";
+                    root.narrowNotes = false;
+                    root.notes = "";
+                    root.notesStale = false;
+                    root.recapStatus = "";
+                    root.recapError = "";
+                    root.notesProcessing = false;
+                    root.notesCaptureInterrupted = false;
+                    root.notesPhase = "";
+                }
+                root.menuFor = "";
+                root.load();
+            });
         });
     }
     function fetchMeetingView(meeting) {
@@ -379,6 +386,15 @@ Item {
         function onNotesUpdated(meeting) {
             root.load();
             if (String(meeting) === root.selectedId) { root.fetchNotes(meeting); root.fetchMeetingView(meeting); }   // in place: no "Loading", the menu stays
+        }
+        function onNotesProcessing(meeting, processing) {
+            if (String(meeting) !== root.selectedId) return;
+            root.notesProcessing = processing;
+            root.fetchNotes(meeting);
+            if (!processing) root.fetchMeetingView(meeting);
+        }
+        function onMeetingError(meeting, message) {
+            if (String(meeting) === root.selectedId) root.error = message;
         }
         function onExportDone(meeting, path) { if (root.notesMeeting !== null && String(root.notesMeeting) === String(meeting) && path !== "") root.exportStatus = "Exported to " + path; }
         function onProvidersChanged() { root.load(); }
@@ -698,12 +714,23 @@ Item {
                                 font.pixelSize: root.theme.caption
                             }
                         }
-                        Flow {   // header: status (stale / interrupted / pending / failed), and Regenerate / Delete
-                            visible: root.notesBannerText !== ""
+                        UiText {
+                            objectName: "recapAttempt"
+                            visible: root.recapStatus === "pending" || root.recapStatus === "failed" || root.recapStatus === "interrupted"
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: root.recapStatus === "pending" ? "Writing notes…" : root.recapStatus === "interrupted" ? "Notes generation was interrupted." : (root.recapError || "Could not write the meeting notes.")
+                            color: Commons.Color.popups.text
+                            font.pixelSize: root.theme.body
+                        }
+                        Flow {
+                            visible: root.notesBannerText !== "" || root.recapStatus === "failed" || root.recapStatus === "interrupted"
                             width: parent.width
                             spacing: Style.spacing.xs
                             UiText {
                                 objectName: "notesStale"
+                                visible: root.notesBannerText !== ""
                                 width: Math.min(implicitWidth, parent.width)
                                 height: Math.max(root.theme.ctl, implicitHeight)
                                 verticalAlignment: Text.AlignVCenter
@@ -717,12 +744,20 @@ Item {
                             }
                             IconButton {
                                 objectName: "regenerateNotes"
-                                visible: (root.notesPhase === "ready" || root.notesPhase === "empty") && root.notesAttemptStatus !== "pending" && (root.notesStale || root.notesAttemptStatus === "failed" || (root.notesCaptureInterrupted && (root.selectedHasLines || root.notes !== "")))
+                                visible: (root.notesPhase === "ready" || root.notesPhase === "empty") && root.recapStatus !== "pending" && (!root.notesCaptureInterrupted || root.selectedHasLines) && (root.notesStale || root.recapStatus === "failed" || root.recapStatus === "interrupted" || root.notesCaptureInterrupted)
                                 ts: root.theme.ts
-                                text: root.notesAttemptStatus === "failed" ? "Retry" : (root.notes === "" ? "Generate notes" : "Regenerate")
+                                text: (root.recapStatus === "failed" || root.recapStatus === "interrupted") ? "Retry" : (root.notes === "" ? "Generate notes" : "Regenerate")
                                 bordered: true
-                                tooltipText: root.notesCaptureInterrupted ? "Write notes from the saved transcript" : (root.notesAttemptStatus === "failed" ? "Try writing the notes again" : "Write the notes again from the corrected transcript")
-                                onClicked: root.client.send("notes.regenerate", { meeting: root.selectedId }, function(r) { if (!r.ok) root.error = String(r.error || "request failed"); })
+                                enabled: !root.notesProcessing
+                                opacity: enabled ? 1 : 0.5
+                                tooltipText: root.notesProcessing ? "Notes are processing" : root.notesCaptureInterrupted ? "Write notes from the saved transcript" : "Write the notes again from the corrected transcript"
+                                onClicked: {
+                                    var meeting = root.selectedId;
+                                    root.error = "";
+                                    root.client.send("notes.regenerate", { meeting: meeting }, function(r) {
+                                        if (!r.ok && root.selectedId === meeting) root.error = String(r.error || "request failed");
+                                    });
+                                }
                             }
                             IconButton {
                                 objectName: "deleteInterrupted"
@@ -735,12 +770,23 @@ Item {
                             }
                         }
                         UiText {
+                            objectName: "notesProcessing"
+                            visible: root.notesProcessing && root.notesPhase === "ready" && root.recapStatus !== "pending"
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            text: "Processing notes…"
+                            color: Commons.Color.popups.text
+                            opacity: root.theme.dim
+                            font.italic: true
+                            font.pixelSize: root.theme.caption
+                        }
+                        UiText {
                             objectName: "notesStateText"
-                            visible: root.notesPhase !== "ready" && !(root.notesPhase === "empty" && root.notesBannerText !== "")
+                            visible: root.notesPhase !== "ready" && !(root.notesPhase === "empty" && (root.notesBannerText !== "" || root.recapStatus === "pending"))
                             width: parent.width
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
-                            text: root.notesPhase === "loading" ? "Loading notes…" : (root.notesPhase === "empty" ? "No notes yet for this meeting." : "Notes failed: " + root.notes)
+                            text: root.notesPhase === "loading" ? "Loading notes…" : (root.notesPhase === "empty" ? (root.notesProcessing ? "Processing notes…" : "No notes yet for this meeting.") : "Notes failed: " + root.notes)
                             color: Commons.Color.popups.text
                             opacity: root.theme.dim
                             font.pixelSize: root.theme.body

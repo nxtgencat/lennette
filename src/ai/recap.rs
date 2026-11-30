@@ -233,14 +233,32 @@ pub fn reconcile(connection: &Connection, meeting: &str) -> crate::db::Result<()
     items::finalize(connection, meeting)
 }
 
-async fn ask(config: &ProviderConfig, system: String, user: String) -> Result<String, String> {
+pub(crate) struct NotesProvider<'a> {
+    pub config: &'a ProviderConfig,
+    pub client: Option<&'a reqwest::Client>,
+    pub authorize: &'a (dyn Fn() -> Result<(), String> + Sync),
+}
+
+impl<'a> NotesProvider<'a> {
+    fn unchecked(config: &'a ProviderConfig) -> Self {
+        Self {
+            config,
+            client: None,
+            authorize: &|| Ok(()),
+        }
+    }
+}
+
+async fn ask(provider: &NotesProvider<'_>, system: String, user: String) -> Result<String, String> {
+    (provider.authorize)()?;
+    let config = provider.config;
     let context = engine::TurnContext {
         system: Some(system),
         images: Vec::new(),
     };
     // `_keep` holds the sender but never signals, so this turn only ends by finishing or timing out.
     let (_keep, cancel) = tokio::sync::watch::channel(false);
-    let client = engine::http_client();
+    let client = provider.client.cloned().unwrap_or_else(engine::http_client);
     let history = [Message::user(user)];
     let turn = engine::stream_chat(
         &client,
@@ -251,9 +269,39 @@ async fn ask(config: &ProviderConfig, system: String, user: String) -> Result<St
         |_| {},
     );
     match tokio::time::timeout(Duration::from_secs(120), turn).await {
-        Ok(done) => done.map_err(|e| e.to_string()),
+        Ok(done) => done.map_err(|e| match e {
+            engine::ChatError::Status { status, .. } => {
+                format!("The provider returned HTTP {status}.")
+            }
+            engine::ChatError::Cli(_) => "The provider command failed.".into(),
+            other => other.to_string(),
+        }),
         Err(_) => Err("The recap request timed out. You can retry from the saved meeting.".into()),
     }
+}
+
+/// Keep redirects from replaying a meeting prompt beyond the authorized request.
+pub(crate) fn meeting_client(loopback: bool) -> &'static reqwest::Client {
+    use std::sync::OnceLock;
+
+    static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
+    static REMOTE: OnceLock<reqwest::Client> = OnceLock::new();
+    (if loopback { &LOCAL } else { &REMOTE }).get_or_init(|| {
+        crate::core::install_tls_provider();
+        let builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(180))
+            .read_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = if loopback {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        builder
+            .build()
+            .expect("meeting HTTP client settings are valid")
+    })
 }
 
 /// Run blocking database work off the async runtime.
@@ -301,7 +349,7 @@ pub async fn summarise_slice(
     names: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     let (system, user) = slice_prompts(lines, language, interview, names);
-    ask(config, system, user).await
+    ask(&NotesProvider::unchecked(config), system, user).await
 }
 
 fn team_prompts(
@@ -338,18 +386,6 @@ fn team_prompts(
     )
 }
 
-/// Notes and an items list for one slice of a team meeting.
-async fn summarise_team(
-    config: &ProviderConfig,
-    lines: &[LineRecord],
-    open: &str,
-    language: &str,
-    names: &BTreeMap<String, String>,
-) -> Result<String, String> {
-    let (system, user) = team_prompts(lines, open, language, names);
-    ask(config, system, user).await
-}
-
 fn consolidate_prompts(notes: &[String], prompt: &str, language: &str) -> (String, String) {
     (
         format!(
@@ -374,7 +410,7 @@ pub async fn consolidate(
     language: &str,
 ) -> Result<String, String> {
     let (system, user) = consolidate_prompts(notes, prompt, language);
-    ask(config, system, user).await
+    ask(&NotesProvider::unchecked(config), system, user).await
 }
 
 /// Split pending rows into arrival-ordered lines and their rowids.
@@ -415,7 +451,7 @@ fn due(lines: &[LineRecord]) -> bool {
 async fn chunk_pending(
     path: &Path,
     id: &str,
-    config: &ProviderConfig,
+    provider: &NotesProvider<'_>,
     language: &str,
     force: bool,
 ) -> Result<(usize, Vec<Continuation>), String> {
@@ -461,11 +497,11 @@ async fn chunk_pending(
         let n = slice_len(&lines);
         let slice = spoken(&lines[..n]);
         let (body, extracted) = if team {
-            parse_team_chunk(
-                &summarise_team(config, &slice, &open_items_text(&open), language, &names).await?,
-            )
+            let (system, user) = team_prompts(&slice, &open_items_text(&open), language, &names);
+            parse_team_chunk(&ask(provider, system, user).await?)
         } else {
-            let body = summarise_slice(config, &slice, language, interview, &names).await?;
+            let (system, user) = slice_prompts(&slice, language, interview, &names);
+            let body = ask(provider, system, user).await?;
             let hit = interview && guard::assessment(&body, &said).is_some();
             (if hit { WITHHELD_CHUNK.into() } else { body }, Vec::new())
         };
@@ -552,6 +588,15 @@ pub async fn refresh_chunks(
     config: &ProviderConfig,
     language: &str,
 ) -> Result<usize, String> {
+    refresh_chunks_checked(path, id, &NotesProvider::unchecked(config), language).await
+}
+
+pub(crate) async fn refresh_chunks_checked(
+    path: &Path,
+    id: &str,
+    provider: &NotesProvider<'_>,
+    language: &str,
+) -> Result<usize, String> {
     let owned = id.to_owned();
     let (team, interview, said, names, open, pending) = db(path, move |db| {
         let c = db.connection();
@@ -591,12 +636,11 @@ pub async fn refresh_chunks(
     let count = pending.len();
     for (chunk_id, lines, read_at) in pending {
         let body = if team {
-            parse_team_chunk(
-                &summarise_team(config, &lines, &open_items_text(&open), language, &names).await?,
-            )
-            .0
+            let (system, user) = team_prompts(&lines, &open_items_text(&open), language, &names);
+            parse_team_chunk(&ask(provider, system, user).await?).0
         } else {
-            let body = summarise_slice(config, &lines, language, interview, &names).await?;
+            let (system, user) = slice_prompts(&lines, language, interview, &names);
+            let body = ask(provider, system, user).await?;
             if interview && guard::assessment(&body, &said).is_some() {
                 WITHHELD_CHUNK.into()
             } else {
@@ -629,7 +673,16 @@ pub async fn maybe_chunk_items(
     config: &ProviderConfig,
     language: &str,
 ) -> Result<(bool, Vec<Continuation>), String> {
-    let (made, continued) = chunk_pending(path, id, config, language, false).await?;
+    maybe_chunk_items_checked(path, id, &NotesProvider::unchecked(config), language).await
+}
+
+pub(crate) async fn maybe_chunk_items_checked(
+    path: &Path,
+    id: &str,
+    provider: &NotesProvider<'_>,
+    language: &str,
+) -> Result<(bool, Vec<Continuation>), String> {
+    let (made, continued) = chunk_pending(path, id, provider, language, false).await?;
     Ok((made > 0, continued))
 }
 
@@ -650,6 +703,9 @@ fn question_bank(c: &Connection, meeting: &str) -> Result<String, crate::db::DbE
     Ok(out)
 }
 
+pub(crate) const NO_RECAP_PROVIDER: &str =
+    "Choose a configured AI provider in Settings to generate the recap.";
+
 pub async fn generate(
     path: &Path,
     id: &str,
@@ -657,12 +713,41 @@ pub async fn generate(
     language: &str,
     reconcile_items: bool,
 ) -> Result<(), String> {
+    let provider = config.as_ref().map(NotesProvider::unchecked);
+    generate_attempt(
+        path,
+        id,
+        provider.as_ref().ok_or_else(|| NO_RECAP_PROVIDER.into()),
+        language,
+        false,
+        reconcile_items,
+        |_| {},
+    )
+    .await
+}
+
+pub(crate) async fn generate_attempt(
+    path: &Path,
+    id: &str,
+    provider: Result<&NotesProvider<'_>, String>,
+    language: &str,
+    refresh: bool,
+    reconcile_items: bool,
+    mut on_saved: impl FnMut(&'static str) + Send,
+) -> Result<(), String> {
     let owned = id.to_owned();
-    db(path, move |db| {
+    let cutoff = db(path, move |db| {
         meetings::begin_recap(db.connection(), &owned)
     })
     .await?;
+    on_saved("pending");
     let result = async {
+        let provider = provider?;
+        if refresh {
+            refresh_chunks_checked(path, id, provider, language)
+                .await
+                .map_err(|e| format!("Could not refresh the meeting notes: {e}"))?;
+        }
         let owned = id.to_owned();
         let (settings, mode, interview, said) = db(path, move |db| {
             let mode = meetings::mode(db.connection(), &owned);
@@ -683,50 +768,76 @@ pub async fn generate(
             MeetingMode::TeamMeeting => &settings.recap_prompt_team,
             MeetingMode::Interviewer => &settings.recap_prompt_interviewer,
         };
-        match config {
-            None => {
-                Err("Choose a configured AI provider in Settings to generate the recap.".into())
-            }
-            Some(config) if interview => {
-                let owned = id.to_owned();
-                let bank = db(path, move |db| question_bank(db.connection(), &owned)).await?;
-                // The recap is evidence only: retry once, then withhold, if it passes judgement.
-                guard::with_retry(&said, |extra| {
-                    let prompt = format!("{prompt}\n\n{bank}\n\n{extra}");
-                    let config = &config;
-                    async move {
-                        notes(path, id, config, &prompt, language, false, reconcile_items).await
-                    }
-                })
-                .await
-            }
-            Some(config) => {
-                let team = mode == MeetingMode::TeamMeeting;
-                notes(path, id, &config, prompt, language, team, reconcile_items).await
-            }
+        if interview {
+            let owned = id.to_owned();
+            let bank = db(path, move |db| question_bank(db.connection(), &owned)).await?;
+            // The recap is evidence only: retry once, then withhold, if it passes judgement.
+            guard::with_retry(&said, |extra| {
+                let prompt = format!("{prompt}\n\n{bank}\n\n{extra}");
+                async move {
+                    notes(
+                        path,
+                        id,
+                        provider,
+                        &prompt,
+                        language,
+                        false,
+                        reconcile_items,
+                    )
+                    .await
+                }
+            })
+            .await
+        } else {
+            let team = mode == MeetingMode::TeamMeeting;
+            notes(path, id, provider, prompt, language, team, reconcile_items).await
         }
     }
-    .await;
-    if let Err(error) = db(path, {
-        let (id, result) = (id.to_owned(), result.clone());
+    .await
+    .and_then(|body| {
+        if body.trim().is_empty() {
+            Err("The provider returned empty notes.".into())
+        } else {
+            Ok(body)
+        }
+    });
+    let owned = id.to_owned();
+    let saved = db(path, {
+        let result = result.clone();
         move |db| {
             meetings::finish_recap(
                 db.connection(),
-                &id,
-                result.as_deref().map_err(String::as_str),
+                &owned,
+                result
+                    .as_deref()
+                    .map(|body| (body, cutoff.as_str()))
+                    .map_err(String::as_str),
             )
         }
     })
-    .await
-    {
-        tracing::warn!(%error, "failed to record recap completion");
-    }
-    if let Ok(text) = &result {
-        let (id, text) = (id.to_owned(), text.clone());
-        db(path, move |db| {
-            meetings::index_notes(db.connection(), &id, &text)
-        })
-        .await?;
+    .await;
+    match saved {
+        Ok(true) => on_saved(if result.is_ok() { "ready" } else { "failed" }),
+        Ok(false) => {}
+        Err(error) => {
+            let owned = id.to_owned();
+            if result.is_ok()
+                && matches!(
+                    db(path, move |db| {
+                        meetings::finish_recap(
+                            db.connection(),
+                            &owned,
+                            Err("Could not save the meeting notes."),
+                        )
+                    })
+                    .await,
+                    Ok(true)
+                )
+            {
+                on_saved("failed");
+            }
+            return Err(error);
+        }
     }
     result.map(|_| ())
 }
@@ -734,7 +845,7 @@ pub async fn generate(
 async fn notes(
     path: &Path,
     id: &str,
-    config: &ProviderConfig,
+    provider: &NotesProvider<'_>,
     prompt: &str,
     language: &str,
     team: bool,
@@ -758,17 +869,16 @@ async fn notes(
     // A short meeting skips the slice step: its raw words fit in one prompt.
     // A team meeting always chunks: that is where its items are extracted.
     if !team && saved.is_empty() && slice_len(&rest) == rest.len() {
-        return consolidate(
-            config,
+        let (system, user) = consolidate_prompts(
             &[meetings::format_lines(&spoken(&rest), &names)],
             prompt,
             language,
-        )
-        .await;
+        );
+        return ask(provider, system, user).await;
     }
     // Lines no chunk covers yet are summarised for the first time: keep their items, even on
     // Regenerate. Only re-summarised chunks (`refresh_chunks`) discard extracted items.
-    chunk_pending(path, id, config, language, true).await?;
+    chunk_pending(path, id, provider, language, true).await?;
     let owned = id.to_owned();
     let bodies = db(path, move |db| {
         let mut bodies: Vec<String> = meetings::chunks(db.connection(), &owned)?
@@ -797,7 +907,8 @@ async fn notes(
         Ok(bodies)
     })
     .await?;
-    consolidate(config, &bodies, prompt, language).await
+    let (system, user) = consolidate_prompts(&bodies, prompt, language);
+    ask(provider, system, user).await
 }
 
 #[cfg(test)]
