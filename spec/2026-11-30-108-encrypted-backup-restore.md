@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 108
 intent: intent/2026-11-30-108-encrypted-backup-restore.md
 ---
