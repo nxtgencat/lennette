@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 112
 intent: intent/2026-11-30-112-separate-same-app-calls.md
 ---
