@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 87
 intent: intent/2026-11-30-87-measure-multilingual-questions.md
 ---
