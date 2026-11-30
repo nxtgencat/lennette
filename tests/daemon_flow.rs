@@ -300,6 +300,39 @@ async fn questions_socket_mode_controls() {
     finish_questions_session(root, client, server).await;
 }
 
+#[tokio::test]
+async fn polish_question_negative_controls() {
+    let (root, daemon, mut client, server) = questions_session(false).await;
+    client
+        .checked("meeting.language.set", json!({"language": "pl"}))
+        .await;
+    client.checked("record.start", json!({})).await;
+    let mut triggered = Vec::new();
+    for (index, text) in [
+        "Czy to, czy tamto — wybór należy do was.",
+        "Dlaczego nie, od razu to wdrożymy.",
+        "Ile razy już to omawialiśmy, szkoda dalej tracić czas.",
+        "Powiedz mi, jak skończysz, że już można zaczynać.",
+        "Mógłbyś to zrobić jutro, ale wolę to dziś skończyć sam.",
+        "Opisz ryzyko jutro w swoim raporcie.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if measure_turn(&daemon, &mut client, 1, text, index as f64 * 3.0)
+            .await
+            .is_some()
+        {
+            triggered.push(text);
+        }
+    }
+    finish_questions_session(root, client, server).await;
+    assert!(
+        triggered.is_empty(),
+        "Automatic answers to negative controls: {triggered:?}"
+    );
+}
+
 #[derive(serde::Deserialize)]
 struct LabeledTurn {
     id: String,

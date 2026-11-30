@@ -341,7 +341,6 @@ struct Recording {
     since_ms: i64,
     stop: Arc<AtomicBool>,
     speech: Option<ProviderConfig>,
-    spoken_language: String,
     for_call: bool,
     call_class: String,
     kept: bool,
@@ -680,35 +679,6 @@ fn is_question(text: &str) -> bool {
         .iter()
         .any(|prefix| sentence.starts_with(prefix))
     })
-}
-
-fn is_question_in(text: &str, language: &str) -> bool {
-    if is_question(text) {
-        return true;
-    }
-    if !language
-        .split(['-', '_'])
-        .next()
-        .is_some_and(|code| code.eq_ignore_ascii_case("pl"))
-    {
-        return false;
-    }
-    let lower = text.trim_start().to_lowercase();
-    [
-        "czy ",
-        "dlaczego ",
-        "ile ",
-        "ilu ",
-        "jakie są ",
-        "mógłbyś ",
-        "mogłabyś ",
-        "powiedz mi ",
-        "wyjaśnij proszę ",
-        "opisz proszę ",
-        "możesz pokazać ",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
 }
 
 fn meaningful_remark(text: &str) -> bool {
@@ -2938,12 +2908,7 @@ impl Daemon {
                     meaningful_remark(&text)
                 }
                 AutoResponse::Off => false,
-                AutoResponse::Questions => is_question_in(
-                    &text,
-                    g.recording
-                        .as_ref()
-                        .map_or("", |recording| recording.spoken_language.as_str()),
-                ),
+                AutoResponse::Questions => is_question(&text),
                 AutoResponse::Pauses => meaningful_remark(&text),
             };
             if eligible {
@@ -3882,7 +3847,6 @@ impl Daemon {
             } else {
                 None
             };
-            let spoken_language = resolved.language.clone();
             let mut guard_speech = resolved;
             if let Some(config) = &speech {
                 guard_speech.config = config.clone();
@@ -3917,7 +3881,6 @@ impl Daemon {
                 since_ms,
                 stop: stop.clone(),
                 speech: speech.clone(),
-                spoken_language,
                 for_call,
                 call_class: if for_call {
                     g.call.window_class.clone()
@@ -8699,17 +8662,6 @@ mod command_tests {
         assert_eq!(settings.speech_language, "fr");
     }
 
-    #[test]
-    fn polish_question_prefix_requires_selected_polish() {
-        let text = "Czy wracamy do tego tematu";
-        for language in ["pl", "pl-PL", "pl_PL", "PL"] {
-            assert!(is_question_in(text, language));
-        }
-        for language in ["", "en", "no"] {
-            assert!(!is_question_in(text, language));
-        }
-    }
-
     #[tokio::test]
     async fn explicit_polish_locale_and_completed_turn_modes() {
         let d = daemon();
@@ -8741,28 +8693,28 @@ mod command_tests {
                     MeetingMode::General,
                     AutoResponse::Questions,
                     1,
-                    "Czy wracamy do tego tematu",
+                    "Czy wracamy do tego tematu?",
                     true,
                 ),
                 (
                     MeetingMode::General,
                     AutoResponse::Questions,
                     0,
-                    "Czy wracamy do tego tematu",
+                    "Czy wracamy do tego tematu?",
                     false,
                 ),
                 (
                     MeetingMode::General,
                     AutoResponse::Off,
                     1,
-                    "Czy wracamy do tego tematu",
+                    "Czy wracamy do tego tematu?",
                     false,
                 ),
                 (
                     MeetingMode::TeamMeeting,
                     AutoResponse::Questions,
                     1,
-                    "Czy wracamy do tego tematu",
+                    "Czy wracamy do tego tematu?",
                     false,
                 ),
                 (
@@ -10926,7 +10878,6 @@ mod command_tests {
             since_ms: 0,
             stop: Arc::new(AtomicBool::new(false)),
             speech: None,
-            spoken_language: String::new(),
             for_call: false,
             call_class: String::new(),
             kept: false,

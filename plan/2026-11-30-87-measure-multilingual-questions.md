@@ -41,5 +41,5 @@ Revert the optional detector change only and retain the fixture and evaluation. 
 
 ## Deviations
 
-- Norwegian audio evaluation remains tracked in #78. This implementation ships only the Polish candidate covered by the approved evaluation gate.
+- Norwegian audio evaluation remains tracked in #78. The Polish candidate answered four of six added confusable negative controls, so step 3 publishes measurements and keeps the production detector unchanged.
 - Guest binaries were compiled against the pinned environment and executed in disposable shell and desktop MicroVMs. The guest’s Nix store was mounted read-only.

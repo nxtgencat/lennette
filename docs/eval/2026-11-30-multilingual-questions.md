@@ -1,8 +1,9 @@
 # Multilingual Questions mode evaluation (#87)
 
-The Polish option improved held-out recall from 16.7% to 53.3% without
-adding a false automatic answer. The daemon uses it only when Polish is
-the effective spoken language selected at recording start.
+The Polish candidate answered 16 of 30 held-out questions versus 5 of 30
+at baseline. It also answered 4 of 6 added Polish statements that should
+have been skipped. The candidate failed the precision gate and this change
+ships the evaluation and regression tests.
 
 ## Provenance
 
@@ -68,6 +69,18 @@ below are median / p95 in milliseconds from turn end.
 |---|---|---|---|---|---|
 | dev | 5 | 425.2 / 475.8 | 429.1 / 487.6 | 426.1 / 483.3 | 430.2 / 494.7 |
 | held-out | 5 | 414.6 / 417.7 | 416.0 / 424.6 | 415.6 / 418.6 | 417.0 / 425.5 |
+
+## Additional Polish false-answer controls
+
+The first held-out split reused several development-set opening patterns
+and its negatives rarely resembled those patterns. An independent review
+identified this gap. Six original, easily confused statements were exercised
+through the same loopback socket harness using the explicit Polish spoken
+locale. The candidate answered four. The list and expected behavior are
+in `polish_question_negative_controls`. The candidate implementation can
+be reproduced from commit `298d4f6`. The starting fixture's recall gains
+describe these scripted patterns, and the paired timing includes a
+guest-type difference.
 
 ## PipeWire speech replay (guest)
 
