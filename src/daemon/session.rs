@@ -341,6 +341,7 @@ struct Recording {
     since_ms: i64,
     stop: Arc<AtomicBool>,
     speech: Option<ProviderConfig>,
+    spoken_language: String,
     for_call: bool,
     call_class: String,
     kept: bool,
@@ -679,6 +680,35 @@ fn is_question(text: &str) -> bool {
         .iter()
         .any(|prefix| sentence.starts_with(prefix))
     })
+}
+
+fn is_question_in(text: &str, language: &str) -> bool {
+    if is_question(text) {
+        return true;
+    }
+    if !language
+        .split(['-', '_'])
+        .next()
+        .is_some_and(|code| code.eq_ignore_ascii_case("pl"))
+    {
+        return false;
+    }
+    let lower = text.trim_start().to_lowercase();
+    [
+        "czy ",
+        "dlaczego ",
+        "ile ",
+        "ilu ",
+        "jakie są ",
+        "mógłbyś ",
+        "mogłabyś ",
+        "powiedz mi ",
+        "wyjaśnij proszę ",
+        "opisz proszę ",
+        "możesz pokazać ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
 }
 
 fn meaningful_remark(text: &str) -> bool {
@@ -2908,7 +2938,12 @@ impl Daemon {
                     meaningful_remark(&text)
                 }
                 AutoResponse::Off => false,
-                AutoResponse::Questions => is_question(&text),
+                AutoResponse::Questions => is_question_in(
+                    &text,
+                    g.recording
+                        .as_ref()
+                        .map_or("", |recording| recording.spoken_language.as_str()),
+                ),
                 AutoResponse::Pauses => meaningful_remark(&text),
             };
             if eligible {
@@ -3847,6 +3882,7 @@ impl Daemon {
             } else {
                 None
             };
+            let spoken_language = resolved.language.clone();
             let mut guard_speech = resolved;
             if let Some(config) = &speech {
                 guard_speech.config = config.clone();
@@ -3881,6 +3917,7 @@ impl Daemon {
                 since_ms,
                 stop: stop.clone(),
                 speech: speech.clone(),
+                spoken_language,
                 for_call,
                 call_class: if for_call {
                     g.call.window_class.clone()
@@ -8662,6 +8699,92 @@ mod command_tests {
         assert_eq!(settings.speech_language, "fr");
     }
 
+    #[test]
+    fn polish_question_prefix_requires_selected_polish() {
+        let text = "Czy wracamy do tego tematu";
+        for language in ["pl", "pl-PL", "pl_PL", "PL"] {
+            assert!(is_question_in(text, language));
+        }
+        for language in ["", "en", "no"] {
+            assert!(!is_question_in(text, language));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_polish_locale_and_completed_turn_modes() {
+        let d = daemon();
+        for (key, value) in [
+            ("speech_base_url", "http://127.0.0.1:9"),
+            ("speech_model", "fake"),
+            ("speech_provider", "openai-compatible-stt"),
+        ] {
+            d.handle("settings.set", json!({"key": key, "value": value}), None)
+                .await
+                .unwrap();
+        }
+        {
+            let g = d.inner.lock();
+            let settings = meeting_speech_settings(&g.settings, g.meeting_language.as_deref());
+            assert_eq!(d.speech_config(&settings, true).unwrap().language, "");
+        }
+        d.handle("meeting.language.set", json!({"language": "pl"}), None)
+            .await
+            .unwrap();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        {
+            let mut g = d.inner.lock();
+            let settings = meeting_speech_settings(&g.settings, g.meeting_language.as_deref());
+            assert_eq!(d.speech_config(&settings, true).unwrap().language, "pl");
+            assert!(g.recording.as_ref().unwrap().speech.is_none());
+            for (mode, auto, channel, text, expected) in [
+                (
+                    MeetingMode::General,
+                    AutoResponse::Questions,
+                    1,
+                    "Czy wracamy do tego tematu",
+                    true,
+                ),
+                (
+                    MeetingMode::General,
+                    AutoResponse::Questions,
+                    0,
+                    "Czy wracamy do tego tematu",
+                    false,
+                ),
+                (
+                    MeetingMode::General,
+                    AutoResponse::Off,
+                    1,
+                    "Czy wracamy do tego tematu",
+                    false,
+                ),
+                (
+                    MeetingMode::TeamMeeting,
+                    AutoResponse::Questions,
+                    1,
+                    "Czy wracamy do tego tematu",
+                    false,
+                ),
+                (
+                    MeetingMode::Interviewer,
+                    AutoResponse::Off,
+                    1,
+                    "Prowadziłem migrację danych w zespole.",
+                    true,
+                ),
+            ] {
+                g.settings.meeting_mode = mode;
+                g.settings.auto_response = auto;
+                Daemon::completed_turn(&mut g, channel, Some(text.into()));
+                assert_eq!(
+                    g.pending_question.take().as_deref(),
+                    expected.then_some(text)
+                );
+            }
+        }
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
     #[tokio::test]
     async fn meeting_language_lifecycle_and_speech_guard() {
         let d = daemon();
@@ -10803,6 +10926,7 @@ mod command_tests {
             since_ms: 0,
             stop: Arc::new(AtomicBool::new(false)),
             speech: None,
+            spoken_language: String::new(),
             for_call: false,
             call_class: String::new(),
             kept: false,

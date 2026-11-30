@@ -38,3 +38,8 @@ Use an isolated Nixarchy MicroVM for every test and debug run. Create a fresh gu
 ## Rollback
 
 Revert the optional detector change only and retain the fixture and evaluation. No migration or new configuration is required.
+
+## Deviations
+
+- Norwegian audio evaluation remains tracked in #78. This implementation ships only the Polish candidate covered by the approved evaluation gate.
+- Guest binaries were compiled against the pinned environment and executed in disposable shell and desktop MicroVMs. The guest’s Nix store was mounted read-only.
