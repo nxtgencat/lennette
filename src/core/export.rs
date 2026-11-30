@@ -1510,33 +1510,36 @@ fn restore_staged(
         {
             continue;
         }
-        let Some(stage) = entry_at(dir, &stage_name)? else {
+        let Ok(Some(stage)) = entry_at(dir, &stage_name) else {
             continue;
         };
-        let metadata = stage.metadata()?;
+        let Ok(metadata) = stage.metadata() else {
+            continue;
+        };
         if !metadata.is_dir()
             || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
+            || metadata.mode() & 0o777 != 0o700
         {
             continue;
         }
-        let names = directory_names(&stage)?;
+        let Ok(names) = directory_names(&stage) else {
+            continue;
+        };
         if let [name] = names.as_slice()
             && let Some(file) = files.iter().find(|file| OsStr::new(&file.name) == name)
             && entry_at(dir, name)?.is_none()
-            && let Some(entry) = entry_at(&stage, name)?
-            && matching_file(&entry, file)?.is_some()
+            && let Ok(Some(entry)) = entry_at(&stage, name)
+            && matching_file(&entry, file).is_ok_and(|matched| matched.is_some())
         {
             check_location()?;
             match move_noreplace(&stage, name, dir, name) {
                 Ok(()) => {
+                    check_location()?;
                     let restored = entry_at(dir, name)?.ok_or_else(changed_export)?;
                     if matching_file(&restored, file)?.is_none() {
-                        move_noreplace(dir, name, &stage, name)?;
                         return Err(changed_export());
                     }
                     let _ = fs::remove_dir(fd_path(dir).join(&stage_name));
-                    check_location()?;
                 }
                 Err(error)
                     if matches!(
@@ -1829,6 +1832,9 @@ mod tests {
         let stage = t.0.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
         mkdir(&copy).unwrap();
         mkdir(&stage).unwrap();
+        let unreadable = t.0.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
+        mkdir(&unreadable).unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o200)).unwrap();
         fs::copy(&path, copy.join("notes.md")).unwrap();
         fs::rename(&path, stage.join("notes.md")).unwrap();
         fs::write(&path, b"independent edit").unwrap();
@@ -1844,6 +1850,32 @@ mod tests {
         assert!(matching_file(&entry, &owned).unwrap().is_some());
         assert!(!stage.exists());
         assert_eq!(fs::read(copy.join("notes.md")).unwrap(), b"original notes");
+        assert!(unreadable.is_dir());
+    }
+
+    #[test]
+    fn recovery_leaves_a_file_replaced_after_restoration_in_place() {
+        let t = Tmp::new();
+        let dir = File::open(&t.0).unwrap();
+        let path = t.0.join("notes.md");
+        let owned = write_owned_file(&dir, "notes.md".into(), b"original notes").unwrap();
+        let stage = t.0.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
+        mkdir(&stage).unwrap();
+        fs::rename(&path, stage.join("notes.md")).unwrap();
+
+        let checks = std::cell::Cell::new(0);
+        assert!(
+            restore_staged(&dir, &[owned], || {
+                if checks.replace(checks.get() + 1) == 1 {
+                    fs::rename(&path, t.0.join("old.md"))?;
+                    fs::write(&path, b"external replacement")?;
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"external replacement");
+        assert_eq!(fs::read(t.0.join("old.md")).unwrap(), b"original notes");
     }
 
     #[test]
