@@ -1056,11 +1056,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1792505410,
-        "narHash": "sha256-kBjBh39W07HiA1MWIVrE/TBxEcKUOE8iKqTY9ap7kuE=",
+        "lastModified": 1794925137,
+        "narHash": "sha256-5AU+oX3O3CmI6H6NRHvziLAd3a70f6aU3WIJQdH0+qo=",
         "owner": "olafkfreund",
         "repo": "nixarchy-meeting-mode",
-        "rev": "05c4f32f8f2965a1021ab90f987a2ada33ee57a8",
+        "rev": "126670bc3bce0aba7910beca6c0a595d40cf834d",
         "type": "github"
       },
       "original": {
