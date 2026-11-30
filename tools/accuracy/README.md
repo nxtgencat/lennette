@@ -36,6 +36,11 @@ Choose exactly one of `--engine parakeet`, `--parakeet`, `--url URL`, or `--fake
 
 `--fake TEXT` returns TEXT for every chunk instead of calling an engine.
 
+## Multilingual Questions evaluation (#87)
+
+Frozen UTF-8 text labels for Questions-mode measurement live in `tests/fixtures/multilingual-questions.json` (`dev` and `held_out` splits for `pl`, `en`, and `mixed` controls, original scripted utterances only).
+Keep any replayed WAVs and run logs in the disposable guest (`~/.cache/meetingai-eval/` or guest-local paths) — never commit audio or personal call text. Record aggregate counts, recall, false answers, precision, and paired latency with provenance in `docs/eval/2026-11-30-multilingual-questions.md`.
+
 ## Norwegian evaluation sets (#70)
 
 All raw datasets and generated sets stay in `~/.cache/meetingai-eval/no/` (override the root with `MEETINGAI_EVAL_CACHE`).
