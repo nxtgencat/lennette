@@ -511,8 +511,8 @@ mod tests {
             },
         )
         .unwrap();
-        meetings::begin_recap(c, &m).unwrap();
-        meetings::index_notes(c, &m, "recap text").unwrap();
+        let cutoff = meetings::begin_recap(c, &m).unwrap();
+        meetings::finish_recap(c, &m, Ok(("recap text", &cutoff))).unwrap();
         c.execute(
             "INSERT INTO meeting_items (id, meeting_id, kind, text) VALUES ('i', ?1, 'action', 'x')",
             params![m],

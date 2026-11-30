@@ -26,7 +26,10 @@ Item {
     property var found: []        // settings.search results: { key, label, value }
     property string promptMode: "general"
     property string notes: ""
-    property bool notesStale: false   // notes.get: names or lines changed after the notes were written
+    property bool notesStale: false
+    property string recapStatus: ""
+    property string recapError: ""
+    property int notesRequest: 0
     property bool notesProcessing: false   // notes.get / notes.processing: background recap/export in flight
     property var notesChunks: []      // notes.get chunks: the timeline
     property var meetingItems: []     // items.list of the selected meeting
@@ -135,8 +138,11 @@ Item {
         root.selectedId = id;
         root.narrowNotes = s.kind === "meeting" && !root.wideNotes;
         root.menuFor = "";
+        root.error = "";
         root.notes = "";
         root.notesStale = false;
+        root.recapStatus = ""; root.recapError = "";
+        root.notesRequest++;
         root.notesProcessing = false;
         root.notesChunks = []; root.meetingItems = []; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
         if (s.kind !== "meeting") { root.notesPhase = ""; return; }
@@ -160,10 +166,13 @@ Item {
     // The reply lands only while that meeting is still selected; a live refresh keeps the old text until it does.
     function fetchNotes(meeting) {
         var id = String(meeting);
+        var request = ++root.notesRequest;
         root.client.send("notes.get", { meeting: meeting }, function(r) {
-            if (root.selectedId !== id) return;
+            if (root.selectedId !== id || root.notesRequest !== request) return;
             root.notes = r.ok ? String((r.data && r.data.text !== undefined) ? r.data.text : r.data) : String(r.error || "request failed");
             root.notesStale = r.ok && !!r.data && r.data.stale === true;
+            root.recapStatus = r.ok && r.data ? String(r.data.status || "") : "";
+            root.recapError = r.ok && r.data ? String(r.data.error || "") : "";
             root.notesProcessing = r.ok && !!r.data && r.data.processing === true;
             root.notesChunks = r.ok && r.data && Array.isArray(r.data.chunks) ? r.data.chunks : [];
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
@@ -347,10 +356,13 @@ Item {
             if (String(meeting) === root.selectedId) { root.fetchNotes(meeting); root.fetchMeetingView(meeting); }   // in place: no "Loading", the menu stays
         }
         function onNotesProcessing(meeting, processing) {
-            if (String(meeting) === root.selectedId) root.notesProcessing = processing;
+            if (String(meeting) !== root.selectedId) return;
+            root.notesProcessing = processing;
+            root.fetchNotes(meeting);
+            if (!processing) root.fetchMeetingView(meeting);
         }
         function onMeetingError(meeting, message) {
-            if (meeting === root.selectedId) root.error = message;
+            if (String(meeting) === root.selectedId) root.error = message;
         }
         function onExportDone(meeting, path) { if (root.notesMeeting !== null && String(root.notesMeeting) === String(meeting) && path !== "") root.exportStatus = "Exported to " + path; }
         function onProvidersChanged() { root.load(); }
@@ -660,16 +672,27 @@ Item {
                                 font.pixelSize: root.theme.caption
                             }
                         }
-                        Flow {   // header: out of date, and Regenerate
-                            visible: root.notesStale
+                        UiText {
+                            objectName: "recapAttempt"
+                            visible: root.recapStatus === "pending" || root.recapStatus === "failed"
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: root.recapStatus === "pending" ? "Writing notes…" : (root.recapError || "Could not write the meeting notes.")
+                            color: Commons.Color.popups.text
+                            font.pixelSize: root.theme.body
+                        }
+                        Flow {
+                            visible: root.notesStale || root.recapStatus === "failed"
                             width: parent.width
                             spacing: Style.spacing.xs
                             UiText {
                                 objectName: "notesStale"
+                                visible: root.notesStale
                                 height: root.theme.ctl
                                 verticalAlignment: Text.AlignVCenter
                                 textFormat: Text.PlainText
-                                text: "Names or lines changed after these notes were written"
+                                text: "These notes may be out of date"
                                 color: Commons.Color.popups.text
                                 opacity: root.theme.dim
                                 font.italic: true
@@ -677,18 +700,25 @@ Item {
                             }
                             IconButton {
                                 objectName: "regenerateNotes"
+                                visible: root.recapStatus !== "pending"
                                 ts: root.theme.ts
-                                text: "Regenerate"
+                                text: root.recapStatus === "failed" ? "Retry" : "Regenerate"
                                 bordered: true
                                 enabled: !root.notesProcessing
                                 opacity: enabled ? 1 : 0.5
                                 tooltipText: root.notesProcessing ? "Notes are processing" : "Write the notes again from the corrected transcript"
-                                onClicked: root.client.send("notes.regenerate", { meeting: root.selectedId }, function(r) { if (!r.ok) root.error = String(r.error || "request failed"); })
+                                onClicked: {
+                                    var meeting = root.selectedId;
+                                    root.error = "";
+                                    root.client.send("notes.regenerate", { meeting: meeting }, function(r) {
+                                        if (!r.ok && root.selectedId === meeting) root.error = String(r.error || "request failed");
+                                    });
+                                }
                             }
                         }
                         UiText {
                             objectName: "notesProcessing"
-                            visible: root.notesProcessing && root.notesPhase === "ready"
+                            visible: root.notesProcessing && root.notesPhase === "ready" && root.recapStatus !== "pending"
                             width: parent.width
                             textFormat: Text.PlainText
                             text: "Processing notes…"
@@ -699,7 +729,7 @@ Item {
                         }
                         UiText {
                             objectName: "notesStateText"
-                            visible: root.notesPhase !== "ready"
+                            visible: root.notesPhase !== "ready" && !(root.notesPhase === "empty" && root.recapStatus === "pending")
                             width: parent.width
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap

@@ -269,7 +269,13 @@ async fn ask(provider: &NotesProvider<'_>, system: String, user: String) -> Resu
         |_| {},
     );
     match tokio::time::timeout(Duration::from_secs(120), turn).await {
-        Ok(done) => done.map_err(|e| e.to_string()),
+        Ok(done) => done.map_err(|e| match e {
+            engine::ChatError::Status { status, .. } => {
+                format!("The provider returned HTTP {status}.")
+            }
+            engine::ChatError::Cli(_) => "The provider command failed.".into(),
+            other => other.to_string(),
+        }),
         Err(_) => Err("The recap request timed out. You can retry from the saved meeting.".into()),
     }
 }
@@ -697,6 +703,9 @@ fn question_bank(c: &Connection, meeting: &str) -> Result<String, crate::db::DbE
     Ok(out)
 }
 
+pub(crate) const NO_RECAP_PROVIDER: &str =
+    "Choose a configured AI provider in Settings to generate the recap.";
+
 pub async fn generate(
     path: &Path,
     id: &str,
@@ -705,22 +714,40 @@ pub async fn generate(
     reconcile_items: bool,
 ) -> Result<(), String> {
     let provider = config.as_ref().map(NotesProvider::unchecked);
-    generate_checked(path, id, provider.as_ref(), language, reconcile_items).await
+    generate_attempt(
+        path,
+        id,
+        provider.as_ref().ok_or_else(|| NO_RECAP_PROVIDER.into()),
+        language,
+        false,
+        reconcile_items,
+        |_| {},
+    )
+    .await
 }
 
-pub(crate) async fn generate_checked(
+pub(crate) async fn generate_attempt(
     path: &Path,
     id: &str,
-    provider: Option<&NotesProvider<'_>>,
+    provider: Result<&NotesProvider<'_>, String>,
     language: &str,
+    refresh: bool,
     reconcile_items: bool,
+    mut on_saved: impl FnMut(&'static str) + Send,
 ) -> Result<(), String> {
     let owned = id.to_owned();
-    db(path, move |db| {
+    let cutoff = db(path, move |db| {
         meetings::begin_recap(db.connection(), &owned)
     })
     .await?;
+    on_saved("pending");
     let result = async {
+        let provider = provider?;
+        if refresh {
+            refresh_chunks_checked(path, id, provider, language)
+                .await
+                .map_err(|e| format!("Could not refresh the meeting notes: {e}"))?;
+        }
         let owned = id.to_owned();
         let (settings, mode, interview, said) = db(path, move |db| {
             let mode = meetings::mode(db.connection(), &owned);
@@ -741,58 +768,76 @@ pub(crate) async fn generate_checked(
             MeetingMode::TeamMeeting => &settings.recap_prompt_team,
             MeetingMode::Interviewer => &settings.recap_prompt_interviewer,
         };
-        match provider {
-            None => {
-                Err("Choose a configured AI provider in Settings to generate the recap.".into())
-            }
-            Some(provider) if interview => {
-                let owned = id.to_owned();
-                let bank = db(path, move |db| question_bank(db.connection(), &owned)).await?;
-                // The recap is evidence only: retry once, then withhold, if it passes judgement.
-                guard::with_retry(&said, |extra| {
-                    let prompt = format!("{prompt}\n\n{bank}\n\n{extra}");
-                    async move {
-                        notes(
-                            path,
-                            id,
-                            provider,
-                            &prompt,
-                            language,
-                            false,
-                            reconcile_items,
-                        )
-                        .await
-                    }
-                })
-                .await
-            }
-            Some(provider) => {
-                let team = mode == MeetingMode::TeamMeeting;
-                notes(path, id, provider, prompt, language, team, reconcile_items).await
-            }
+        if interview {
+            let owned = id.to_owned();
+            let bank = db(path, move |db| question_bank(db.connection(), &owned)).await?;
+            // The recap is evidence only: retry once, then withhold, if it passes judgement.
+            guard::with_retry(&said, |extra| {
+                let prompt = format!("{prompt}\n\n{bank}\n\n{extra}");
+                async move {
+                    notes(
+                        path,
+                        id,
+                        provider,
+                        &prompt,
+                        language,
+                        false,
+                        reconcile_items,
+                    )
+                    .await
+                }
+            })
+            .await
+        } else {
+            let team = mode == MeetingMode::TeamMeeting;
+            notes(path, id, provider, prompt, language, team, reconcile_items).await
         }
     }
-    .await;
-    if let Err(error) = db(path, {
-        let (id, result) = (id.to_owned(), result.clone());
+    .await
+    .and_then(|body| {
+        if body.trim().is_empty() {
+            Err("The provider returned empty notes.".into())
+        } else {
+            Ok(body)
+        }
+    });
+    let owned = id.to_owned();
+    let saved = db(path, {
+        let result = result.clone();
         move |db| {
             meetings::finish_recap(
                 db.connection(),
-                &id,
-                result.as_deref().map_err(String::as_str),
+                &owned,
+                result
+                    .as_deref()
+                    .map(|body| (body, cutoff.as_str()))
+                    .map_err(String::as_str),
             )
         }
     })
-    .await
-    {
-        tracing::warn!(%error, "failed to record recap completion");
-    }
-    if let Ok(text) = &result {
-        let (id, text) = (id.to_owned(), text.clone());
-        db(path, move |db| {
-            meetings::index_notes(db.connection(), &id, &text)
-        })
-        .await?;
+    .await;
+    match saved {
+        Ok(true) => on_saved(if result.is_ok() { "ready" } else { "failed" }),
+        Ok(false) => {}
+        Err(error) => {
+            let owned = id.to_owned();
+            if result.is_ok()
+                && matches!(
+                    db(path, move |db| {
+                        meetings::finish_recap(
+                            db.connection(),
+                            &owned,
+                            Err("Could not save the meeting notes."),
+                        )
+                    })
+                    .await,
+                    Ok(true)
+                )
+            {
+                on_saved("failed");
+            }
+            return Err(error);
+        }
     }
     result.map(|_| ())
 }

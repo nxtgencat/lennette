@@ -133,7 +133,7 @@ CREATE TABLE IF NOT EXISTS meeting_recaps (
 , status TEXT NOT NULL DEFAULT 'pending'
 , error TEXT NOT NULL DEFAULT ''
 , updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-, read_at TEXT
+, read_at TEXT -- input cutoff of the last successful recap
 , PRIMARY KEY (meeting_id)
 , FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
 );
