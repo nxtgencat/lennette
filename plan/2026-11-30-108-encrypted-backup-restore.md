@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 108
 spec: spec/2026-11-30-108-encrypted-backup-restore.md
 coders:
