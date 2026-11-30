@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 109
 spec: spec/2026-11-30-109-unblock-recording.md
 coders:
