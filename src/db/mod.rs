@@ -208,8 +208,7 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(schema::SCHEMA).unwrap();
         c.execute_batch(
-            "ALTER TABLE meetings DROP COLUMN capture_interrupted;
-             INSERT INTO meetings (id, ended_at, duration_seconds)
+            "INSERT INTO meetings (id, ended_at, duration_seconds)
              VALUES ('open', NULL, 0), ('closed', '2026-11-29 12:00:00', 30);",
         )
         .unwrap();

@@ -43,3 +43,4 @@ Back up the database and keep additive recovery fields. Verify old binaries can 
 
 - The interrupted recap regression kills the live daemon after its loopback provider receives the request and observes the durable pending state before the kill. The shell check uses the Library notes harness.
 - Guest test binaries were compiled against the pinned environment and executed in disposable MicroVMs. The guest Nix store was mounted read-only.
+- The existing database upgrade adds the recovery flag to both fresh and legacy databases after the series and mode columns, so both schemas have the same shape.

@@ -78,7 +78,6 @@ CREATE TABLE IF NOT EXISTS meetings (
 , started_at TEXT NOT NULL DEFAULT (datetime('now'))
 , ended_at TEXT
 , duration_seconds INTEGER NOT NULL DEFAULT 0
-, capture_interrupted INTEGER NOT NULL DEFAULT 0
 , PRIMARY KEY (id)
 );
 
