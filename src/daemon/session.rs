@@ -253,16 +253,21 @@ struct VoiceCheck {
     failed: AtomicBool,
     load: Mutex<()>,
     /// Checks still running, and the wake-up for whoever waits for them.
-    pending: std::sync::atomic::AtomicUsize,
+    pending: Mutex<BTreeMap<String, usize>>,
     done: tokio::sync::Notify,
 }
 
 /// Counts a running check; dropping it (even on a panic) lets waiters go on.
-struct CheckGuard(Arc<Daemon>);
+struct CheckGuard(Arc<Daemon>, String);
 
 impl Drop for CheckGuard {
     fn drop(&mut self) {
-        self.0.voice.pending.fetch_sub(1, Ordering::AcqRel);
+        let mut pending = self.0.voice.pending.lock();
+        let count = pending.get_mut(&self.1).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            pending.remove(&self.1);
+        }
         self.0.voice.done.notify_waiters();
     }
 }
@@ -341,6 +346,7 @@ struct Recording {
     since_ms: i64,
     stop: Arc<AtomicBool>,
     speech: Option<ProviderConfig>,
+    local: bool,
     for_call: bool,
     call_class: String,
     kept: bool,
@@ -465,8 +471,11 @@ struct Inner {
     stopping: Option<Stopping>,
     sound: SoundClock,
     meeting_id: Option<String>,
-    /// Set from the moment recording ends until its notes are written.
+    /// The meeting whose final audio and voice labels are being drained.
     finishing_meeting: Option<String>,
+    // None means privacy could not be established. Once local-only, a job stays local-only.
+    artifacts: BTreeMap<String, NotesArtifact>,
+    rolling: BTreeMap<String, Option<bool>>,
     handoff: Option<Handoff>,
     handoff_seq: u64,
     resume_meeting: Option<String>,
@@ -509,7 +518,7 @@ struct Inner {
     shown_earlier: HashSet<String>,
     /// The calendar event on now (a conference link), when `calendar_enabled`.
     calendar: Option<super::calendar::Event>,
-    /// A meeting named from a call window or the calendar: the notes keep that title.
+    /// A meeting with an explicit or calendar title that the notes preserve.
     named_meeting: Option<String>,
 }
 
@@ -541,7 +550,6 @@ pub struct Daemon {
     capture: bool,
     tx: broadcast::Sender<Value>,
     pub shutdown: Notify,
-    chunking: AtomicBool,
     /// Bumped by Cancel and a session reset: a `chat.send` still preparing (screenshot delay) drops out.
     send_epoch: AtomicU64,
     autoshots_epoch: AtomicU64,
@@ -576,6 +584,69 @@ pub struct Daemon {
     voice: VoiceCheck,
     enrolling: AtomicBool,
     inner: Mutex<Inner>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotesJobKind {
+    Rolling,
+    Finalize,
+    Regenerate,
+}
+
+struct NotesArtifact {
+    kind: NotesJobKind,
+    local: Option<bool>,
+}
+
+struct NotesJob {
+    daemon: Arc<Daemon>,
+    meeting: String,
+    kind: NotesJobKind,
+    saved_status: Option<&'static str>,
+}
+
+impl NotesJob {
+    fn local(&self, g: &mut Inner) -> Result<bool, String> {
+        let current = self.daemon.meeting_privacy(g, &self.meeting);
+        let known = if self.kind == NotesJobKind::Rolling {
+            g.rolling.get_mut(&self.meeting).unwrap()
+        } else {
+            &mut g.artifacts.get_mut(&self.meeting).unwrap().local
+        };
+        *known = known.zip(current).map(|(before, now)| before || now);
+        known.ok_or_else(|| "Could not verify the meeting's privacy settings.".into())
+    }
+
+    fn authorize(&self, config: &ProviderConfig) -> Result<(), String> {
+        if self.local(&mut self.daemon.inner.lock())? && !local_notes_provider(config) {
+            return Err("This meeting is local-only. Its notes require a local provider.".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NotesJob {
+    fn drop(&mut self) {
+        let mut g = self.daemon.inner.lock();
+        if self.kind == NotesJobKind::Rolling {
+            g.rolling.remove(&self.meeting);
+        } else {
+            g.artifacts.remove(&self.meeting);
+            self.daemon.emit(
+                "notes.processing",
+                json!({"meeting": self.meeting, "processing": false}),
+            );
+            if g.recording.is_none() && g.resume_meeting.as_deref() == Some(&self.meeting) {
+                self.daemon.emit_state(&g);
+            }
+            if let Some(status) = self.saved_status {
+                self.daemon.emit(
+                    "notes.updated",
+                    json!({"meeting": self.meeting, "status": status}),
+                );
+            }
+        }
+    }
 }
 
 /// Mic and system loudness from interleaved stereo (L = mic, R = system),
@@ -811,6 +882,10 @@ fn stays_local(config: &ProviderConfig) -> bool {
                         .is_ok_and(|ip| ip.is_loopback())
             });
     loopback && config.id != "ollama-cloud" && !config.model.to_lowercase().ends_with("-cloud")
+}
+
+fn local_notes_provider(config: &ProviderConfig) -> bool {
+    (config.id == "ollama" || config.id.starts_with("custom-")) && stays_local(config)
 }
 
 /// Why speech-to-text is not ready, for the provider that is selected.
@@ -1362,7 +1437,6 @@ impl Daemon {
             capture: options.capture,
             tx,
             shutdown: Notify::new(),
-            chunking: AtomicBool::new(false),
             send_epoch: AtomicU64::new(0),
             autoshots_epoch: AtomicU64::new(0),
             elig_gen: AtomicU64::new(0),
@@ -1423,6 +1497,8 @@ impl Daemon {
                 effective: (String::new(), String::new()),
                 loading: false,
                 finishing_meeting: None,
+                artifacts: BTreeMap::new(),
+                rolling: BTreeMap::new(),
                 handoff: None,
                 // tokens never repeat across daemon restarts: the shell remembers the last one it handled
                 handoff_seq: now_ms().max(0) as u64,
@@ -1510,7 +1586,7 @@ impl Daemon {
             "language_hint": language_hint,
             "recording": g.recording.as_ref().is_some_and(|r| !r.stop.load(Ordering::Relaxed)),
             "handoff": g.handoff.as_ref().filter(|h| g.recording.is_none() && g.finishing_meeting.is_none() && h.at.elapsed() < Duration::from_secs(120)).map(|h| h.token),
-            // the old notes are still being saved for a handoff: the shell waits for the token instead of starting now
+            // The old transcript is still draining. The shell waits for the handoff token.
             "handoff_pending": g.handoff.as_ref().is_some_and(|h| (g.recording.is_some() || g.finishing_meeting.is_some()) && h.at.elapsed() < Duration::from_secs(120)),
             "since": g.recording.as_ref().map_or(0, |r| r.since_ms),
             "for_call": g.recording.as_ref().is_some_and(|r| r.for_call && !r.stop.load(Ordering::Relaxed)),
@@ -1522,7 +1598,8 @@ impl Daemon {
             "series": g.series,
             "candidate": g.candidate,
             "consent": g.consent,
-            "finishing": g.finishing_meeting.is_some(),   // stopped, notes still being written
+            "finishing": g.finishing_meeting.is_some() || g.recording.as_ref().is_some_and(|r| r.stop.load(Ordering::Relaxed)),
+            "resume_blocked": g.resume_meeting.as_ref().is_some_and(|id| g.artifacts.contains_key(id)),
             "autoshots": {"on": g.autoshots.as_ref().is_some_and(|a| !a.at_limit), "count": g.autoshots.as_ref().map_or(0, |a| a.count), "at_limit": g.autoshots.as_ref().is_some_and(|a| a.at_limit), "paused": g.autoshots.as_ref().and_then(|a| Self::auto_eligible(g, &a.target, true).err().or(a.paused))},
             "capture": g.pending_capture.is_some(),   // a screenshot waits for the next question
             "meeting": g.meeting_id.as_ref().or(g.resume_meeting.as_ref()),
@@ -1861,7 +1938,7 @@ impl Daemon {
             for _ in 0..1200 {
                 let done = {
                     let g = me.inner.lock();
-                    g.recording.is_none() && g.finishing_meeting.is_none()
+                    g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
                 };
                 if done {
                     break;
@@ -1928,7 +2005,7 @@ impl Daemon {
         plan_chain(chosen, model, live, usable)
             .into_iter()
             .filter_map(|(id, m)| self.provider_config(&id, &m))
-            .filter(|c| !local || stays_local(c))
+            .filter(|c| !local || local_notes_provider(c))
             .collect()
     }
 
@@ -1947,6 +2024,60 @@ impl Daemon {
                     .flatten()
                     .is_some_and(|c| c.local_only)
             })
+    }
+
+    fn meeting_privacy(&self, g: &Inner, id: &str) -> Option<bool> {
+        let c = g.db.connection();
+        c.query_row("SELECT 1 FROM meetings WHERE id=?1", [id], |_| Ok(()))
+            .ok()?;
+        let candidate = candidates::for_meeting(c, id).ok()?;
+        let active = g.meeting_id.as_deref() == Some(id);
+        if active
+            && let Some(expected) = &g.candidate
+            && candidate.as_ref().map(|c| &c.id) != Some(expected)
+        {
+            return None;
+        }
+        Some(
+            candidate.is_some_and(|c| c.local_only)
+                || (active
+                    && (self.local_only.load(Ordering::Relaxed)
+                        || g.recording.as_ref().is_some_and(|r| r.local))),
+        )
+    }
+
+    fn register_notes(
+        self: &Arc<Self>,
+        g: &mut Inner,
+        meeting: &str,
+        kind: NotesJobKind,
+    ) -> Option<NotesJob> {
+        let mut local = self.meeting_privacy(g, meeting);
+        if kind == NotesJobKind::Rolling {
+            if g.rolling.contains_key(meeting) {
+                return None;
+            }
+            g.rolling.insert(meeting.to_owned(), local);
+        } else {
+            if g.artifacts.contains_key(meeting) {
+                return None;
+            }
+            if let Some(rolling) = g.rolling.get(meeting) {
+                local = local.zip(*rolling).map(|(a, b)| a || b);
+            }
+            g.artifacts
+                .insert(meeting.to_owned(), NotesArtifact { kind, local });
+            self.emit(
+                "notes.processing",
+                json!({"meeting": meeting, "processing": true}),
+            );
+        }
+        Some(NotesJob {
+            daemon: self.clone(),
+            meeting: meeting.to_owned(),
+            kind,
+            saved_status: None,
+        })
     }
 
     /// Chat and probes must not assess when this is an interview (mode or candidate).
@@ -3025,7 +3156,7 @@ impl Daemon {
                             self.schedule_auto(g, Duration::from_secs(10));
                         }
                         if let Some(id) = g.meeting_id.clone() {
-                            self.spawn_chunk(id);
+                            self.spawn_chunk(g, id);
                         }
                     }
                     for turn in completed {
@@ -3150,28 +3281,27 @@ impl Daemon {
     }
 
     /// Write a rolling-notes chunk when 8k characters or 5 minutes have built up.
-    fn spawn_chunk(self: &Arc<Self>, meeting: String) {
-        if self.chunking.swap(true, Ordering::AcqRel) {
+    fn spawn_chunk(self: &Arc<Self>, g: &mut Inner, meeting: String) {
+        let Some(job) = self.register_notes(g, &meeting, NotesJobKind::Rolling) else {
             return;
-        }
-        struct Chunking(Arc<Daemon>);
-        impl Drop for Chunking {
-            fn drop(&mut self) {
-                self.0.chunking.store(false, Ordering::Release);
-            }
-        }
-        let chunking = Chunking(self.clone());
+        };
         let me = self.clone();
         tokio::spawn(async move {
-            let _chunking = chunking;
             #[cfg(test)]
             if me.chunk_panic.load(Ordering::Relaxed) {
                 panic!("test: chunk task panicked");
             }
+            let _serial = me.notes.lock().await;
             let (config, language) = {
-                let g = me.inner.lock();
+                let mut g = me.inner.lock();
+                if g.meeting_id.as_deref() != Some(&meeting) {
+                    return;
+                }
+                let Ok(local) = job.local(&mut g) else {
+                    return;
+                };
                 (
-                    me.chat_config(&g.settings, me.local_for(g.db.connection(), Some(&meeting))),
+                    me.chat_config(&g.settings, local),
                     meeting_answer_language(
                         g.db.connection(),
                         &meeting,
@@ -3180,10 +3310,15 @@ impl Daemon {
                 )
             };
             if let Some(config) = config {
-                let _serial = me.notes.lock().await;
-                // After the notes lock, so a line that arrived while waiting for it is checked too.
-                me.settle_checks().await;
-                match recap::maybe_chunk_items(&me.db_path, &meeting, &config, &language).await {
+                me.settle_checks(&meeting).await;
+                let provider = recap::NotesProvider {
+                    config: &config,
+                    client: Some(recap::meeting_client(local_notes_provider(&config))),
+                    authorize: &|| job.authorize(&config),
+                };
+                match recap::maybe_chunk_items_checked(&me.db_path, &meeting, &provider, &language)
+                    .await
+                {
                     Err(error) => tracing::warn!(%error, "could not write a notes chunk"),
                     Ok((made, continued)) => {
                         if made {
@@ -3192,21 +3327,18 @@ impl Daemon {
                                 me.emit("items.updated", json!({"meeting": meeting}));
                             }
                         }
-                        let pick = {
-                            let mut g = me.inner.lock();
-                            let next = continued
-                                .iter()
-                                .find(|c| !g.shown_earlier.contains(&c.item.id));
-                            match next {
-                                Some(c) if earlier_due(&mut g.last_earlier, Instant::now()) => {
-                                    g.shown_earlier.insert(c.item.id.clone());
-                                    Some(c.clone())
-                                }
-                                _ => None,
-                            }
-                        };
-                        if let Some(c) = pick {
+                        let mut g = me.inner.lock();
+                        if g.meeting_id.as_deref() != Some(&meeting) {
+                            return;
+                        }
+                        let next = continued
+                            .iter()
+                            .find(|c| !g.shown_earlier.contains(&c.item.id));
+                        if let Some(c) = next
+                            && earlier_due(&mut g.last_earlier, Instant::now())
+                        {
                             let i = &c.item;
+                            g.shown_earlier.insert(i.id.clone());
                             me.emit(
                                 "earlier_item",
                                 json!({"item": {"id": i.id, "kind": i.kind, "text": i.text,
@@ -3821,7 +3953,27 @@ impl Daemon {
             let resolved = resolve_speech(&effective_settings);
             // Refuse before the consent prompt; the notice for unknown support comes below.
             speech_guard(&resolved)?;
-            let local = self.local_now(g);
+            if !new
+                && g.resume_meeting
+                    .as_ref()
+                    .is_some_and(|id| g.artifacts.contains_key(id))
+            {
+                return Err("The meeting's notes are still processing. Start a new meeting or try again shortly.".into());
+            }
+            let fresh = new && g.resume_meeting.is_some();
+            if !fresh
+                && let Some(candidate) = &g.candidate
+                && let Some(previous) = candidates::get(g.db.connection(), candidate)
+                    .map_err(|e| e.to_string())?
+                    .and_then(|c| c.meeting_id)
+                && g.artifacts.contains_key(&previous)
+            {
+                return Err(
+                    "The candidate's prior meeting notes are still processing. Try again shortly."
+                        .into(),
+                );
+            }
+            let local = !fresh && self.local_now(g);
             if local && self.speech_config(&effective_settings, true).is_none() {
                 return Err(
                     "local_only: this interview needs a ready loopback speech-to-text provider."
@@ -3829,8 +3981,10 @@ impl Daemon {
                 );
             }
             // Any session with a candidate is an interview, whatever the mode button says.
-            if g.candidate.is_some() || g.settings.meeting_mode == MeetingMode::Interviewer {
-                if !consent && !g.consent {
+            if (!fresh && g.candidate.is_some())
+                || g.settings.meeting_mode == MeetingMode::Interviewer
+            {
+                if !consent && (fresh || !g.consent) {
                     return Err("consent_required: Tell the candidate this interview is being recorded and transcribed, and screenshots may be captured.".into());
                 }
                 g.consent = true;
@@ -3883,6 +4037,7 @@ impl Daemon {
                 since_ms,
                 stop: stop.clone(),
                 speech: speech.clone(),
+                local,
                 for_call,
                 call_class: if for_call {
                     g.call.window_class.clone()
@@ -3984,6 +4139,8 @@ impl Daemon {
                     g.consent = consent;
                     self.local_only.store(local_only, Ordering::Relaxed);
                     g.meeting_language = language;
+                } else {
+                    g.consent = consent && g.settings.meeting_mode == MeetingMode::Interviewer;
                 }
             }
             let outcome = if self.capture && session.is_none() {
@@ -3995,16 +4152,17 @@ impl Daemon {
             } else {
                 // Name it at creation so the list never shows a blank title.
                 let given: String = title.trim().chars().take(120).collect();
-                // The calendar event on now names the meeting for good; a window title is only the
-                // starting name and the AI still re-titles it.
+                // Preserve explicit titles and calendar names. A call window is a starting name.
                 let now = now_ms();
                 let cal = g
                     .calendar
                     .as_ref()
                     .filter(|e| e.current(now))
                     .map(|e| e.title.clone());
+                let call_window_name =
+                    reason == "call" || (origin == "shell" && g.call.call == "call");
+                let named = cal.is_some() || (!call_window_name && !given.is_empty());
                 let name = cal
-                    .clone()
                     .or_else(|| (!given.is_empty()).then_some(given))
                     .unwrap_or_else(|| format!("Session · {}", clock()));
                 let started = meetings::start(
@@ -4016,7 +4174,9 @@ impl Daemon {
                     g.settings.meeting_mode,
                 )
                 .map_err(|e| e.to_string());
-                if let (Ok(id), Some(_)) = (&started, &cal) {
+                if let Ok(id) = &started
+                    && named
+                {
                     g.named_meeting = Some(id.clone());
                 }
                 started
@@ -4321,18 +4481,58 @@ impl Daemon {
 
     async fn finish_recording(self: &Arc<Self>, meeting: &str) {
         {
-            let mut guard = self.inner.lock();
-            let g = &mut *guard;
+            let mut g = self.inner.lock();
+            if g.meeting_id.as_deref() != Some(meeting) || g.finishing_meeting.is_some() {
+                return;
+            }
+            let announced = g
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.stop.swap(true, Ordering::Relaxed));
             g.finishing_meeting = Some(meeting.to_owned());
+            if !announced {
+                self.emit_state(&g);
+            }
+        }
+        self.settle_checks(meeting).await;
+        let work = {
+            let mut g = self.inner.lock();
             if let Some(tap) = g.tap.take() {
                 tap.finish();
             }
-            if let Some(r) = g.recording.take() {
+            if let Some(r) = &g.recording {
                 g.last_elapsed = g.meeting_offset + r.started.elapsed().as_secs_f64();
             }
-            self.cancel_countdown(g, "finish_recording");
+            self.cancel_countdown(&mut g, "finish_recording");
             g.sound = SoundClock::default();
-            let _ = meetings::finish(g.db.connection(), meeting, g.last_elapsed as i64);
+            let c = g.db.connection();
+            let ended = meetings::finish(c, meeting, g.last_elapsed as i64)
+                .map_err(|error| error.to_string())
+                .and_then(|()| {
+                    (c.changes() == 1)
+                        .then_some(())
+                        .ok_or("Meeting was not updated.".into())
+                });
+            let work = match ended {
+                Ok(()) => self
+                    .register_notes(&mut g, meeting, NotesJobKind::Finalize)
+                    .map(|job| {
+                        // A resumed meeting already has a title, including titles from older sessions.
+                        let named = g.named_meeting.as_deref() == Some(meeting)
+                            || g.resume_meeting.as_deref() == Some(meeting);
+                        let fallback_language = g.settings.response_language.clone();
+                        (job, named, fallback_language)
+                    }),
+                Err(error) => {
+                    self.meeting_error(
+                        meeting,
+                        format!("Could not save the end of the meeting: {error}"),
+                    );
+                    None
+                }
+            };
+            g.recording = None;
+            g.finishing_meeting = None;
             g.meeting_id = None;
             g.ring = MicRing::new(VOICE_RING_SECONDS, audio::SAMPLE_RATE);
             // Retain the session so Play resumes the same meeting.
@@ -4342,14 +4542,25 @@ impl Daemon {
             g.pending_created = None;
             g.pending_since = None;
             if g.automatic_inflight {
-                self.interrupt(g);
+                self.interrupt(&mut g);
             }
-            self.emit_state(g);
+            self.emit_state(&g);
+            work
+        };
+        if let Some((job, named, language)) = work {
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.write_meeting_artifacts(job, true, named, &language)
+                    .await;
+            });
         }
-        self.finish_meeting_artifacts(meeting, true, false).await;
-        let mut g = self.inner.lock();
-        g.finishing_meeting = None;
-        self.emit_state(&g); // the shell shows "Finishing" until it hears this
+    }
+
+    fn meeting_error(&self, meeting: &str, message: impl Into<String>) {
+        self.emit(
+            "error",
+            json!({"meeting": meeting, "message": message.into()}),
+        );
     }
 
     async fn delete_screenshot(&self, id: i64) -> Result<Value, String> {
@@ -4438,8 +4649,12 @@ impl Daemon {
         };
         let id = meeting.to_owned();
         tokio::task::spawn_blocking(move || {
-            let db = Database::open(&db_path).map_err(|e| e.to_string())?;
-            let c = db.connection();
+            let db = Database::open_existing(&db_path).map_err(|e| e.to_string())?;
+            let snapshot = db
+                .connection()
+                .unchecked_transaction()
+                .map_err(|e| e.to_string())?;
+            let c = &snapshot;
             type Row = (String, String, Option<String>, i64, String, String, String);
             let row: Option<Row> = c
                 .query_row(
@@ -4544,6 +4759,8 @@ impl Daemon {
                 docs,
             };
 
+            snapshot.commit().map_err(|e| e.to_string())?;
+            let c = db.connection();
             let folder = export::place(&root, previous.as_deref().map(Path::new), &export)
                 .map_err(|e| e.to_string())?;
             // Remember the folder before filling it, so a failed fill never orphans it.
@@ -4559,28 +4776,62 @@ impl Daemon {
         .inspect(|path| self.emit("export.done", json!({"meeting": meeting, "path": path})))
     }
 
-    /// Name the meeting, then summarise what is left and consolidate every chunk.
+    #[cfg(test)]
     async fn finish_meeting_artifacts(
         self: &Arc<Self>,
         meeting: &str,
         export: bool,
         regenerate: bool,
     ) {
-        self.settle_checks().await;
+        let (job, named, language) = {
+            let mut g = self.inner.lock();
+            let kind = if regenerate {
+                NotesJobKind::Regenerate
+            } else {
+                NotesJobKind::Finalize
+            };
+            let job = self.register_notes(&mut g, meeting, kind).unwrap();
+            (
+                job,
+                g.named_meeting.as_deref() == Some(meeting),
+                g.settings.response_language.clone(),
+            )
+        };
+        self.write_meeting_artifacts(job, export, named, &language)
+            .await;
+    }
+
+    /// Name the meeting, then summarise what is left and consolidate every chunk.
+    async fn write_meeting_artifacts(
+        &self,
+        mut job: NotesJob,
+        export: bool,
+        named: bool,
+        fallback_language: &str,
+    ) {
+        let meeting = job.meeting.as_str();
+        let regenerate = job.kind == NotesJobKind::Regenerate;
         let _serial = self.notes.lock().await;
-        let (config, language, body, local, interview, said, named) = {
-            let g = self.inner.lock();
+        let (config, language, body, local, interview, said, original_title) = {
+            let mut g = self.inner.lock();
+            let local = job.local(&mut g);
             let c = g.db.connection();
-            let local = self.local_for(c, Some(meeting));
             let names = meetings::speaker_names(c, meeting).unwrap_or_default();
             (
-                self.chat_config(&g.settings, local),
-                meeting_answer_language(c, meeting, &g.settings.response_language),
+                local
+                    .as_ref()
+                    .ok()
+                    .and_then(|local| self.chat_config(&g.settings, *local)),
+                meeting_answer_language(c, meeting, fallback_language),
                 meetings::transcript_excerpt(c, meeting, 6000, &names).unwrap_or_default(),
                 local,
-                candidates::for_meeting(c, meeting).ok().flatten().is_some(),
+                meetings::mode(c, meeting) == MeetingMode::Interviewer
+                    || candidates::for_meeting(c, meeting).ok().flatten().is_some(),
                 candidates::said(c, meeting),
-                g.named_meeting.as_deref() == Some(meeting),
+                meetings::get(c, meeting)
+                    .ok()
+                    .flatten()
+                    .map(|row| row.title),
             )
         };
         let finalize = || async {
@@ -4607,25 +4858,41 @@ impl Daemon {
                 if !has_folder {
                     self.emit("export.folder_needed", json!({"meeting": meeting}));
                 } else if let Err(error) = self.export_meeting(meeting).await {
-                    self.error(format!("Could not export the meeting: {error}"));
+                    self.meeting_error(meeting, format!("Could not export the meeting: {error}"));
                 }
             }
         };
+        let authorize = || job.authorize(config.as_ref().ok_or(recap::NO_RECAP_PROVIDER)?);
+        let provider = config.as_ref().map(|config| recap::NotesProvider {
+            config,
+            client: Some(recap::meeting_client(local_notes_provider(config))),
+            authorize: &authorize,
+        });
         if !regenerate
             && !named
             && !body.trim().is_empty()
-            && let Some(config) = &config
-            && let Some(title) = titling::request_title(&engine::http_client(), config, &body).await
+            && let Some(original_title) = original_title
+            && let Some(provider) = &provider
+            && let Some(client) = provider.client
+            && authorize().is_ok()
+            && let Some(title) = titling::request_title(client, provider.config, &body).await
         {
             let title = neutral_title(title, interview, &said);
             let g = self.inner.lock();
-            let _ = meetings::rename(g.db.connection(), meeting, &title);
+            let _ = g.db.connection().execute(
+                "UPDATE meetings SET title=?2 WHERE id=?1 AND title=?3",
+                rusqlite::params![meeting, title, original_title],
+            );
         }
-        let missing_local = local && config.is_none();
+        let mut saved_status = None;
         let result = recap::generate_attempt(
             &self.db_path,
             meeting,
-            config,
+            provider.as_ref().ok_or_else(|| match local {
+                Ok(true) => no_model(true),
+                Ok(false) => recap::NO_RECAP_PROVIDER.into(),
+                Err(error) => error,
+            }),
             &language,
             regenerate,
             !regenerate,
@@ -4633,23 +4900,28 @@ impl Daemon {
                 if status == "ready" {
                     Self::refresh_restored_source(&mut self.inner.lock(), meeting);
                 }
-                let event = if status == "pending" {
-                    "notes.attempt_started"
+                if status == "pending" {
+                    self.emit(
+                        "notes.attempt_started",
+                        json!({"meeting": meeting, "status": status}),
+                    );
                 } else {
-                    "notes.updated"
-                };
-                self.emit(event, json!({"meeting": meeting, "status": status}));
+                    saved_status = Some(status);
+                }
             },
         )
         .await;
         if let Err(error) = result {
-            self.error(if missing_local {
-                no_model(true)
-            } else {
-                format!("Could not write the meeting notes: {error}")
-            });
+            self.meeting_error(
+                meeting,
+                format!("Could not write the meeting notes: {error}"),
+            );
         }
         finalize().await;
+        // Release the job before announcing completion so Retry can run immediately.
+        job.saved_status = saved_status;
+        drop(_serial);
+        drop(job);
     }
 
     // ----- owner voice ----------------------------------------------------
@@ -4694,13 +4966,13 @@ impl Daemon {
     }
 
     /// Wait (bounded) until no voice check is running, so notes read the final labels.
-    async fn settle_checks(&self) {
+    async fn settle_checks(&self, meeting: &str) {
         let wait = async {
             loop {
                 let woken = self.voice.done.notified();
                 tokio::pin!(woken);
                 woken.as_mut().enable();
-                if self.voice.pending.load(Ordering::Acquire) == 0 {
+                if !self.voice.pending.lock().contains_key(meeting) {
                     return;
                 }
                 woken.await;
@@ -4727,8 +4999,13 @@ impl Daemon {
         let Some(heard) = g.ring.cut(span.0, span.1) else {
             return;
         };
-        self.voice.pending.fetch_add(1, Ordering::AcqRel);
-        let guard = CheckGuard(self.clone());
+        *self
+            .voice
+            .pending
+            .lock()
+            .entry(meeting.clone())
+            .or_default() += 1;
+        let guard = CheckGuard(self.clone(), meeting.clone());
         let me = self.clone();
         drop(runtime.spawn_blocking(move || {
             let _guard = guard;
@@ -4745,8 +5022,8 @@ impl Daemon {
         let mut guard = self.inner.lock();
         let g = &mut *guard;
         let changed = g.db.connection().execute(
-            "UPDATE meeting_lines SET who='room' WHERE id=?1 AND who='me'",
-            [row],
+            "UPDATE meeting_lines SET who='room' WHERE id=?1 AND meeting_id=?2 AND who='me'",
+            [row, meeting],
         );
         if !matches!(changed, Ok(n) if n > 0) {
             return;
@@ -5027,6 +5304,7 @@ impl Daemon {
         g.last_question.clear();
         g.suggestions.clear();
         g.shown_earlier.clear();
+        g.last_earlier = None;
         g.candidate = None;
         g.series = None;
         g.consent = false;
@@ -5091,6 +5369,9 @@ impl Daemon {
         let mut guard = self.inner.lock();
         let g = &mut *guard;
         Self::require_idle(g)?;
+        if g.artifacts.contains_key(id) {
+            return Err("The meeting's notes are still processing. Try again shortly.".into());
+        }
         if agent
             && (candidates::local_only_ids(g.db.connection())
                 .map_err(|e| e.to_string())?
@@ -5327,6 +5608,9 @@ impl Daemon {
         let g = &mut *guard;
         if g.meeting_id.as_deref() == Some(id) {
             return Err("Stop recording before deleting this meeting.".into());
+        }
+        if g.artifacts.contains_key(id) || g.rolling.contains_key(id) {
+            return Err("The meeting's notes are still processing. Try again shortly.".into());
         }
         // Deleting an interview is deleting its candidate's data, with the same guarantees.
         if let Some(c) =
@@ -6214,7 +6498,9 @@ impl Daemon {
             .map_err(|e| e.to_string())?
             .ok_or("No such candidate.")?;
         if let Some(m) = &candidate.meeting_id
-            && (g.meeting_id.as_ref() == Some(m) || g.finishing_meeting.as_ref() == Some(m))
+            && (g.meeting_id.as_ref() == Some(m)
+                || g.artifacts.contains_key(m)
+                || g.rolling.contains_key(m))
         {
             return Err(
                 "Stop the recording and wait for the notes before deleting this interview.".into(),
@@ -6345,6 +6631,7 @@ impl Daemon {
             || matches!((changed_at, written_at), (Some(r), Some(w)) if r >= w)
             || meetings::edited_after_chunk(c, meeting).map_err(|e| e.to_string())?;
         Ok(json!({"text": text, "stale": stale, "chunks": timeline,
+            "processing": g.artifacts.contains_key(meeting),
             "status": recap.as_ref().map(|r| r.status.as_str()),
             "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}))
     }
@@ -6960,6 +7247,20 @@ impl Daemon {
                 }
                 self.elig_gen.fetch_add(1, Ordering::AcqRel);
                 let row = candidates::get(c, &a.id).map_err(|e| e.to_string())?;
+                if a.on
+                    && let Some(meeting) = row.as_ref().and_then(|r| r.meeting_id.as_deref())
+                {
+                    if let Some(NotesArtifact {
+                        local: known @ Some(_),
+                        ..
+                    }) = g.artifacts.get_mut(meeting)
+                    {
+                        *known = Some(true);
+                    }
+                    if let Some(known @ Some(_)) = g.rolling.get_mut(meeting) {
+                        *known = Some(true);
+                    }
+                }
                 let current = g.candidate.clone();
                 self.set_candidate(&mut g, current);
                 if a.on && self.local_now(&g) {
@@ -7122,8 +7423,8 @@ impl Daemon {
             "notes.get" => self.notes_get(&parse::<protocol::MeetingArg>(args)?.meeting),
             "notes.regenerate" => {
                 let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
-                {
-                    let g = self.inner.lock();
+                let (job, language) = {
+                    let mut g = self.inner.lock();
                     if agent
                         && candidates::for_meeting(g.db.connection(), &meeting)
                             .map_err(|e| e.to_string())?
@@ -7131,18 +7432,43 @@ impl Daemon {
                     {
                         return Err("This interview is local-only".into());
                     }
-                    if g.recording.is_some() && g.meeting_id.as_deref() == Some(&meeting) {
+                    if g.recording.is_some()
+                        && (g.meeting_id.as_deref() == Some(&meeting)
+                            || g.resume_meeting.as_deref() == Some(&meeting))
+                    {
                         return Err("That meeting is still recording.".into());
                     }
-                }
+                    let job = self
+                        .register_notes(&mut g, &meeting, NotesJobKind::Regenerate)
+                        .ok_or("The meeting's notes are still processing. Try again shortly.")?;
+                    let language = g.settings.response_language.clone();
+                    if g.resume_meeting.as_deref() == Some(&meeting) {
+                        self.emit_state(&g);
+                    }
+                    (job, language)
+                };
                 let me = self.clone();
-                tokio::spawn(
-                    async move { me.finish_meeting_artifacts(&meeting, false, true).await },
-                );
+                tokio::spawn(async move {
+                    me.write_meeting_artifacts(job, false, false, &language)
+                        .await;
+                });
                 Ok(json!({}))
             }
             "meetings.export" => {
                 let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
+                let busy = "The notes are being written; try again in a moment.";
+                let kind = self
+                    .inner
+                    .lock()
+                    .artifacts
+                    .get(&meeting)
+                    .map(|job| job.kind);
+                let _serial = match kind {
+                    Some(NotesJobKind::Finalize) => return Err(busy.into()),
+                    // Retry retains the last committed recap throughout provider work.
+                    Some(NotesJobKind::Regenerate) => None,
+                    _ => Some(self.notes.try_lock().map_err(|_| busy.to_owned())?),
+                };
                 let path = self.export_meeting(&meeting).await?;
                 Ok(json!({"path": path}))
             }
@@ -8726,6 +9052,7 @@ mod command_tests {
                 g.recording.is_none()
                     && g.resume_meeting.as_deref() == Some(first.as_str())
                     && g.finishing_meeting.is_none()
+                    && g.artifacts.is_empty()
             };
             if finished {
                 break;
@@ -8753,6 +9080,7 @@ mod command_tests {
                 g.recording.is_none()
                     && g.resume_meeting.as_deref() == Some(first.as_str())
                     && g.finishing_meeting.is_none()
+                    && g.artifacts.is_empty()
             };
             if finished {
                 break;
@@ -8796,6 +9124,7 @@ mod command_tests {
                 g.recording.is_none()
                     && g.resume_meeting.as_deref() == Some(first.as_str())
                     && g.finishing_meeting.is_none()
+                    && g.artifacts.is_empty()
             };
             if finished {
                 break;
@@ -9396,7 +9725,15 @@ mod command_tests {
     #[tokio::test]
     async fn export_now_does_not_wait_for_the_notes_and_needs_an_absolute_folder() {
         let d = daemon();
-        let _busy = d.notes.lock().await;
+        let busy = d.notes.lock().await;
+        let result = d
+            .handle("meetings.export", json!({"meeting": "x"}), None)
+            .await;
+        assert_eq!(
+            result.unwrap_err(),
+            "The notes are being written; try again in a moment."
+        );
+        drop(busy);
         let result = d
             .handle("meetings.export", json!({"meeting": "x"}), None)
             .await;
@@ -9694,7 +10031,8 @@ mod command_tests {
         let d = voice_daemon(true, 0.2).await;
         let meeting = d.inner.lock().meeting_id.clone().unwrap();
         let mut rx = d.subscribe();
-        d.settle_checks().await;
+        let current = d.inner.lock().meeting_id.clone().unwrap();
+        d.settle_checks(&current).await;
         {
             // The screen moved to another meeting while the check ran.
             let mut g = d.inner.lock();
@@ -9738,7 +10076,8 @@ mod command_tests {
         }
         let mut rx = d.subscribe();
         d.inject_live(mic_line("hello", 0.0));
-        d.settle_checks().await;
+        let current = d.inner.lock().meeting_id.clone().unwrap();
+        d.settle_checks(&current).await;
         assert!(!relabelled(&mut rx).await);
         let status = d.handle("voice.status", json!({}), None).await.unwrap();
         assert_eq!(status["enrolled"], false);
@@ -9749,7 +10088,8 @@ mod command_tests {
         let d = voice_daemon(true, 0.2).await;
         let mut rx = d.subscribe();
         d.inject_live(mic_line("hello", 0.0));
-        d.settle_checks().await;
+        let current = d.inner.lock().meeting_id.clone().unwrap();
+        d.settle_checks(&current).await;
         let mut seen = 0;
         while let Ok(e) = rx.try_recv() {
             seen += 1;
@@ -9800,10 +10140,10 @@ mod command_tests {
             .ring
             .push_interleaved(&vec![0.2; 2 * 16_000 * 3]);
         d2.inject_live(mic_line("hello", 0.0));
-        assert_eq!(d2.voice.pending.load(Ordering::Acquire), 1);
-        d2.settle_checks().await;
-        assert_eq!(d2.voice.pending.load(Ordering::Acquire), 0);
         let meeting = d2.inner.lock().meeting_id.clone().unwrap();
+        assert_eq!(d2.voice.pending.lock().get(&meeting), Some(&1));
+        d2.settle_checks(&meeting).await;
+        assert!(!d2.voice.pending.lock().contains_key(&meeting));
         let g = d2.inner.lock();
         assert_eq!(candidates::said(g.db.connection(), &meeting), vec!["hello"]);
     }
@@ -10079,9 +10419,13 @@ mod command_tests {
     #[tokio::test]
     async fn record_start_names_the_session_from_the_call() {
         let d = daemon();
-        d.handle("record.start", json!({"title": "  Sprint planning "}), None)
-            .await
-            .unwrap();
+        d.handle(
+            "record.start",
+            json!({"title": "  Sprint planning ", "reason": "call"}),
+            None,
+        )
+        .await
+        .unwrap();
         let g = d.inner.lock();
         let rows = meetings::list(g.db.connection(), 5).unwrap();
         assert_eq!(rows[0].title, "Sprint planning");
@@ -10108,7 +10452,7 @@ mod command_tests {
         d.inner.lock().calendar = Some(ev(now - 1));
         d.handle(
             "record.start",
-            json!({"title": "Window", "new": true}),
+            json!({"title": "Window", "new": true, "reason": "call"}),
             None,
         )
         .await
@@ -10283,11 +10627,9 @@ mod command_tests {
     #[tokio::test]
     async fn finishing_a_recording_announces_the_end_of_finishing() {
         let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
         let mut events = d.subscribe();
-        let m = {
-            let g = d.inner.lock();
-            meetings::start(g.db.connection(), "T", "", "en", None, Default::default()).unwrap()
-        };
+        let m = d.inner.lock().meeting_id.clone().unwrap();
         d.finish_recording(&m).await;
         let finishing: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
             .filter(|e| e["event"] == "state")
@@ -10817,6 +11159,7 @@ mod command_tests {
             since_ms: 0,
             stop: Arc::new(AtomicBool::new(false)),
             speech: None,
+            local: false,
             for_call: false,
             call_class: String::new(),
             kept: false,
@@ -11558,7 +11901,7 @@ mod command_tests {
         for _ in 0..100 {
             let idle = {
                 let g = d.inner.lock();
-                g.recording.is_none() && g.finishing_meeting.is_none()
+                g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
             };
             if idle {
                 break;
@@ -11874,9 +12217,9 @@ mod command_tests {
     async fn a_panicking_notes_chunk_frees_the_chunking_flag() {
         let d = daemon();
         d.chunk_panic.store(true, Ordering::Relaxed);
-        d.spawn_chunk("m".into());
+        d.spawn_chunk(&mut d.inner.lock(), "m".into());
         let deadline = Instant::now() + Duration::from_secs(2);
-        while d.chunking.load(Ordering::Acquire) {
+        while d.inner.lock().rolling.contains_key("m") {
             assert!(
                 Instant::now() < deadline,
                 "chunking stayed true after panic"
@@ -11884,8 +12227,8 @@ mod command_tests {
             tokio::task::yield_now().await;
         }
         d.chunk_panic.store(false, Ordering::Relaxed);
-        d.spawn_chunk("m".into());
-        assert!(d.chunking.load(Ordering::Acquire));
+        d.spawn_chunk(&mut d.inner.lock(), "m".into());
+        assert!(d.inner.lock().rolling.contains_key("m"));
     }
 
     #[tokio::test]
@@ -12074,7 +12417,7 @@ mod command_tests {
         for _ in 0..100 {
             let idle = {
                 let g = d.inner.lock();
-                g.recording.is_none() && g.finishing_meeting.is_none()
+                g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
             };
             if idle {
                 break;
@@ -12934,6 +13277,49 @@ mod command_tests {
             "the counter starts at the clock, not 0"
         );
         assert_eq!(g.recording.as_ref().unwrap().call_class, "teams");
+    }
+
+    #[tokio::test]
+    async fn handoff_is_ready_while_artifacts_wait_and_late_relabels_stay_with_a() {
+        let d = daemon();
+        let held = d.notes.lock().await;
+        d.on_call_reading(classed_call("teams"));
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let (a, row) = {
+            let g = d.inner.lock();
+            let a = g.meeting_id.clone().unwrap();
+            let row =
+                meetings::add_line(g.db.connection(), &a, "me", None, "A line", 0.0, 1.0).unwrap();
+            (a, row)
+        };
+        let mut events = d.subscribe();
+        d.on_call_reading(classed_call("chrome"));
+        let ready = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let e = events.recv().await.unwrap();
+                if e["event"] == "state" && e["handoff"].is_number() {
+                    break e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ready["finishing"], false);
+        assert_eq!(ready["resume_blocked"], true);
+        assert!(d.inner.lock().artifacts.contains_key(&a));
+        d.handle("record.start", json!({"new": true, "reason": "call"}), None)
+            .await
+            .unwrap();
+        let b = d.inner.lock().meeting_id.clone().unwrap();
+        assert_ne!(a, b);
+        let mut events = d.subscribe();
+        d.relabel_room(&a, &row, (0.0, 1.0));
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            meetings::lines(d.inner.lock().db.connection(), &a).unwrap()[0].who,
+            "room"
+        );
+        drop(held);
     }
 
     #[tokio::test]
@@ -14031,7 +14417,7 @@ mod autoshots_tests {
         for _ in 0..200 {
             let done = {
                 let g = d.inner.lock();
-                g.recording.is_none() && g.finishing_meeting.is_none()
+                g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
             };
             if done {
                 break;
@@ -14169,7 +14555,7 @@ mod autoshots_tests {
         for _ in 0..200 {
             let done = {
                 let g = d.inner.lock();
-                g.recording.is_none() && g.finishing_meeting.is_none()
+                g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
             };
             if done {
                 break;
@@ -14311,7 +14697,7 @@ mod autoshots_tests {
         for _ in 0..200 {
             let done = {
                 let g = d.inner.lock();
-                g.recording.is_none() && g.finishing_meeting.is_none()
+                g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
             };
             if done {
                 break;
@@ -14836,7 +15222,7 @@ mod autoshots_tests {
         for _ in 0..200 {
             let done = {
                 let g = d.inner.lock();
-                g.recording.is_none() && g.finishing_meeting.is_none()
+                g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
             };
             if done {
                 break;
@@ -14852,7 +15238,7 @@ mod autoshots_tests {
         for _ in 0..200 {
             let done = {
                 let g = d.inner.lock();
-                g.recording.is_none() && g.finishing_meeting.is_none()
+                g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
             };
             if done {
                 break;

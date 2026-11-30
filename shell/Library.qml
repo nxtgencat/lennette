@@ -30,6 +30,7 @@ Item {
     property string recapStatus: ""
     property string recapError: ""
     property int notesRequest: 0
+    property bool notesProcessing: false   // notes.get / notes.processing: background recap/export in flight
     property var notesChunks: []      // notes.get chunks: the timeline
     property var meetingItems: []     // items.list of the selected meeting
     property var meetingBookmarks: [] // bookmarks.list of the selected meeting
@@ -137,10 +138,12 @@ Item {
         root.selectedId = id;
         root.narrowNotes = s.kind === "meeting" && !root.wideNotes;
         root.menuFor = "";
+        root.error = "";
         root.notes = "";
         root.notesStale = false;
         root.recapStatus = ""; root.recapError = "";
         root.notesRequest++;
+        root.notesProcessing = false;
         root.notesChunks = []; root.meetingItems = []; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
         if (s.kind !== "meeting") { root.notesPhase = ""; return; }
         if (!root.wideNotes) notesBack.forceActiveFocus();
@@ -170,6 +173,7 @@ Item {
             root.notesStale = r.ok && !!r.data && r.data.stale === true;
             root.recapStatus = r.ok && r.data ? String(r.data.status || "") : "";
             root.recapError = r.ok && r.data ? String(r.data.error || "") : "";
+            root.notesProcessing = r.ok && !!r.data && r.data.processing === true;
             root.notesChunks = r.ok && r.data && Array.isArray(r.data.chunks) ? r.data.chunks : [];
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
         });
@@ -351,6 +355,15 @@ Item {
             root.load();
             if (String(meeting) === root.selectedId) { root.fetchNotes(meeting); root.fetchMeetingView(meeting); }   // in place: no "Loading", the menu stays
         }
+        function onNotesProcessing(meeting, processing) {
+            if (String(meeting) !== root.selectedId) return;
+            root.notesProcessing = processing;
+            root.fetchNotes(meeting);
+            if (!processing) root.fetchMeetingView(meeting);
+        }
+        function onMeetingError(meeting, message) {
+            if (String(meeting) === root.selectedId) root.error = message;
+        }
         function onExportDone(meeting, path) { if (root.notesMeeting !== null && String(root.notesMeeting) === String(meeting) && path !== "") root.exportStatus = "Exported to " + path; }
         function onProvidersChanged() { root.load(); }
     }
@@ -524,7 +537,7 @@ Item {
                                 spacing: root.theme.gap
                                 layoutDirection: Qt.RightToLeft
                                 IconButton { objectName: "deleteSession"; ts: root.theme.ts; text: "Delete"; onClicked: { var id = rrow.modelData.id, rid = rrow.rowId, kind = rrow.modelData.kind;   // the row may be rebuilt while the dialog is open
-                                    root.confirmRequested("Delete \"" + rrow.modelData.title + "\"? " + (kind === "meeting" ? "The transcript, notes and items of this meeting are removed." : "This chat is removed."), "Delete", function() { root.client.send("session.delete", { id: id }); if (root.selectedId === rid) { root.selectedId = ""; root.narrowNotes = false; root.notes = ""; root.notesStale = false; root.notesPhase = ""; } root.menuFor = ""; root.load(); }); } }
+                                    root.confirmRequested("Delete \"" + rrow.modelData.title + "\"? " + (kind === "meeting" ? "The transcript, notes and items of this meeting are removed." : "This chat is removed."), "Delete", function() { root.client.send("session.delete", { id: id }, function(r) { if (!r.ok) { root.error = String(r.error || "request failed"); return; } if (root.selectedId === rid) { root.selectedId = ""; root.narrowNotes = false; root.notes = ""; root.notesStale = false; root.notesProcessing = false; root.notesPhase = ""; } root.menuFor = ""; root.load(); }); }); } }
                                 IconButton { objectName: "exportNow"; ts: root.theme.ts; text: "Export now"; visible: rrow.modelData.kind === "meeting"; onClicked: root.exportMeeting(rrow.modelData.id) }
                             }
                         }
@@ -691,17 +704,36 @@ Item {
                                 ts: root.theme.ts
                                 text: root.recapStatus === "failed" ? "Retry" : "Regenerate"
                                 bordered: true
-                                tooltipText: "Write the notes again from the corrected transcript"
-                                onClicked: root.client.send("notes.regenerate", { meeting: root.selectedId }, function(r) { if (!r.ok) root.error = String(r.error || "request failed"); })
+                                enabled: !root.notesProcessing
+                                opacity: enabled ? 1 : 0.5
+                                tooltipText: root.notesProcessing ? "Notes are processing" : "Write the notes again from the corrected transcript"
+                                onClicked: {
+                                    var meeting = root.selectedId;
+                                    root.error = "";
+                                    root.client.send("notes.regenerate", { meeting: meeting }, function(r) {
+                                        if (!r.ok && root.selectedId === meeting) root.error = String(r.error || "request failed");
+                                    });
+                                }
                             }
                         }
                         UiText {
+                            objectName: "notesProcessing"
+                            visible: root.notesProcessing && root.notesPhase === "ready" && root.recapStatus !== "pending"
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            text: "Processing notes…"
+                            color: Commons.Color.popups.text
+                            opacity: root.theme.dim
+                            font.italic: true
+                            font.pixelSize: root.theme.caption
+                        }
+                        UiText {
                             objectName: "notesStateText"
-                            visible: root.notesPhase !== "ready"
+                            visible: root.notesPhase !== "ready" && !(root.notesPhase === "empty" && root.recapStatus === "pending")
                             width: parent.width
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
-                            text: root.notesPhase === "loading" ? "Loading notes…" : (root.notesPhase === "empty" ? "No notes yet for this meeting." : "Notes failed: " + root.notes)
+                            text: root.notesPhase === "loading" ? "Loading notes…" : (root.notesPhase === "empty" ? (root.notesProcessing ? "Processing notes…" : "No notes yet for this meeting.") : "Notes failed: " + root.notes)
                             color: Commons.Color.popups.text
                             opacity: root.theme.dim
                             font.pixelSize: root.theme.body

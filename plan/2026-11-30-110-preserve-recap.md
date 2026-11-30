@@ -38,3 +38,10 @@ Use an isolated Nixarchy MicroVM for every test and debug run. Create a fresh gu
 ## Rollback
 
 Retain the database and use a pre-upgrade encrypted backup if necessary. Older binaries may hide or erase preserved bodies on another retry, so avoid regeneration on the old binary until the existing recap has been verified.
+
+## Verification environment
+
+The stock shell guest mounts the Nix store read-only. The manager built
+the test executables with `cargo test --no-run` and executed the recap,
+old-data, daemon-flow and handoff tests in that disposable MicroVM. The
+shared finalizer was reconciled with #109 before the integration rerun.
