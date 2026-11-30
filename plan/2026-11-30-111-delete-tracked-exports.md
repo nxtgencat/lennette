@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 111
 spec: spec/2026-11-30-111-delete-tracked-exports.md
 coders:
