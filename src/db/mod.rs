@@ -138,9 +138,13 @@ impl Database {
                 connection
                     .execute_batch("ALTER TABLE meeting_speakers ADD COLUMN updated_at TEXT")?;
             }
-            // Line corrections, note read times and saved answer sources (line_bookmarks
-            // is a new table, so the schema above creates it).
+            // Additive columns for databases made before these fields existed.
             for (table, column, decl) in [
+                (
+                    "meetings",
+                    "capture_interrupted",
+                    "INTEGER NOT NULL DEFAULT 0",
+                ),
                 ("meeting_lines", "heard", "TEXT"),
                 ("meeting_lines", "edited_at", "TEXT"),
                 ("meeting_note_chunks", "read_at", "TEXT"),
@@ -160,15 +164,26 @@ impl Database {
                     ))?;
                 }
             }
-            // Recaps written before notes_fts existed become searchable, once.
             let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if version < 1 {
+            if version < 2 {
+                // The old begin overwrote coverage, and the old failure cleared only the body.
                 connection.execute_batch(
-                    "INSERT INTO notes_fts (meeting_id, body)
+                    "UPDATE meeting_recaps SET read_at=NULL
+                     WHERE status IN ('pending','failed') OR trim(coalesce(read_at,''))='';
+                     UPDATE meeting_recaps SET error='Could not write the meeting notes.'
+                     WHERE status='failed';
+                     UPDATE meeting_recaps AS r
+                     SET content=(SELECT min(body) FROM notes_fts WHERE meeting_id=r.meeting_id)
+                     WHERE status='failed' AND trim(content)=''
+                       AND (SELECT count(DISTINCT body) FROM notes_fts
+                            WHERE meeting_id=r.meeting_id)=1
+                       AND EXISTS (SELECT 1 FROM notes_fts
+                                   WHERE meeting_id=r.meeting_id AND trim(body)!='');
+                     DELETE FROM notes_fts;
+                     INSERT INTO notes_fts (meeting_id, body)
                      SELECT meeting_id, content FROM meeting_recaps r
-                     WHERE status = 'ready' AND content != ''
-                       AND NOT EXISTS (SELECT 1 FROM notes_fts f WHERE f.meeting_id = r.meeting_id);
-                     PRAGMA user_version = 1;",
+                     WHERE trim(content)!='';
+                     PRAGMA user_version = 2;",
                 )?;
             }
             Ok(())
@@ -189,6 +204,25 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_interrupted_column_is_added_without_reconciling_history() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(schema::SCHEMA).unwrap();
+        c.execute_batch(
+            "INSERT INTO meetings (id, ended_at, duration_seconds)
+             VALUES ('open', NULL, 0), ('closed', '2026-11-29 12:00:00', 30);",
+        )
+        .unwrap();
+        let db = Database::prepare(c).unwrap();
+        let c = db.connection();
+        let open = meetings::get(c, "open").unwrap().unwrap();
+        assert!(!open.capture_interrupted);
+        let closed = meetings::get(c, "closed").unwrap().unwrap();
+        assert!(!closed.capture_interrupted);
+        assert_eq!(closed.ended_at.as_deref(), Some("2026-11-29 12:00:00"));
+        assert_eq!(closed.duration_seconds, 30);
+    }
 
     #[test]
     fn series_column_is_added_to_an_old_database() {
@@ -340,8 +374,7 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let c = db.connection();
         let id = meetings::start(c, "t", "", "en", None, Default::default()).unwrap();
-        meetings::begin_recap(c, &id).unwrap();
-        meetings::finish_recap(c, &id, Ok("ship the quokka release")).unwrap();
+        c.execute("INSERT INTO meeting_recaps(meeting_id,status,content) VALUES (?1,'ready','ship the quokka release')", [&id]).unwrap();
         assert!(meetings::search(c, "quokka", 10).unwrap().is_empty());
         // Opened by a database from before the backfill marker existed.
         c.execute_batch("PRAGMA user_version = 0").unwrap();
@@ -375,13 +408,78 @@ mod tests {
     }
 
     #[test]
+    fn legacy_recap_recovery_runs_once() {
+        let dir = std::env::temp_dir().join(format!("nm-recap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("history.db");
+        let db = Database::open(&path).unwrap();
+        let c = db.connection();
+        let mut ids = Vec::new();
+        for (status, content, indexed) in [
+            ("pending", "pending saved body", &["wrong body"][..]),
+            ("ready", "ready saved body", &[][..]),
+            ("failed", "", &["recovered otter", "recovered otter"][..]),
+            ("failed", "", &["ambiguous quail", "ambiguous swan"][..]),
+        ] {
+            let id = meetings::start(c, "Review", "", "en", None, Default::default()).unwrap();
+            let cutoff = (status != "ready").then_some("2026-01-01 10:00:00.001");
+            c.execute(
+                "INSERT INTO meeting_recaps(meeting_id,status,content,read_at) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![id, status, content, cutoff],
+            ).unwrap();
+            for body in indexed {
+                c.execute(
+                    "INSERT INTO notes_fts(meeting_id,body) VALUES (?1,?2)",
+                    rusqlite::params![id, body],
+                )
+                .unwrap();
+            }
+            ids.push(id);
+        }
+        c.execute_batch("PRAGMA user_version=1").unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        let c = db.connection();
+        for (id, status, body) in [
+            (&ids[0], "pending", "pending saved body"),
+            (&ids[1], "ready", "ready saved body"),
+            (&ids[2], "failed", "recovered otter"),
+            (&ids[3], "failed", ""),
+        ] {
+            let recap = meetings::recap(c, id).unwrap().unwrap();
+            assert_eq!(
+                (recap.status.as_str(), recap.content.as_str(), recap.read_at),
+                (status, body, None)
+            );
+            if !body.is_empty() {
+                assert_eq!(meetings::search(c, body, 10).unwrap()[0].id, *id);
+            }
+        }
+        for query in ["wrong body", "ambiguous quail", "ambiguous swan"] {
+            assert!(meetings::search(c, query, 10).unwrap().is_empty());
+        }
+        let cutoff = meetings::begin_recap(c, &ids[2]).unwrap();
+        meetings::finish_recap(c, &ids[2], Ok(("replacement", &cutoff))).unwrap();
+        meetings::begin_recap(c, &ids[2]).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let recap = meetings::recap(db.connection(), &ids[2]).unwrap().unwrap();
+        assert_eq!(
+            (recap.content.as_str(), recap.read_at.as_deref()),
+            ("replacement", Some(cutoff.as_str()))
+        );
+    }
+
+    #[test]
     fn fts5_works_in_the_encrypted_database() {
         let dir = std::env::temp_dir().join(format!("nm-fts-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let db = Database::open(dir.join("h.db")).unwrap();
         let c = db.connection();
         let id = meetings::start(c, "t", "", "en", None, Default::default()).unwrap();
-        meetings::index_notes(c, &id, "ship the zebra release").unwrap();
+        let cutoff = meetings::begin_recap(c, &id).unwrap();
+        meetings::finish_recap(c, &id, Ok(("ship the zebra release", &cutoff))).unwrap();
         assert_eq!(meetings::search(c, "zebra", 10).unwrap().len(), 1);
     }
 

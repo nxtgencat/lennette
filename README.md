@@ -1395,6 +1395,109 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
   file is replaced, not wiped, so its contents can stay recoverable from
   free disk space. Use full-disk encryption if that matters to you.
 
+### Back up and restore meeting history
+
+A Markdown export is separate from a history backup. To keep searchable
+transcripts, notes, and stored attachments, back up `nixarchy-meetingai.db`
+and its matching `.db.key` inside an independently encrypted archive. Keep
+the age identity needed to decrypt the archive somewhere you can recover.
+The provider vault, settings, and plaintext exports are separate files.
+
+Finish recording, stop the daemon with `systemctl --user stop nixarchy-meetingai`,
+and close any manually started copy. Keep it stopped until the backup completes.
+If the WAL is nonempty, open and stop the daemon cleanly before retrying. Use
+an absolute, unused backup path and your own age public recipient.
+
+```bash
+meetingai_backup=/absolute/path/meeting-history.tar.age
+meetingai_recipient=age1replace_with_your_public_recipient
+
+(
+  set -euo pipefail
+  umask 077
+  : "${XDG_RUNTIME_DIR:?Set XDG_RUNTIME_DIR to the active daemon runtime directory}"
+  data="${XDG_DATA_HOME:-$HOME/.local/share}/nixarchy-meetingai"
+  db=nixarchy-meetingai.db
+  if nixarchy-meetingai ctl state.get >/dev/null 2>&1; then
+    echo "The daemon is still running. Backup aborted." >&2
+    exit 1
+  fi
+  for file in "$data/$db" "$data/$db.key"; do
+    if [[ ! -f "$file" || -L "$file" ]]; then
+      echo "Expected a regular file at $file. Backup aborted." >&2
+      exit 1
+    fi
+  done
+  test ! -s "$data/$db-wal" || { echo "The WAL is nonempty. Backup aborted." >&2; exit 1; }
+  pending=$(mktemp -- "$meetingai_backup.XXXXXXXX") || exit 1
+  trap 'rm -f -- "$pending"' EXIT
+  tar -C "$data" -cf - -- "$db" "$db.key" |
+    age -r "$meetingai_recipient" > "$pending" || exit 1
+  ln -- "$pending" "$meetingai_backup"
+)
+```
+
+Restore into a new private profile first. Set `meetingai_identity` to the
+path of your age identity file. The extractor below accepts exactly the two
+expected regular files, and a failed decryption or extraction discards the
+staging profile.
+
+```bash
+meetingai_identity=/absolute/path/to/age-identity.txt
+meetingai_stage=$(
+  set -euo pipefail
+  umask 077
+  data_root="${XDG_DATA_HOME:-$HOME/.local/share}"
+  mkdir -p -- "$data_root" || exit 1
+  stage=$(mktemp -d -- "$data_root/meetingai-restore.XXXXXXXX") || exit 1
+  trap 'rm -rf -- "$stage"' EXIT
+  mkdir "$stage/nixarchy-meetingai" || exit 1
+  age -d -i "$meetingai_identity" "$meetingai_backup" |
+    python3 -c '
+import pathlib, shutil, sys, tarfile
+
+destination = pathlib.Path(sys.argv[1])
+expected = {"nixarchy-meetingai.db", "nixarchy-meetingai.db.key"}
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+    for member in archive:
+        if member.name not in expected or not member.isfile():
+            raise ValueError("unexpected archive member")
+        if member.name.endswith(".key") and member.size != 32:
+            raise ValueError("invalid database key length")
+        if member.size == 0:
+            raise ValueError("empty archive member")
+        with (destination / member.name).open("xb") as output:
+            shutil.copyfileobj(archive.extractfile(member), output)
+        expected.remove(member.name)
+if expected:
+    raise ValueError("archive is missing the database or its key")
+while sys.stdin.buffer.read(64 * 1024):
+    pass
+' "$stage/nixarchy-meetingai" || exit 1
+  trap - EXIT
+  printf '%s\n' "$stage"
+) || unset meetingai_stage
+```
+
+To verify the pair, start a temporary daemon with
+`XDG_DATA_HOME=$meetingai_stage` and a distinct private `XDG_RUNTIME_DIR`
+created with `mktemp -d`. Use the same variables for
+`nixarchy-meetingai ctl session.list` and confirm a known transcript or search
+result in that profile. If the daemon cannot open the database, keep the
+existing profile. Stop the temporary daemon with `ctl quit` and wait for it
+to exit before using the staged files. Check that
+`$meetingai_stage/nixarchy-meetingai/nixarchy-meetingai.db-wal` is absent or empty.
+If it is nonempty, cleanly reopen and stop the temporary daemon or extract
+the archive again. Keep the staged directory private.
+
+For an in-place restore, stop the normal daemon again. Move only its database,
+key, and any matching WAL/SHM files into a private rollback directory on the
+same filesystem. Move the verified staged database and key into their place.
+Leave other files in the original directory, including the provider vault.
+Start the daemon once both files are installed. If interrupted or verification
+fails, keep the daemon stopped, set aside the replacement files, and restore
+the complete original database and matching key with their original sidecars.
+
 ## Troubleshooting
 
 ```bash

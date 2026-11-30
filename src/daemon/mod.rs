@@ -23,6 +23,16 @@ fn which_on_path(name: &str) -> Option<std::path::PathBuf> {
 
 /// Run the daemon until `quit` or a termination signal.
 pub fn run() -> Result<(), String> {
+    use crate::{
+        cli::{self, InstanceLock},
+        db::{Database, meetings},
+    };
+
+    let socket = cli::socket_path().ok_or("XDG_RUNTIME_DIR is not set")?;
+    let _runtime_lock = InstanceLock::acquire().ok_or("another instance is already running")?;
+    let options = Options::from_env()?;
+    // Declare the locks before the runtime so ownership outlasts its tasks.
+    let _database_lock = InstanceLock::acquire_database(&options.db_path)?;
     crate::core::install_tls_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -36,8 +46,15 @@ pub fn run() -> Result<(), String> {
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let socket = crate::cli::socket_path().ok_or("XDG_RUNTIME_DIR is not set")?;
-        let daemon = Daemon::new(Options::from_env()?)?;
+        let db_path = options.db_path.clone();
+        let daemon = Daemon::new(options)?;
+        {
+            let mut db = Database::open_existing(&db_path).map_err(|e| e.to_string())?;
+            let tx = db.connection_mut().transaction().map_err(|e| e.to_string())?;
+            meetings::interrupt_open_captures(&tx).map_err(|e| e.to_string())?;
+            meetings::interrupt_pending_recaps(&tx).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
         if let Some(path) = nix_settings::path() {
             daemon.apply_nix_settings(&path);
         }

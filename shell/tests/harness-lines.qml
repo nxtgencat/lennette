@@ -189,20 +189,30 @@ ShellRoot {
                 Geo.dump(card, overlay.ctl, "meeting-view", overlay.winW, overlay.winH);
                 var staleCap = root.find(card, "notesStale");
                 regBtn = root.find(card, "regenerateNotes") || root.find(card, "regenerate") || root.byLabel(card, "Regenerate");
-                root.out.staleShown = !!staleCap && String(staleCap.text).indexOf("Names or lines changed after these notes were written") >= 0;
+                root.out.staleShown = !!staleCap && String(staleCap.text).indexOf("These notes may be out of date") >= 0;
                 root.out.regenerateShownWhenStale = !!regBtn;
                 root.out.timelineShown = root.visibleText(card, "Discussed the rollout window.") !== "";
                 root.out.itemsShown = root.visibleText(card, "Pad the migration by two days") !== "";
                 root.out.bookmarksShown = root.visibleText(card, "Past bookmark moment") !== "";
                 if (regBtn) root.press(regBtn);
             } else if (root.phase === 13) {
+                root.out.pendingKeepsNotes = root.visibleText(card, "Writing notes") !== "" &&
+                    root.visibleText(card, "Initial notes") !== "" && !root.find(card, "regenerateNotes");
+                if (c) c.send("test.recap_failed", { meeting: "1" });
+            } else if (root.phase === 14) {
+                regBtn = root.find(card, "regenerateNotes");
+                root.out.failureKeepsNotes = root.visibleText(card, "HTTP 503") !== "" &&
+                    root.visibleText(card, "Initial notes") !== "" && !!root.find(card, "notesStale");
+                root.out.retryShown = !!regBtn && regBtn.text === "Retry";
+                if (regBtn) root.press(regBtn);
+            } else if (root.phase === 15) {
                 regBtn = root.find(card, "regenerateNotes") || root.find(card, "regenerate") || root.byLabel(card, "Regenerate");
                 root.out.regenerated = !root.find(card, "notesStale") && !regBtn && root.visibleText(card, "Regenerated notes") !== "";
                 // Click timeline link (1:00–3:00 -> past-chunk)
                 if (!root.press(root.find(card, "chunkLink0") || root.find(card, "timelineLink0") || root.find(card, "chunk0"))) {
                     root.clickInNotes(card, "1:00");
                 }
-            } else if (root.phase === 14) {
+            } else if (root.phase === 16) {
                 var rc = root.findRow(c, "past-chunk");
                 root.out.chunkJump = !!c && c.currentMeeting === "1" && !!rc && rc.flash === true;
                 // Back to m1 so the next link also tests restoring meeting "1"
@@ -210,24 +220,24 @@ ShellRoot {
                 overlay.showLibrary("restore");
                 noteBtn = root.find(card, "openNotes");
                 if (noteBtn) root.press(noteBtn);
-            } else if (root.phase === 15) {
+            } else if (root.phase === 17) {
                 // Click item link (2:05 -> past-item)
                 if (!root.press(root.find(card, "itemLink0") || root.find(card, "meetingItem0") || root.find(card, "item0"))) {
                     root.clickInNotes(card, "2:05");
                 }
-            } else if (root.phase === 16) {
+            } else if (root.phase === 18) {
                 var ri = root.findRow(c, "past-item");
                 root.out.itemJump = !!c && c.currentMeeting === "1" && !!ri && ri.flash === true;
                 if (c) c.send("session.restore", { id: "m1" });
                 overlay.showLibrary("restore");
                 noteBtn = root.find(card, "openNotes");
                 if (noteBtn) root.press(noteBtn);
-            } else if (root.phase === 17) {
+            } else if (root.phase === 19) {
                 // Click bookmark link (4:00 -> past-bmark)
                 if (!root.press(root.find(card, "bookmarkLink0") || root.find(card, "bookmark0"))) {
                     if (!root.clickInNotes(card, "4:00")) root.clickInNotes(card, "Past bookmark moment");
                 }
-            } else if (root.phase === 18) {
+            } else if (root.phase === 20) {
                 var rb = root.findRow(c, "past-bmark");
                 root.out.bookmarkJump = !!c && c.currentMeeting === "1" && !!rb && rb.flash === true;
                 // Restored answer from history shows Based on chips with [1] stripped
@@ -241,12 +251,22 @@ ShellRoot {
                 overlay.showLibrary("restore");
                 noteBtn = root.find(card, "openNotes");
                 if (noteBtn) root.press(noteBtn);
-            } else if (root.phase === 19) {
+            } else if (root.phase === 21) {
                 var openTr = root.find(card, "openTranscript") || root.byLabel(card, "Open transcript");
                 root.out.hasOpenTranscript = !!openTr;
                 if (openTr) root.press(openTr);
-            } else if (root.phase === 20) {
+            } else if (root.phase === 22) {
                 root.out.openedTranscript = !!c && c.currentMeeting === "1";
+                if (c) c.send("test.recap_interrupted", { meeting: "1" });
+                overlay.showLibrary("restore");
+                noteBtn = root.find(card, "openNotes");
+                if (noteBtn) root.press(noteBtn);
+            } else if (root.phase === 23) {
+                regBtn = root.find(card, "regenerateNotes");
+                root.out.interruptedKeepsNotes = root.visibleText(card, "Recording was interrupted") !== "" &&
+                    root.visibleText(card, "Notes generation was interrupted") !== "" &&
+                    root.visibleText(card, "Regenerated notes") !== "" &&
+                    !!regBtn && regBtn.text === "Retry";
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }
