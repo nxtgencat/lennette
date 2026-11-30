@@ -3122,6 +3122,7 @@ impl Daemon {
         let g = &mut *guard;
         match event {
             LiveEvent::Transcript(line) => {
+                let mut rolling_meeting = None;
                 let channel = usize::from(line.channel);
                 if channel == 0 {
                     g.microphone_activity = Some(Instant::now());
@@ -3155,9 +3156,7 @@ impl Daemon {
                             self.schedule_auto(g, Duration::from_secs(4));
                             self.schedule_auto(g, Duration::from_secs(10));
                         }
-                        if let Some(id) = g.meeting_id.clone() {
-                            self.spawn_chunk(g, id);
-                        }
+                        rolling_meeting.clone_from(&g.meeting_id);
                     }
                     for turn in completed {
                         Self::completed_turn(g, line.channel, Some(turn));
@@ -3173,6 +3172,10 @@ impl Daemon {
                         json!({"who": who, "speaker": speaker, "speaker_key": key, "text": line.text, "t0": line.start + g.meeting_offset, "t1": line.end + g.meeting_offset}),
                     );
                     g.live_interim[channel] = line.text;
+                }
+                drop(guard);
+                if let Some(meeting) = rolling_meeting {
+                    self.spawn_chunk(meeting);
                 }
                 false
             }
@@ -3281,8 +3284,9 @@ impl Daemon {
     }
 
     /// Write a rolling-notes chunk when 8k characters or 5 minutes have built up.
-    fn spawn_chunk(self: &Arc<Self>, g: &mut Inner, meeting: String) {
-        let Some(job) = self.register_notes(g, &meeting, NotesJobKind::Rolling) else {
+    fn spawn_chunk(self: &Arc<Self>, meeting: String) {
+        let job = self.register_notes(&mut self.inner.lock(), &meeting, NotesJobKind::Rolling);
+        let Some(job) = job else {
             return;
         };
         let me = self.clone();
@@ -12217,7 +12221,7 @@ mod command_tests {
     async fn a_panicking_notes_chunk_frees_the_chunking_flag() {
         let d = daemon();
         d.chunk_panic.store(true, Ordering::Relaxed);
-        d.spawn_chunk(&mut d.inner.lock(), "m".into());
+        d.spawn_chunk("m".into());
         let deadline = Instant::now() + Duration::from_secs(2);
         while d.inner.lock().rolling.contains_key("m") {
             assert!(
@@ -12227,7 +12231,7 @@ mod command_tests {
             tokio::task::yield_now().await;
         }
         d.chunk_panic.store(false, Ordering::Relaxed);
-        d.spawn_chunk(&mut d.inner.lock(), "m".into());
+        d.spawn_chunk("m".into());
         assert!(d.inner.lock().rolling.contains_key("m"));
     }
 
