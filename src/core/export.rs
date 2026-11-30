@@ -238,7 +238,7 @@ fn render_with_files(e: &Export, names: &[String], documents: &[String]) -> Stri
                 .replace('\\', "\\\\")
                 .replace('[', "\\[")
                 .replace(']', "\\]");
-            o += &format!("- [{label}](documents/{})\n", encode(&n));
+            o += &format!("- [{label}](documents/{})\n", encode(n));
         }
     }
     if !e.lines.is_empty() {
@@ -628,6 +628,9 @@ pub fn place_tracked<'a>(
                     prior = Some((old_name, folder, old));
                     continue;
                 }
+                Err(error) if no_replace_unsupported(&error) => {
+                    return placed(old_name, folder, Some(old));
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -876,6 +879,59 @@ fn move_noreplace(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> i
     Err(io::Error::last_os_error())
 }
 
+fn no_replace_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+    )
+}
+
+fn supports_no_replace(directory: &File) -> io::Result<bool> {
+    let path = fd_path(directory).join(format!(".meetingai-probe-{}", uuid::Uuid::new_v4()));
+    DirBuilder::new().mode(0o700).create(&path)?;
+    let result = (|| {
+        let nested = path.join("to");
+        DirBuilder::new().mode(0o700).create(&nested)?;
+        let from = File::open(&path)?;
+        let to = File::open(nested)?;
+        File::create_new(path.join("from"))?;
+        match rename_noreplace(&from, OsStr::new("from"), OsStr::new("same")) {
+            Ok(()) => {}
+            Err(error) if no_replace_unsupported(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        File::create_new(path.join("to/occupied"))?;
+        match move_noreplace(&from, OsStr::new("same"), &to, OsStr::new("occupied")) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if no_replace_unsupported(&error) => return Ok(false),
+            Ok(()) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        match move_noreplace(&from, OsStr::new("same"), &to, OsStr::new("file")) {
+            Ok(()) => Ok(true),
+            Err(error) if no_replace_unsupported(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    })();
+    for file in ["from", "same", "to/file", "to/occupied"] {
+        let _ = fs::remove_file(path.join(file));
+    }
+    let _ = fs::remove_dir(path.join("to"));
+    let _ = fs::remove_dir(path);
+    result
+}
+
+fn require_safe_cleanup(directory: &File) -> io::Result<()> {
+    if supports_no_replace(directory)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This export folder does not support safe file cleanup. You can still delete the meeting from the database.",
+        ))
+    }
+}
+
 fn same_file(before: &Metadata, after: &Metadata) -> bool {
     after.is_file()
         && Identity::of(before) == Identity::of(after)
@@ -929,6 +985,17 @@ fn changed_export() -> io::Error {
 
 /// Publish complete contents under a free name without replacing an existing entry.
 fn write_owned_file(directory: &File, name: String, data: &[u8]) -> io::Result<OwnedFile> {
+    write_through_temp(directory, name, data, |from, to| {
+        rename_noreplace(directory, from, to)
+    })
+}
+
+fn write_through_temp(
+    directory: &File,
+    name: String,
+    data: &[u8],
+    publish: impl FnOnce(&OsStr, &OsStr) -> io::Result<()>,
+) -> io::Result<OwnedFile> {
     let dir = fd_path(directory);
     let tmp = format!(".export-{}.tmp", uuid::Uuid::new_v4());
     let mut file = OpenOptions::new()
@@ -939,7 +1006,7 @@ fn write_owned_file(directory: &File, name: String, data: &[u8]) -> io::Result<O
     let result = (|| {
         file.write_all(data)?;
         let identity = Identity::of(&file.metadata()?);
-        rename_noreplace(directory, OsStr::new(&tmp), OsStr::new(&name))?;
+        publish(OsStr::new(&tmp), OsStr::new(&name))?;
         Ok(OwnedFile {
             name,
             identity,
@@ -952,12 +1019,36 @@ fn write_owned_file(directory: &File, name: String, data: &[u8]) -> io::Result<O
     result
 }
 
+fn publish_file(
+    directory: &File,
+    name: String,
+    data: &[u8],
+    no_replace: bool,
+) -> io::Result<OwnedFile> {
+    if no_replace {
+        return write_owned_file(directory, name, data);
+    }
+    // On mounts without renameat2, reserve the final name without opening an existing file.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(fd_path(directory).join(&name))?;
+    file.write_all(data)?;
+    Ok(OwnedFile {
+        name,
+        identity: Identity::of(&file.metadata()?),
+        sha256: sha256(data),
+    })
+}
+
 fn choose_owned_file(
     directory: &File,
     names: impl Iterator<Item = String>,
     data: &[u8],
     previous: &[OwnedFile],
     chosen: &[OwnedFile],
+    no_replace: bool,
 ) -> io::Result<OwnedFile> {
     let digest = sha256(data);
     for name in names {
@@ -974,7 +1065,7 @@ fn choose_owned_file(
             }
             continue;
         }
-        match write_owned_file(directory, name, data) {
+        match publish_file(directory, name, data, no_replace) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             result => return result,
         }
@@ -1060,7 +1151,10 @@ fn owned_directory(
         }
         Ok(())
     };
-    restore_staged(&directory, previous, check_location)?;
+    let no_replace = supports_no_replace(&directory)?;
+    if no_replace {
+        restore_staged(&directory, previous, check_location)?;
+    }
     let mut owned = Vec::new();
     for (base, data) in files {
         owned.push(choose_owned_file(
@@ -1069,10 +1163,11 @@ fn owned_directory(
             data.as_ref(),
             previous,
             &owned,
+            no_replace,
         )?);
     }
     let names = owned.iter().map(|file| file.name.clone()).collect();
-    if screenshots {
+    if screenshots && no_replace {
         for old in previous {
             if !owned.iter().any(|file| file.name == old.name)
                 && owned.iter().any(|file| file.sha256 == old.sha256)
@@ -1107,7 +1202,10 @@ fn fill_pinned(
         notes.push(old.notes.clone());
         notes
     });
-    restore_staged(&pinned.directory, &previous_notes, || pinned.check(path))?;
+    let no_replace = supports_no_replace(&pinned.directory)?;
+    if no_replace {
+        restore_staged(&pinned.directory, &previous_notes, || pinned.check(path))?;
+    }
     if let Some(previous) = previous
         && previous.ownership.is_none()
         && previous.write_id.is_none()
@@ -1139,14 +1237,38 @@ fn fill_pinned(
     let refreshed = if let Some(old) = previous_notes.last()
         && old.sha256 != sha256(rendered)
     {
-        match act_on_owned(
-            &pinned.directory,
-            old,
-            || pinned.check(path),
-            || write_owned_file(&pinned.directory, old.name.clone(), rendered),
-        )? {
-            FileStatus::Removed(notes) => Some(notes),
-            FileStatus::Absent | FileStatus::Retained => None,
+        if no_replace {
+            match act_on_owned(
+                &pinned.directory,
+                old,
+                || pinned.check(path),
+                || write_owned_file(&pinned.directory, old.name.clone(), rendered),
+            )? {
+                FileStatus::Removed(notes) => Some(notes),
+                FileStatus::Absent | FileStatus::Retained => None,
+            }
+        } else {
+            // Keep ordinary refresh compatible with mounts that only support plain rename.
+            let directory = &pinned.directory;
+            let result = write_through_temp(directory, old.name.clone(), rendered, |from, to| {
+                pinned.check(path)?;
+                if let Some(entry) = entry_at(directory, to)?
+                    && matching_file(&entry, old)?.is_some()
+                {
+                    let dir = fd_path(directory);
+                    fs::rename(dir.join(from), dir.join(to))
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "the exported notes changed",
+                    ))
+                }
+            });
+            match result {
+                Ok(notes) => Some(notes),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(error) => return Err(error),
+            }
         }
     } else {
         None
@@ -1161,6 +1283,7 @@ fn fill_pinned(
             rendered,
             &previous_notes,
             &[],
+            no_replace,
         )?,
     };
     previous_notes.retain(|old| old.name != notes.name);
@@ -1221,6 +1344,7 @@ pub fn prepare_cleanup(tracked: &TrackedExport) -> io::Result<ExportCleanup> {
     let mut notes = Vec::new();
     let mut subdirectories = Vec::new();
     if let FolderEntry::Directory(pinned) = &folder {
+        require_safe_cleanup(&pinned.directory)?;
         if let Some(owned) = &tracked.ownership {
             if owned.ancestry == pinned.ancestry {
                 notes.push(owned.notes.clone());
@@ -1236,6 +1360,7 @@ pub fn prepare_cleanup(tracked: &TrackedExport) -> io::Result<ExportCleanup> {
                         if !meta.is_dir() || Identity::of(&meta) != owned.identity {
                             continue;
                         }
+                        require_safe_cleanup(dir)?;
                     }
                     subdirectories.push(CleanupDirectory {
                         name,
@@ -1394,6 +1519,13 @@ impl ExportCleanup {
             FolderEntry::Directory(folder) => folder,
         };
         self.check_folder(folder)?;
+        require_safe_cleanup(&folder.directory)?;
+        for child in &self.subdirectories {
+            child.check(&folder.directory)?;
+            if let Some(directory) = &child.entry {
+                require_safe_cleanup(directory)?;
+            }
+        }
         if !self.legacy_notes {
             restore_staged(&folder.directory, &self.notes, || self.check_folder(folder))?;
         }
