@@ -9261,6 +9261,81 @@ mod command_tests {
     }
 
     #[tokio::test]
+    async fn explicit_polish_locale_and_completed_turn_modes() {
+        let d = daemon();
+        for (key, value) in [
+            ("speech_base_url", "http://127.0.0.1:9"),
+            ("speech_model", "fake"),
+            ("speech_provider", "openai-compatible-stt"),
+        ] {
+            d.handle("settings.set", json!({"key": key, "value": value}), None)
+                .await
+                .unwrap();
+        }
+        {
+            let g = d.inner.lock();
+            let settings = meeting_speech_settings(&g.settings, g.meeting_language.as_deref());
+            assert_eq!(d.speech_config(&settings, true).unwrap().language, "");
+        }
+        d.handle("meeting.language.set", json!({"language": "pl"}), None)
+            .await
+            .unwrap();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        {
+            let mut g = d.inner.lock();
+            let settings = meeting_speech_settings(&g.settings, g.meeting_language.as_deref());
+            assert_eq!(d.speech_config(&settings, true).unwrap().language, "pl");
+            assert!(g.recording.as_ref().unwrap().speech.is_none());
+            for (mode, auto, channel, text, expected) in [
+                (
+                    MeetingMode::General,
+                    AutoResponse::Questions,
+                    1,
+                    "Czy wracamy do tego tematu?",
+                    true,
+                ),
+                (
+                    MeetingMode::General,
+                    AutoResponse::Questions,
+                    0,
+                    "Czy wracamy do tego tematu?",
+                    false,
+                ),
+                (
+                    MeetingMode::General,
+                    AutoResponse::Off,
+                    1,
+                    "Czy wracamy do tego tematu?",
+                    false,
+                ),
+                (
+                    MeetingMode::TeamMeeting,
+                    AutoResponse::Questions,
+                    1,
+                    "Czy wracamy do tego tematu?",
+                    false,
+                ),
+                (
+                    MeetingMode::Interviewer,
+                    AutoResponse::Off,
+                    1,
+                    "Prowadziłem migrację danych w zespole.",
+                    true,
+                ),
+            ] {
+                g.settings.meeting_mode = mode;
+                g.settings.auto_response = auto;
+                Daemon::completed_turn(&mut g, channel, Some(text.into()));
+                assert_eq!(
+                    g.pending_question.take().as_deref(),
+                    expected.then_some(text)
+                );
+            }
+        }
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn meeting_language_lifecycle_and_speech_guard() {
         let d = daemon();
         let set = |language: &'static str| {
