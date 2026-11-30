@@ -138,9 +138,13 @@ impl Database {
                 connection
                     .execute_batch("ALTER TABLE meeting_speakers ADD COLUMN updated_at TEXT")?;
             }
-            // Line corrections, note read times and saved answer sources (line_bookmarks
-            // is a new table, so the schema above creates it).
+            // Additive columns for databases made before these fields existed.
             for (table, column, decl) in [
+                (
+                    "meetings",
+                    "capture_interrupted",
+                    "INTEGER NOT NULL DEFAULT 0",
+                ),
                 ("meeting_lines", "heard", "TEXT"),
                 ("meeting_lines", "edited_at", "TEXT"),
                 ("meeting_note_chunks", "read_at", "TEXT"),
@@ -187,6 +191,26 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_interrupted_column_is_added_without_reconciling_history() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(schema::SCHEMA).unwrap();
+        c.execute_batch(
+            "ALTER TABLE meetings DROP COLUMN capture_interrupted;
+             INSERT INTO meetings (id, ended_at, duration_seconds)
+             VALUES ('open', NULL, 0), ('closed', '2026-11-29 12:00:00', 30);",
+        )
+        .unwrap();
+        let db = Database::prepare(c).unwrap();
+        let c = db.connection();
+        let open = meetings::get(c, "open").unwrap().unwrap();
+        assert!(!open.capture_interrupted);
+        let closed = meetings::get(c, "closed").unwrap().unwrap();
+        assert!(!closed.capture_interrupted);
+        assert_eq!(closed.ended_at.as_deref(), Some("2026-11-29 12:00:00"));
+        assert_eq!(closed.duration_seconds, 30);
+    }
 
     #[test]
     fn series_column_is_added_to_an_old_database() {

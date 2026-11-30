@@ -10,11 +10,6 @@ fn main() -> ExitCode {
         }
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
-    // Held until the process exits; the kernel releases it on a crash too.
-    let Some(_lock) = cli::InstanceLock::acquire() else {
-        eprintln!("nixarchy-meetingai: another instance is already running");
-        return ExitCode::FAILURE;
-    };
     match nixarchy_meetingai::daemon::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

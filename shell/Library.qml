@@ -27,6 +27,9 @@ Item {
     property string promptMode: "general"
     property string notes: ""
     property bool notesStale: false   // notes.get: names or lines changed after the notes were written
+    property string notesAttemptStatus: ""   // notes.get: "", "ready", "pending", "failed"
+    property string notesAttemptError: ""    // notes.get: error from the last recap attempt
+    property bool notesCaptureInterrupted: false   // notes.get: meeting capture ended without a normal stop
     property var notesChunks: []      // notes.get chunks: the timeline
     property var meetingItems: []     // items.list of the selected meeting
     property var meetingBookmarks: [] // bookmarks.list of the selected meeting
@@ -35,6 +38,16 @@ Item {
     property string shotData: ""      // its base64 image
     property string selectedId: ""
     property string notesPhase: ""
+    readonly property var selectedSession: root.sessions.find(function(row) { return row.kind === "meeting" && String(row.id) === root.selectedId; }) || null
+    readonly property bool selectedHasLines: (root.selectedSession && Number(root.selectedSession.line_count) > 0) || root.notesChunks.length > 0
+    readonly property string notesBannerText: {
+        if (root.notesPhase !== "ready" && root.notesPhase !== "empty") return "";
+        if (root.notesAttemptStatus === "pending") return "Generating notes\u2026";
+        if (root.notesAttemptStatus === "failed") return (root.notesCaptureInterrupted ? "Recording was interrupted. " : "") + "Notes generation failed" + (root.notesAttemptError !== "" ? ": " + root.notesAttemptError : ".");
+        if (root.notesCaptureInterrupted) return root.selectedHasLines ? "Recording was interrupted. Saved transcript lines are available." : "Recording was interrupted before any transcript lines were saved.";
+        if (root.notesStale) return "Names or lines changed after these notes were written";
+        return "";
+    }
     property string menuFor: ""
     property var lineHits: []         // transcript.search rows for the query
     property string linesDoneFor: ""
@@ -136,6 +149,9 @@ Item {
         root.menuFor = "";
         root.notes = "";
         root.notesStale = false;
+        root.notesAttemptStatus = "";
+        root.notesAttemptError = "";
+        root.notesCaptureInterrupted = !!(s && s.capture_interrupted);
         root.notesChunks = []; root.meetingItems = []; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
         if (s.kind !== "meeting") { root.notesPhase = ""; return; }
         if (!root.wideNotes) notesBack.forceActiveFocus();
@@ -162,8 +178,29 @@ Item {
             if (root.selectedId !== id) return;
             root.notes = r.ok ? String((r.data && r.data.text !== undefined) ? r.data.text : r.data) : String(r.error || "request failed");
             root.notesStale = r.ok && !!r.data && r.data.stale === true;
+            root.notesAttemptStatus = r.ok && r.data && r.data.attempt_status ? String(r.data.attempt_status) : "";
+            root.notesAttemptError = r.ok && r.data && r.data.attempt_error ? String(r.data.attempt_error) : "";
+            root.notesCaptureInterrupted = r.ok && !!r.data && r.data.capture_interrupted === true;
             root.notesChunks = r.ok && r.data && Array.isArray(r.data.chunks) ? r.data.chunks : [];
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
+        });
+    }
+    function deleteSession(s) {
+        var id = s.id, rid = String(s.id), kind = s.kind;
+        root.confirmRequested("Delete \"" + s.title + "\"? " + (kind === "meeting" ? "The transcript, notes and items of this meeting are removed." : "This chat is removed."), "Delete", function() {
+            root.client.send("session.delete", { id: id });
+            if (root.selectedId === rid) {
+                root.selectedId = "";
+                root.narrowNotes = false;
+                root.notes = "";
+                root.notesStale = false;
+                root.notesAttemptStatus = "";
+                root.notesAttemptError = "";
+                root.notesCaptureInterrupted = false;
+                root.notesPhase = "";
+            }
+            root.menuFor = "";
+            root.load();
         });
     }
     function fetchMeetingView(meeting) {
@@ -436,7 +473,7 @@ Item {
                         height: rowColumn.implicitHeight
                         activeFocusOnTab: true
                         Accessible.role: Accessible.Button
-                        Accessible.name: (modelData.kind === "meeting" ? "Meeting: " : "Chat: ") + modelData.title + ", " + dateText
+                        Accessible.name: (modelData.kind === "meeting" ? "Meeting: " : "Chat: ") + modelData.title + (modelData.kind === "meeting" && modelData.capture_interrupted ? ", interrupted" : "") + ", " + dateText
                         signal clicked()
                         onClicked: { restoreList.currentIndex = index; root.select(modelData); }
                         Keys.onReturnPressed: clicked()
@@ -490,7 +527,8 @@ Item {
                                 IconButton { objectName: "restore"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Restore"; onClicked: root.client.send("session.restore", { id: rrow.modelData.id }) }
                                 IconButton { objectName: "rowMore"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "⋯"; Accessible.name: "More actions"; onClicked: root.menuFor = root.menuFor === rrow.rowId ? "" : rrow.rowId }
                             }
-                            Row {   // date, then duration and lines
+                            Flow {   // date, then duration, lines and interrupted state
+                                width: parent.width
                                 spacing: root.theme.gap
                                 UiText {
                                     objectName: "sessionWhen"
@@ -508,6 +546,16 @@ Item {
                                     opacity: root.theme.dim
                                     font.pixelSize: root.theme.caption
                                 }
+                                UiText {
+                                    objectName: "sessionInterrupted"
+                                    visible: rrow.modelData.kind === "meeting" && !!rrow.modelData.capture_interrupted
+                                    textFormat: Text.PlainText
+                                    text: "Interrupted"
+                                    color: Commons.Color.popups.text
+                                    opacity: root.theme.dim
+                                    font.italic: true
+                                    font.pixelSize: root.theme.caption
+                                }
                             }
                             Row {
                                 visible: root.menuFor === rrow.rowId
@@ -515,8 +563,7 @@ Item {
                                 height: visible ? root.theme.ctl : 0
                                 spacing: root.theme.gap
                                 layoutDirection: Qt.RightToLeft
-                                IconButton { objectName: "deleteSession"; ts: root.theme.ts; text: "Delete"; onClicked: { var id = rrow.modelData.id, rid = rrow.rowId, kind = rrow.modelData.kind;   // the row may be rebuilt while the dialog is open
-                                    root.confirmRequested("Delete \"" + rrow.modelData.title + "\"? " + (kind === "meeting" ? "The transcript, notes and items of this meeting are removed." : "This chat is removed."), "Delete", function() { root.client.send("session.delete", { id: id }); if (root.selectedId === rid) { root.selectedId = ""; root.narrowNotes = false; root.notes = ""; root.notesStale = false; root.notesPhase = ""; } root.menuFor = ""; root.load(); }); } }
+                                IconButton { objectName: "deleteSession"; ts: root.theme.ts; text: "Delete"; onClicked: root.deleteSession(rrow.modelData) }
                                 IconButton { objectName: "exportNow"; ts: root.theme.ts; text: "Export now"; visible: rrow.modelData.kind === "meeting"; onClicked: root.exportMeeting(rrow.modelData.id) }
                             }
                         }
@@ -636,7 +683,7 @@ Item {
                             UiText {
                                 width: parent.width
                                 textFormat: Text.PlainText
-                                text: { var s = root.sessions.find(function(row) { return row.kind === "meeting" && String(row.id) === root.selectedId; }); return s ? String(s.title) : ""; }
+                                text: root.selectedSession ? String(root.selectedSession.title) : ""
                                 wrapMode: Text.Wrap   // a long title grows the header instead of being cut
                                 color: Commons.Color.popups.text
                                 font.pixelSize: root.theme.subtitle
@@ -645,22 +692,24 @@ Item {
                             UiText {
                                 width: parent.width
                                 textFormat: Text.PlainText
-                                text: { var s = root.sessions.find(function(row) { return row.kind === "meeting" && String(row.id) === root.selectedId; }); var t = s ? root.when(s) : 0; return t ? Qt.formatDateTime(new Date(t), Qt.locale().dateTimeFormat(Locale.ShortFormat)) : ""; }
+                                text: { var t = root.selectedSession ? root.when(root.selectedSession) : 0; return t ? Qt.formatDateTime(new Date(t), Qt.locale().dateTimeFormat(Locale.ShortFormat)) : ""; }
                                 color: Commons.Color.popups.text
                                 opacity: root.theme.dim
                                 font.pixelSize: root.theme.caption
                             }
                         }
-                        Flow {   // header: out of date, and Regenerate
-                            visible: root.notesStale
+                        Flow {   // header: status (stale / interrupted / pending / failed), and Regenerate / Delete
+                            visible: root.notesBannerText !== ""
                             width: parent.width
                             spacing: Style.spacing.xs
                             UiText {
                                 objectName: "notesStale"
-                                height: root.theme.ctl
+                                width: Math.min(implicitWidth, parent.width)
+                                height: Math.max(root.theme.ctl, implicitHeight)
                                 verticalAlignment: Text.AlignVCenter
                                 textFormat: Text.PlainText
-                                text: "Names or lines changed after these notes were written"
+                                wrapMode: Text.Wrap
+                                text: root.notesBannerText
                                 color: Commons.Color.popups.text
                                 opacity: root.theme.dim
                                 font.italic: true
@@ -668,16 +717,26 @@ Item {
                             }
                             IconButton {
                                 objectName: "regenerateNotes"
+                                visible: (root.notesPhase === "ready" || root.notesPhase === "empty") && root.notesAttemptStatus !== "pending" && (root.notesStale || root.notesAttemptStatus === "failed" || (root.notesCaptureInterrupted && (root.selectedHasLines || root.notes !== "")))
                                 ts: root.theme.ts
-                                text: "Regenerate"
+                                text: root.notesAttemptStatus === "failed" ? "Retry" : (root.notes === "" ? "Generate notes" : "Regenerate")
                                 bordered: true
-                                tooltipText: "Write the notes again from the corrected transcript"
+                                tooltipText: root.notesCaptureInterrupted ? "Write notes from the saved transcript" : (root.notesAttemptStatus === "failed" ? "Try writing the notes again" : "Write the notes again from the corrected transcript")
                                 onClicked: root.client.send("notes.regenerate", { meeting: root.selectedId }, function(r) { if (!r.ok) root.error = String(r.error || "request failed"); })
+                            }
+                            IconButton {
+                                objectName: "deleteInterrupted"
+                                visible: root.notesPhase === "empty" && root.notesCaptureInterrupted && !root.selectedHasLines && !!root.selectedSession
+                                ts: root.theme.ts
+                                text: "Delete"
+                                bordered: true
+                                tooltipText: "Delete this empty interrupted meeting"
+                                onClicked: { if (root.selectedSession) root.deleteSession(root.selectedSession); }
                             }
                         }
                         UiText {
                             objectName: "notesStateText"
-                            visible: root.notesPhase !== "ready"
+                            visible: root.notesPhase !== "ready" && !(root.notesPhase === "empty" && root.notesBannerText !== "")
                             width: parent.width
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
