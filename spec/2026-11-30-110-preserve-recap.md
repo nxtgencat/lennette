@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 110
 intent: intent/2026-11-30-110-preserve-recap.md
 ---
