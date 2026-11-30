@@ -552,7 +552,10 @@ pub fn place_tracked<'a>(
     previous: Option<&'a TrackedExport>,
     e: &Export,
 ) -> io::Result<PlacedExport<'a>> {
-    let FolderEntry::Directory(pinned_root) = walk_folder(root, true)? else {
+    // Resolve the configured root once. Tracked paths below it are still opened without symlinks.
+    mkdir(root)?;
+    let root = fs::canonicalize(root)?;
+    let FolderEntry::Directory(pinned_root) = open_folder(&root)? else {
         return Err(changed_export());
     };
     let base = cut(
@@ -563,7 +566,11 @@ pub fn place_tracked<'a>(
     .to_string();
     let previous_name = previous
         .map(|old| Path::new(&old.dir))
-        .filter(|path| path.parent() == Some(root))
+        .filter(|path| {
+            path.parent().is_some_and(|parent| {
+                parent == root || fs::canonicalize(parent).is_ok_and(|prior| prior == root)
+            })
+        })
         .and_then(Path::file_name);
     let mut prior = match (previous, previous_name) {
         (Some(old), Some(name)) => match pinned_root.child(name)? {
@@ -611,7 +618,7 @@ pub fn place_tracked<'a>(
             }
             _ => continue,
         }
-        pinned_root.check(root)?;
+        pinned_root.check(&root)?;
         if let Some((old_name, folder, old)) = prior.take() {
             folder.check(&root.join(old_name))?;
             // Linux can protect the destination atomically. Check source identity on both sides.
@@ -827,10 +834,6 @@ impl PinnedFolder {
 }
 
 fn open_folder(path: &Path) -> io::Result<FolderEntry> {
-    walk_folder(path, false)
-}
-
-fn walk_folder(path: &Path, create: bool) -> io::Result<FolderEntry> {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Ok(FolderEntry::Other);
     }
@@ -843,18 +846,7 @@ fn walk_folder(path: &Path, create: bool) -> io::Result<FolderEntry> {
         let Component::Normal(name) = part else {
             return Ok(FolderEntry::Other);
         };
-        let mut child = current.child(name)?;
-        if create && matches!(child, FolderEntry::Missing) {
-            match DirBuilder::new()
-                .mode(0o700)
-                .create(fd_path(&current.directory).join(name))
-            {
-                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-                _ => {}
-            }
-            child = current.child(name)?;
-        }
-        match child {
+        match current.child(name)? {
             FolderEntry::Directory(folder) => current = folder,
             other => return Ok(other),
         }
@@ -863,10 +855,22 @@ fn walk_folder(path: &Path, create: bool) -> io::Result<FolderEntry> {
 }
 
 fn rename_noreplace(directory: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    move_noreplace(directory, from, directory, to)
+}
+
+fn move_noreplace(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
     let from = c_name(from)?;
     let to = c_name(to)?;
-    let fd = directory.as_raw_fd();
-    if unsafe { libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+    if unsafe {
+        libc::renameat2(
+            from_dir.as_raw_fd(),
+            from.as_ptr(),
+            to_dir.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } == 0
+    {
         return Ok(());
     }
     Err(io::Error::last_os_error())
@@ -1059,12 +1063,25 @@ fn owned_directory(
             &owned,
         )?);
     }
+    let check_location = || {
+        let current = entry_at(folder, OsStr::new(name))?.ok_or_else(changed_export)?;
+        if Identity::of(&current.metadata()?) != identity {
+            return Err(changed_export());
+        }
+        Ok(())
+    };
     let names = owned.iter().map(|file| file.name.clone()).collect();
-    retain_owned(&directory, previous, &mut owned)?;
-    let current = entry_at(folder, OsStr::new(name))?.ok_or_else(changed_export)?;
-    if Identity::of(&current.metadata()?) != identity {
-        return Err(changed_export());
+    if screenshots {
+        for old in previous {
+            if !owned.iter().any(|file| file.name == old.name)
+                && owned.iter().any(|file| file.sha256 == old.sha256)
+            {
+                unlink_owned(&directory, old, check_location)?;
+            }
+        }
     }
+    retain_owned(&directory, previous, &mut owned)?;
+    check_location()?;
     Ok((
         Some(OwnedDirectory {
             identity,
@@ -1116,15 +1133,34 @@ fn fill_pinned(
         false,
     )?;
     let rendered = render_with_files(e, &shot_links, &doc_links);
-    let notes = choose_owned_file(
-        &pinned.directory,
-        ["notes.md".to_owned(), "notes (updated).md".to_owned()]
-            .into_iter()
-            .chain((2..1000).map(|n| format!("notes (updated {n}).md"))),
-        rendered.as_bytes(),
-        &previous_notes,
-        &[],
-    )?;
+    let rendered = rendered.as_bytes();
+    let refreshed = if let Some(old) = previous_notes.last()
+        && old.sha256 != sha256(rendered)
+    {
+        match act_on_owned(
+            &pinned.directory,
+            old,
+            || pinned.check(path),
+            || write_owned_file(&pinned.directory, old.name.clone(), rendered),
+        )? {
+            FileStatus::Removed(notes) => Some(notes),
+            FileStatus::Absent | FileStatus::Retained => None,
+        }
+    } else {
+        None
+    };
+    let notes = match refreshed {
+        Some(notes) => notes,
+        None => choose_owned_file(
+            &pinned.directory,
+            ["notes.md".to_owned(), "notes (updated).md".to_owned()]
+                .into_iter()
+                .chain((2..1000).map(|n| format!("notes (updated {n}).md"))),
+            rendered,
+            &previous_notes,
+            &[],
+        )?,
+    };
     previous_notes.retain(|old| old.name != notes.name);
     let mut older_notes = Vec::new();
     retain_owned(&pinned.directory, &previous_notes, &mut older_notes)?;
@@ -1420,8 +1456,8 @@ impl CleanupDirectory {
     }
 }
 
-enum FileStatus {
-    Removed,
+enum FileStatus<T = ()> {
+    Removed(T),
     Absent,
     Retained,
 }
@@ -1429,7 +1465,7 @@ enum FileStatus {
 impl CleanupReport {
     fn record(&mut self, path: &Path, status: FileStatus) {
         let outcome = match status {
-            FileStatus::Removed => &mut self.removed,
+            FileStatus::Removed(()) => &mut self.removed,
             FileStatus::Absent => &mut self.absent,
             FileStatus::Retained => {
                 if !self.retained.iter().any(|entry| entry == path) {
@@ -1446,33 +1482,74 @@ impl CleanupReport {
 fn unlink_owned(
     dir: &File,
     owned: &OwnedFile,
-    check_location: impl FnOnce() -> io::Result<()>,
+    check_location: impl Fn() -> io::Result<()>,
 ) -> io::Result<FileStatus> {
+    act_on_owned(dir, owned, check_location, || Ok(()))
+}
+
+fn act_on_owned<T>(
+    dir: &File,
+    owned: &OwnedFile,
+    check_location: impl Fn() -> io::Result<()>,
+    apply: impl FnOnce() -> io::Result<T>,
+) -> io::Result<FileStatus<T>> {
     let name = OsStr::new(&owned.name);
     let Some(entry) = entry_at(dir, name)? else {
         return Ok(FileStatus::Absent);
     };
-    let Some(verified) = matching_file(&entry, owned)? else {
+    if matching_file(&entry, owned)?.is_none() {
         return Ok(FileStatus::Retained);
-    };
+    }
     check_location()?;
-    let Some(now) = entry_at(dir, name)? else {
-        return Ok(FileStatus::Absent);
-    };
-    if !same_file(&verified, &now.metadata()?) {
-        return Ok(FileStatus::Retained);
-    }
-    // shortcut: Linux has no atomic identity-conditional unlink; use a filesystem primitive
-    // that provides it if one becomes available.
-    let name = c_name(name)?;
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
-        return Ok(FileStatus::Removed);
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::NotFound {
-        return Ok(FileStatus::Absent);
-    }
-    Err(error)
+
+    // Move the current entry before checking it again, so a replacement at the public
+    // pathname cannot be unlinked. Restore any entry that turns out to be somebody else's.
+    let stage_name = format!(".meetingai-cleanup-{}", uuid::Uuid::new_v4());
+    let stage_path = fd_path(dir).join(&stage_name);
+    DirBuilder::new().mode(0o700).create(&stage_path)?;
+    let outcome = (|| {
+        let stage = entry_at(dir, OsStr::new(&stage_name))?.ok_or_else(changed_export)?;
+        if !stage.metadata()?.is_dir() {
+            return Err(changed_export());
+        }
+        if let Err(error) = move_noreplace(dir, name, &stage, name) {
+            if error.kind() == io::ErrorKind::NotFound && entry_at(dir, name)?.is_none() {
+                check_location()?;
+                return Ok(FileStatus::Absent);
+            }
+            return Err(error);
+        }
+        let verify = || {
+            check_location()?;
+            let entry = entry_at(&stage, name)?.ok_or_else(changed_export)?;
+            if matching_file(&entry, owned)?.is_none() {
+                return Ok(FileStatus::Retained);
+            }
+            let value = apply()?;
+            check_location()?;
+            let current = entry_at(&stage, name)?.ok_or_else(changed_export)?;
+            if matching_file(&current, owned)?.is_none() {
+                return Ok(FileStatus::Retained);
+            }
+            fs::remove_file(fd_path(&stage).join(name))?;
+            Ok(FileStatus::Removed(value))
+        };
+        let result = verify();
+        if !matches!(result, Ok(FileStatus::Removed(_))) {
+            move_noreplace(&stage, name, dir, name).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "kept {stage_name}/{} because it could not be restored: {error}",
+                        owned.name
+                    ),
+                )
+            })?;
+        }
+        result
+    })();
+    let _ = fs::remove_dir(&stage_path);
+    outcome
 }
 
 #[cfg(test)]
@@ -1590,6 +1667,16 @@ mod tests {
         let owned = placed.fill(&e).unwrap();
         assert!(exports::publish(c, &e.meeting_id, &abandoned, &owned).is_err());
         exports::publish(c, &e.meeting_id, &write_id, &owned).unwrap();
+        let pending_retry = exports::begin_write(c, &e.meeting_id, path).unwrap();
+        assert_eq!(
+            exports::tracked(c, &e.meeting_id)
+                .unwrap()
+                .unwrap()
+                .ownership,
+            Some(owned.clone())
+        );
+        assert!(exports::publish(c, &e.meeting_id, &write_id, &owned).is_err());
+        exports::publish(c, &e.meeting_id, &pending_retry, &owned).unwrap();
         let tracked = exports::tracked(c, &e.meeting_id).unwrap().unwrap();
         assert_eq!(tracked.ownership.as_ref(), Some(&owned));
 
@@ -1659,6 +1746,129 @@ mod tests {
         let report = prepare_cleanup(&tracked).unwrap().run().unwrap();
         assert_eq!(report.removed, [PathBuf::from("notes.md")]);
         assert!(shot.is_file());
+    }
+
+    #[test]
+    fn cleanup_restores_an_entry_replaced_before_the_move() {
+        let t = Tmp::new();
+        let dir = File::open(&t.0).unwrap();
+        let owned = write_owned_file(&dir, "notes.md".into(), b"original notes").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = unlink_owned(&dir, &owned, || {
+            if calls.replace(calls.get() + 1) == 0 {
+                fs::rename(t.0.join("notes.md"), t.0.join("old.md"))?;
+                fs::write(t.0.join("notes.md"), b"external replacement")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(result, FileStatus::Retained));
+        assert_eq!(
+            fs::read(t.0.join("notes.md")).unwrap(),
+            b"external replacement"
+        );
+        assert_eq!(fs::read(t.0.join("old.md")).unwrap(), b"original notes");
+        assert_eq!(directory_names(&dir).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cleanup_keeps_both_files_if_restoring_would_replace_one() {
+        let t = Tmp::new();
+        let dir = File::open(&t.0).unwrap();
+        let public = t.0.join("notes.md");
+        let owned = write_owned_file(&dir, "notes.md".into(), b"original notes").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let err = unlink_owned(&dir, &owned, || {
+            if calls.replace(calls.get() + 1) == 0 {
+                fs::write(&public, b"first edit")?;
+            } else if calls.get() == 2 {
+                fs::write(&public, b"second edit")?;
+            }
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&public).unwrap(), b"second edit");
+        let staged = directory_names(&dir)
+            .unwrap()
+            .into_iter()
+            .find(|name| name.as_bytes().starts_with(b".meetingai-cleanup-"))
+            .unwrap();
+        assert_eq!(
+            fs::read(t.0.join(staged).join("notes.md")).unwrap(),
+            b"first edit"
+        );
+    }
+
+    #[test]
+    fn refreshing_notes_keeps_an_edit_made_through_an_open_file() {
+        let t = Tmp::new();
+        let dir = File::open(&t.0).unwrap();
+        let public = t.0.join("notes.md");
+        let owned = write_owned_file(&dir, "notes.md".into(), b"original notes").unwrap();
+        let mut editor = OpenOptions::new().write(true).open(&public).unwrap();
+
+        let error = act_on_owned(
+            &dir,
+            &owned,
+            || Ok(()),
+            || {
+                let refreshed = write_owned_file(&dir, owned.name.clone(), b"refreshed notes")?;
+                editor.set_len(0)?;
+                editor.write_all(b"late user edit")?;
+                Ok(refreshed)
+            },
+        )
+        .err()
+        .unwrap();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&public).unwrap(), b"refreshed notes");
+        let stage = directory_names(&dir)
+            .unwrap()
+            .into_iter()
+            .find(|name| name.as_bytes().starts_with(b".meetingai-cleanup-"))
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains(&stage.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            fs::read(t.0.join(stage).join("notes.md")).unwrap(),
+            b"late user edit"
+        );
+    }
+
+    #[test]
+    fn export_resolves_configured_symlink_without_tracking_it() {
+        let t = Tmp::new();
+        let physical_root = t.0.join("sync");
+        let alias = t.0.join("alias");
+        fs::create_dir(&physical_root).unwrap();
+        std::os::unix::fs::symlink(&physical_root, &alias).unwrap();
+        let e = fixture("Symlinked folder");
+        let root = alias.join("exports");
+        let placed = place_tracked(&root, None, &e).unwrap();
+        assert_eq!(
+            placed.path().parent().unwrap(),
+            physical_root.join("exports")
+        );
+        let tracked = TrackedExport {
+            dir: placed.path().to_str().unwrap().into(),
+            notes_sha256: None,
+            write_id: Some("published".into()),
+            ownership: Some(placed.fill(&e).unwrap()),
+        };
+        assert_eq!(
+            place_tracked(&root, Some(&tracked), &e).unwrap().path(),
+            placed.path()
+        );
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(t.0.join("elsewhere"), &alias).unwrap();
+        let report = prepare_cleanup(&tracked).unwrap().run().unwrap();
+        assert!(report.removed.contains(&PathBuf::from("notes.md")));
     }
 
     #[test]
@@ -1740,7 +1950,7 @@ mod tests {
         let second = place_tracked(&t.0, Some(&tracked), &e).unwrap();
         let ownership = second.fill(&e).unwrap();
         assert_eq!(second.path(), first.path());
-        let updated = fs::read_to_string(second.path().join("notes (updated).md")).unwrap();
+        let updated = fs::read_to_string(second.path().join("notes.md")).unwrap();
         assert!(!updated.contains("screenshots/") && !updated.contains("documents/"));
         drop(second);
         tracked.ownership = Some(ownership);
@@ -1766,7 +1976,7 @@ mod tests {
         assert!(report.absent.contains(&"screenshots/shot-01.png".into()));
         assert!(report.removed.contains(&"documents/cv.pdf".into()));
         assert!(report.removed.contains(&"notes.md".into()));
-        assert!(report.removed.contains(&"notes (updated).md".into()));
+        assert!(!first.path().join("notes (updated).md").exists());
     }
 
     #[test]

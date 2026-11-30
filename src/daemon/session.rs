@@ -4621,7 +4621,17 @@ impl Daemon {
                     PathBuf::from(g.settings.export_folder.trim()),
                 )
             };
-            if folder.parent() != Some(root.as_path()) {
+            let mut same_root = folder.parent() == Some(root.as_path());
+            if !same_root && let Some(parent) = folder.parent() {
+                same_root = match (
+                    tokio::fs::canonicalize(parent).await,
+                    tokio::fs::canonicalize(root).await,
+                ) {
+                    (Ok(parent), Ok(root)) => parent == root,
+                    _ => false,
+                };
+            }
+            if !same_root {
                 // Exporting now would copy the whole meeting into the new folder.
                 export_error.get_or_insert(format!(
                     "The notes in {} still mention this screenshot.",

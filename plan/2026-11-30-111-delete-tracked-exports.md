@@ -47,4 +47,7 @@ Revert code without undoing additive ownership metadata. Removed plaintext files
 ## Deviations
 
 - The migration adds the export metadata through the existing database column-upgrade loop for both existing and fresh profiles.
-- The draft branch passed targeted Rust tests in a disposable guest. A focused shell MicroVM check covers both UI entry points. The deletion reservation checks both rolling and final notes jobs from #109. Independent review of the final filesystem behavior remains open. Review found that ordinary re-export must keep its existing unedited notes filename and support configured roots with symlinked ancestors.
+- The draft branch passed targeted Rust tests in a disposable guest. A focused shell MicroVM check covers both UI entry points. The deletion reservation checks both rolling and final notes jobs from #109. The follow-up restores the unedited notes filename and resolves configured export roots with symlinked ancestors while tracking the resolved path. Independent review of the release behavior remains open.
+- Cleanup moves an entry into a private directory and verifies it there. If the public name is already occupied when a staged entry needs restoring, both files are kept and the error reports the staged location.
+- A failed re-export retains the previous published ownership for the same directory. A new file written before ownership is published remains unverified and may be retained on retry.
+- An interrupted write or cleanup can leave a private staging directory. Its contents remain available for recovery. Verify interruption and sync behavior before release.

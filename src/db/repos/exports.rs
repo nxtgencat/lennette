@@ -36,13 +36,14 @@ pub fn tracked(connection: &Connection, meeting_id: &str) -> Result<Option<Track
     .transpose()
 }
 
-/// Remember the destination before writing. A failed write leaves a path with no ownership.
+/// Remember the destination before writing. Keep any published evidence for the same directory.
 pub fn begin_write(connection: &Connection, meeting_id: &str, dir: &str) -> Result<String> {
     let write_id = uuid::Uuid::new_v4().to_string();
     connection.execute(
         "INSERT INTO meeting_exports (meeting_id, dir, write_id) VALUES (?1, ?2, ?3)
          ON CONFLICT(meeting_id) DO UPDATE SET dir = excluded.dir, write_id = excluded.write_id,
-             notes_sha256 = NULL, ownership = NULL",
+             notes_sha256 = CASE WHEN meeting_exports.dir = excluded.dir THEN meeting_exports.notes_sha256 END,
+             ownership = CASE WHEN meeting_exports.dir = excluded.dir THEN meeting_exports.ownership END",
         params![meeting_id, dir, write_id],
     )?;
     Ok(write_id)
@@ -64,7 +65,7 @@ pub fn publish(
         .map_err(|_| DbError::Storage("Could not encode meeting export ownership"))?;
     let changed = connection.execute(
         "UPDATE meeting_exports SET notes_sha256 = ?3, ownership = ?4
-         WHERE meeting_id = ?1 AND write_id = ?2 AND ownership IS NULL",
+         WHERE meeting_id = ?1 AND write_id = ?2",
         params![meeting_id, write_id, ownership.notes_hash(), json],
     )?;
     if changed != 1 {
