@@ -420,6 +420,23 @@ async fn refreshes_only_the_edited_chunk_and_keeps_items_and_title() {
 }
 
 #[tokio::test]
+async fn missing_provider_saves_an_attempt_failure() {
+    let path = std::env::temp_dir().join(format!("recap-no-provider-{}.db", uuid::Uuid::new_v4()));
+    let db = Database::open(&path).unwrap();
+    let c = db.connection();
+    let id = meetings::start(c, "Title", "", "en", None, Default::default()).unwrap();
+    meetings::add_line(c, &id, "them", None, "We approved the draft.", 0.0, 1.0).unwrap();
+
+    let error = recap::generate(&path, &id, None, "en", false)
+        .await
+        .unwrap_err();
+    assert!(error.contains("configured AI provider"), "{error}");
+    let saved = meetings::recap(c, &id).unwrap().unwrap();
+    assert_eq!(saved.status, "failed");
+    assert_eq!(saved.error, error);
+}
+
+#[tokio::test]
 async fn failed_refresh_preserves_body_and_read_time() {
     let path = std::env::temp_dir().join(format!("recap-refresh-fail-{}.db", uuid::Uuid::new_v4()));
     let db = Database::open(&path).unwrap();

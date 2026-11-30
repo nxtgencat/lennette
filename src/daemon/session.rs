@@ -11994,11 +11994,10 @@ mod command_tests {
     }
 
     #[tokio::test]
-    async fn regenerate_without_provider_keeps_title_and_duplicate_items() {
+    async fn regenerate_without_transcript_keeps_title_and_duplicate_items() {
         let d = daemon();
         let meeting = {
-            let mut g = d.inner.lock();
-            g.settings.chat_provider = "none".into();
+            let g = d.inner.lock();
             let c = g.db.connection();
             let meeting =
                 meetings::start(c, "My title", "", "en", None, MeetingMode::TeamMeeting).unwrap();
@@ -12025,12 +12024,7 @@ mod command_tests {
         let notes = d.notes_get(&meeting).unwrap();
         assert_eq!(notes["status"], "failed");
         assert_eq!(notes["text"], "");
-        assert!(
-            notes["error"]
-                .as_str()
-                .unwrap()
-                .contains("configured AI provider")
-        );
+        assert_eq!(notes["error"], "This meeting has no transcript to recap.");
         let g = d.inner.lock();
         // Nothing merged or rewritten: only `draft` is cleared, so the items carry over.
         let after = items::list(g.db.connection(), items::Scope::Meeting(&meeting), None).unwrap();
