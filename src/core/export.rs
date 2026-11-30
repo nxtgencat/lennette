@@ -985,17 +985,6 @@ fn changed_export() -> io::Error {
 
 /// Publish complete contents under a free name without replacing an existing entry.
 fn write_owned_file(directory: &File, name: String, data: &[u8]) -> io::Result<OwnedFile> {
-    write_through_temp(directory, name, data, |from, to| {
-        rename_noreplace(directory, from, to)
-    })
-}
-
-fn write_through_temp(
-    directory: &File,
-    name: String,
-    data: &[u8],
-    publish: impl FnOnce(&OsStr, &OsStr) -> io::Result<()>,
-) -> io::Result<OwnedFile> {
     let dir = fd_path(directory);
     let tmp = format!(".export-{}.tmp", uuid::Uuid::new_v4());
     let mut file = OpenOptions::new()
@@ -1006,7 +995,7 @@ fn write_through_temp(
     let result = (|| {
         file.write_all(data)?;
         let identity = Identity::of(&file.metadata()?);
-        publish(OsStr::new(&tmp), OsStr::new(&name))?;
+        rename_noreplace(directory, OsStr::new(&tmp), OsStr::new(&name))?;
         Ok(OwnedFile {
             name,
             identity,
@@ -1028,7 +1017,7 @@ fn publish_file(
     if no_replace {
         return write_owned_file(directory, name, data);
     }
-    // On mounts without renameat2, reserve the final name without opening an existing file.
+    // shortcut: an interrupted write can leave an unverified file on mounts without no-overwrite moves.
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1236,39 +1225,16 @@ fn fill_pinned(
     let rendered = rendered.as_bytes();
     let refreshed = if let Some(old) = previous_notes.last()
         && old.sha256 != sha256(rendered)
+        && no_replace
     {
-        if no_replace {
-            match act_on_owned(
-                &pinned.directory,
-                old,
-                || pinned.check(path),
-                || write_owned_file(&pinned.directory, old.name.clone(), rendered),
-            )? {
-                FileStatus::Removed(notes) => Some(notes),
-                FileStatus::Absent | FileStatus::Retained => None,
-            }
-        } else {
-            // Keep ordinary refresh compatible with mounts that only support plain rename.
-            let directory = &pinned.directory;
-            let result = write_through_temp(directory, old.name.clone(), rendered, |from, to| {
-                pinned.check(path)?;
-                if let Some(entry) = entry_at(directory, to)?
-                    && matching_file(&entry, old)?.is_some()
-                {
-                    let dir = fd_path(directory);
-                    fs::rename(dir.join(from), dir.join(to))
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "the exported notes changed",
-                    ))
-                }
-            });
-            match result {
-                Ok(notes) => Some(notes),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
-                Err(error) => return Err(error),
-            }
+        match act_on_owned(
+            &pinned.directory,
+            old,
+            || pinned.check(path),
+            || write_owned_file(&pinned.directory, old.name.clone(), rendered),
+        )? {
+            FileStatus::Removed(notes) => Some(notes),
+            FileStatus::Absent | FileStatus::Retained => None,
         }
     } else {
         None
@@ -1344,9 +1310,9 @@ pub fn prepare_cleanup(tracked: &TrackedExport) -> io::Result<ExportCleanup> {
     let mut notes = Vec::new();
     let mut subdirectories = Vec::new();
     if let FolderEntry::Directory(pinned) = &folder {
-        require_safe_cleanup(&pinned.directory)?;
         if let Some(owned) = &tracked.ownership {
             if owned.ancestry == pinned.ancestry {
+                require_safe_cleanup(&pinned.directory)?;
                 notes.push(owned.notes.clone());
                 notes.extend(owned.older_notes.iter().cloned());
                 for (name, owned) in [
@@ -1373,6 +1339,7 @@ pub fn prepare_cleanup(tracked: &TrackedExport) -> io::Result<ExportCleanup> {
                 folder = FolderEntry::Other;
             }
         } else if tracked.write_id.is_none() {
+            require_safe_cleanup(&pinned.directory)?;
             if let Some(hash) = &tracked.notes_sha256 {
                 notes.extend(legacy_notes(&pinned.directory, hash)?);
             }
@@ -1952,6 +1919,23 @@ mod tests {
         let report = prepare_cleanup(&tracked).unwrap().run().unwrap();
         assert_eq!(report.removed, [PathBuf::from("notes.md")]);
         assert!(shot.is_file());
+    }
+
+    #[test]
+    fn fallback_publication_never_replaces_an_existing_name() {
+        let t = Tmp::new();
+        let dir = File::open(&t.0).unwrap();
+        let path = t.0.join("notes.md");
+        fs::write(&path, b"independent edit").unwrap();
+
+        let names = || ["notes.md".to_owned(), "notes (updated).md".to_owned()].into_iter();
+        let published = choose_owned_file(&dir, names(), b"new notes", &[], &[], false).unwrap();
+        assert_eq!(published.name, "notes (updated).md");
+        assert_eq!(fs::read(path).unwrap(), b"independent edit");
+
+        let reused =
+            choose_owned_file(&dir, names(), b"new notes", &[published], &[], false).unwrap();
+        assert_eq!(reused.name, "notes (updated).md");
     }
 
     #[test]
