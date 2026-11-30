@@ -43,3 +43,4 @@ Revert the optional detector change only and retain the fixture and evaluation. 
 
 - Norwegian audio evaluation remains tracked in #78. The Polish candidate answered four of six added confusable negative controls, so step 3 publishes measurements and keeps the production detector unchanged.
 - Guest binaries were compiled against the pinned environment and executed in disposable shell and desktop MicroVMs. The guest’s Nix store was mounted read-only.
+- After #109 landed, the benchmark and handoff tests share one asynchronous loopback HTTP fixture. The combined daemon socket and locale checks passed in the desktop MicroVM.
