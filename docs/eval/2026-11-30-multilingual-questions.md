@@ -1,9 +1,11 @@
 # Multilingual Questions mode evaluation (#87)
 
-The Polish candidate answered 16 of 30 held-out questions versus 5 of 30
-at baseline. It also answered 4 of 6 added Polish statements that should
-have been skipped. The candidate failed the precision gate and this change
-ships the evaluation and regression tests.
+The Polish candidate met the numeric thresholds on the original held-out
+fixture, answering 16 of 30 questions versus 5 of 30 at baseline. Review
+found that the fixture's opening phrases overlapped with development data.
+The candidate then answered 4 of 6 added Polish statements that should
+have been skipped. Those controls ruled out releasing the trigger. This
+change ships the evaluation and regression tests.
 
 ## Provenance
 
@@ -78,7 +80,7 @@ identified this gap. Six original, easily confused statements were exercised
 through the same loopback socket harness using the explicit Polish spoken
 locale. The candidate answered four. The list and expected behavior are
 in `polish_question_negative_controls`. The candidate implementation can
-be reproduced from commit `298d4f6`. The starting fixture's recall gains
+be reproduced from [the prototype commit](https://github.com/olafkfreund/nixarchy-meetingai/commit/298d4f6). The starting fixture's recall gains
 describe these scripted patterns, and the paired timing includes a
 guest-type difference.
 
