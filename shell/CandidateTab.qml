@@ -111,7 +111,7 @@ Item {
             width: sv.availableWidth - root.theme.gap   // room for the scroll bar
             spacing: root.theme.section
 
-            Note { width: parent.width; visible: root.deleteOutcome !== ""; text: root.deleteOutcome }
+            Note { objectName: "candidateDeleteOutcome"; width: parent.width; visible: root.deleteOutcome !== ""; text: root.deleteOutcome }
 
             Column {   // Candidate
                 width: parent.width
