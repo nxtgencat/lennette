@@ -424,7 +424,8 @@ async fn recap_includes_words_that_arrived_after_the_meeting_ended() {
     assert!(stored.content.contains("autumn"));
 
     meetings::delete(db.connection(), &id).unwrap();
-    meetings::finish_recap(db.connection(), &id, Ok("too late")).unwrap();
+    let cutoff = stored.read_at.unwrap();
+    assert!(!meetings::finish_recap(db.connection(), &id, Ok(("too late", &cutoff))).unwrap());
     assert_eq!(meetings::recap(db.connection(), &id).unwrap(), None);
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
