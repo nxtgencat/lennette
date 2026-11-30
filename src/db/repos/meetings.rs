@@ -36,6 +36,14 @@ pub fn recap(c: &Connection, id: &str) -> Result<Option<Recap>> {
     )
     .optional()?)
 }
+
+pub fn interrupt_pending_recaps(c: &Connection) -> Result<()> {
+    c.execute(
+        "UPDATE meeting_recaps SET status='interrupted',error='' WHERE status='pending'",
+        [],
+    )?;
+    Ok(())
+}
 pub fn begin_recap(c: &Connection, id: &str) -> Result<String> {
     let cutoff = c.query_row("SELECT strftime('%Y-%m-%d %H:%M:%f','now')", [], |r| {
         r.get(0)
@@ -87,6 +95,8 @@ pub struct MeetingRecord {
     pub ended_at: Option<String>,
     pub duration_seconds: i64,
     pub line_count: i64,
+    #[serde(default)]
+    pub capture_interrupted: bool,
 }
 pub fn chosen_language(language: &str) -> Option<&str> {
     let language = language.trim();
@@ -189,20 +199,34 @@ pub fn search_lines(
 }
 pub fn finish(c: &Connection, meeting_id: &str, duration_seconds: i64) -> Result<()> {
     c.execute(
-        "UPDATE meetings SET ended_at=datetime('now'),duration_seconds=?2 WHERE id=?1",
+        "UPDATE meetings SET ended_at=datetime('now'),duration_seconds=?2,capture_interrupted=0 WHERE id=?1",
         params![meeting_id, duration_seconds],
     )?;
     Ok(())
 }
 pub fn reopen(c: &Connection, id: &str) -> Result<()> {
     c.query_row(
-        "UPDATE meetings SET ended_at=NULL WHERE id=?1 RETURNING id",
+        "UPDATE meetings SET ended_at=NULL,capture_interrupted=0 WHERE id=?1 RETURNING id",
         [id],
         |_| Ok(()),
     )
     .optional()?
     .ok_or(DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
 }
+
+/// Reconcile abandoned captures during startup, with exclusive daemon ownership held.
+pub fn interrupt_open_captures(c: &Connection) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE meetings
+         SET capture_interrupted=1,
+             duration_seconds=COALESCE(
+                 (SELECT CAST(MAX(end_time) AS INTEGER) FROM meeting_lines WHERE meeting_id=meetings.id),
+                 duration_seconds)
+         WHERE ended_at IS NULL AND capture_interrupted=0",
+        [],
+    )?)
+}
+
 pub fn set_language(c: &Connection, id: &str, language: &str) -> Result<()> {
     c.execute(
         "UPDATE meetings SET language=?2 WHERE id=?1",
@@ -244,7 +268,7 @@ pub fn list(c: &Connection, limit: usize) -> Result<Vec<MeetingRecord>> {
 pub fn get(c: &Connection, id: &str) -> Result<Option<MeetingRecord>> {
     Ok(c.query_row(
         "SELECT m.id,m.title,m.context,m.language,m.started_at,m.ended_at,m.duration_seconds,
-           (SELECT count(*) FROM meeting_lines l WHERE l.meeting_id=m.id)
+           (SELECT count(*) FROM meeting_lines l WHERE l.meeting_id=m.id),m.capture_interrupted
          FROM meetings m WHERE m.id=?1",
         [id],
         |r| {
@@ -257,6 +281,7 @@ pub fn get(c: &Connection, id: &str) -> Result<Option<MeetingRecord>> {
                 ended_at: r.get(5)?,
                 duration_seconds: r.get(6)?,
                 line_count: r.get(7)?,
+                capture_interrupted: r.get(8)?,
             })
         },
     )
@@ -265,7 +290,7 @@ pub fn get(c: &Connection, id: &str) -> Result<Option<MeetingRecord>> {
 pub fn search(c: &Connection, query: &str, limit: usize) -> Result<Vec<MeetingRecord>> {
     let mut s=c.prepare(
         "SELECT m.id,m.title,m.context,m.language,m.started_at,m.ended_at,m.duration_seconds,
-           (SELECT count(*) FROM meeting_lines l WHERE l.meeting_id=m.id)
+           (SELECT count(*) FROM meeting_lines l WHERE l.meeting_id=m.id),m.capture_interrupted
          FROM meetings m
          WHERE ?1='' OR instr(lower(m.title),lower(?1))>0 OR instr(lower(m.context),lower(?1))>0
            OR EXISTS(SELECT 1 FROM meeting_lines l WHERE l.meeting_id=m.id AND instr(lower(l.text),lower(?1))>0)
@@ -283,6 +308,7 @@ pub fn search(c: &Connection, query: &str, limit: usize) -> Result<Vec<MeetingRe
             ended_at: r.get(5)?,
             duration_seconds: r.get(6)?,
             line_count: r.get(7)?,
+            capture_interrupted: r.get(8)?,
         })
     })?
     .collect::<std::result::Result<_, _>>()?)
@@ -573,6 +599,52 @@ mod tests {
         );
     }
     use crate::db::Database;
+
+    #[test]
+    fn capture_reconciliation_preserves_saved_history_and_is_idempotent() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let captured = start(c, "Captured", "", "en", None, MeetingMode::General).unwrap();
+        let empty = start(c, "Empty", "", "en", None, MeetingMode::General).unwrap();
+        let closed = start(c, "Closed", "", "en", None, MeetingMode::General).unwrap();
+        add_line(c, &captured, "them", None, "long line", 1.0, 7.9).unwrap();
+        add_line(c, &captured, "me", None, "overlap", 4.0, 5.0).unwrap();
+        finish(c, &closed, 15).unwrap();
+        let closed_before = get(c, &closed).unwrap();
+        c.execute(
+            "INSERT INTO meeting_recaps(meeting_id,content,status) VALUES(?1,'indexed recap','ready')",
+            [&captured],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO notes_fts(meeting_id,body) VALUES(?1,'indexed recap')",
+            [&captured],
+        )
+        .unwrap();
+        let recap_before = recap(c, &captured).unwrap();
+
+        assert_eq!(interrupt_open_captures(c).unwrap(), 2);
+        assert_eq!(interrupt_open_captures(c).unwrap(), 0);
+        let recovered = search(c, "indexed recap", 10).unwrap().pop().unwrap();
+        assert_eq!(recovered.id, captured);
+        assert!(recovered.capture_interrupted);
+        assert_eq!(recovered.ended_at, None);
+        assert_eq!(recovered.duration_seconds, 7);
+        assert_eq!(recovered.line_count, 2);
+        assert_eq!(recap(c, &captured).unwrap(), recap_before);
+        let empty = get(c, &empty).unwrap().unwrap();
+        assert!(empty.capture_interrupted);
+        assert_eq!(empty.ended_at, None);
+        assert_eq!(empty.duration_seconds, 0);
+        assert_eq!(get(c, &closed).unwrap(), closed_before);
+
+        reopen(c, &captured).unwrap();
+        assert!(!get(c, &captured).unwrap().unwrap().capture_interrupted);
+        assert_eq!(interrupt_open_captures(c).unwrap(), 1);
+        finish(c, &captured, 12).unwrap();
+        assert!(!get(c, &captured).unwrap().unwrap().capture_interrupted);
+        assert_eq!(interrupt_open_captures(c).unwrap(), 0);
+    }
 
     #[test]
     fn archive_search_and_lifecycle() {

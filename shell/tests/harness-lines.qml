@@ -257,6 +257,16 @@ ShellRoot {
                 if (openTr) root.press(openTr);
             } else if (root.phase === 22) {
                 root.out.openedTranscript = !!c && c.currentMeeting === "1";
+                if (c) c.send("test.recap_interrupted", { meeting: "1" });
+                overlay.showLibrary("restore");
+                noteBtn = root.find(card, "openNotes");
+                if (noteBtn) root.press(noteBtn);
+            } else if (root.phase === 23) {
+                regBtn = root.find(card, "regenerateNotes");
+                root.out.interruptedKeepsNotes = root.visibleText(card, "Recording was interrupted") !== "" &&
+                    root.visibleText(card, "Notes generation was interrupted") !== "" &&
+                    root.visibleText(card, "Regenerated notes") !== "" &&
+                    !!regBtn && regBtn.text === "Retry";
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }

@@ -980,6 +980,9 @@ class Handler(socketserver.StreamRequestHandler):
                 LINE_NOTES.update(text="## Summary\nRegenerated notes", stale=False, status="ready", error=None)
                 cast({"event": "notes.updated", "meeting": m})
                 continue
+            if lines_mode and cmd == "test.recap_interrupted":
+                LINE_NOTES.update(status="interrupted", error=None, capture_interrupted=True)
+                cast({"event": "notes.updated", "meeting": req.get("args", {}).get("meeting", "1")})
             if lines_mode and cmd == "test.recap_failed":
                 m = req.get("args", {}).get("meeting", "1")
                 self.send({"id": req["id"], "ok": True, "data": {}})

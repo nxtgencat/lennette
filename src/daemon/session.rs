@@ -5578,7 +5578,7 @@ impl Daemon {
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .map(|r| {
-                    json!({"id": r.id, "kind": "meeting", "title": r.title, "started_at": r.started_at, "duration_seconds": r.duration_seconds, "line_count": r.line_count})
+                    json!({"id": r.id, "kind": "meeting", "title": r.title, "started_at": r.started_at, "duration_seconds": r.duration_seconds, "line_count": r.line_count, "capture_interrupted": r.capture_interrupted})
                 }),
         );
         if for_agent {
@@ -6582,6 +6582,9 @@ impl Daemon {
     fn notes_get(&self, meeting: &str) -> Result<Value, String> {
         let g = self.inner.lock();
         let c = g.db.connection();
+        let capture_interrupted = meetings::get(c, meeting)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|record| record.capture_interrupted);
         let chunks = meetings::chunks(c, meeting).map_err(|e| e.to_string())?;
         let mut timeline = Vec::new();
         for chunk in &chunks {
@@ -6635,6 +6638,7 @@ impl Daemon {
             || matches!((changed_at, written_at), (Some(r), Some(w)) if r >= w)
             || meetings::edited_after_chunk(c, meeting).map_err(|e| e.to_string())?;
         Ok(json!({"text": text, "stale": stale, "chunks": timeline,
+            "capture_interrupted": capture_interrupted,
             "processing": g.artifacts.contains_key(meeting),
             "status": recap.as_ref().map(|r| r.status.as_str()),
             "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}))

@@ -61,7 +61,7 @@ pub fn socket_path() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(|r| socket_path_in(Path::new(&r)))
 }
 
-/// Exclusive process lock ensuring at most one daemon runs per user session.
+/// Exclusive process lock for daemon ownership.
 pub struct InstanceLock {
     _lock_handle: std::fs::File,
 }
@@ -76,6 +76,25 @@ impl InstanceLock {
     pub fn acquire() -> Option<Self> {
         let target = lock_file_location()?;
         Self::open_and_lock(&target)
+    }
+
+    /// Hold exclusive daemon ownership of a database across runtime directories.
+    pub fn acquire_database(db_path: &Path) -> Result<Self, String> {
+        let mut target = db_path.as_os_str().to_os_string();
+        target.push(".daemon.lock");
+        let handle = crate::core::security::files::open_private(Path::new(&target), false)
+            .map_err(|err| format!("could not open database daemon lock: {err}"))?;
+        handle.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => {
+                "another daemon already owns the meeting database".into()
+            }
+            std::fs::TryLockError::Error(err) => {
+                format!("could not acquire database daemon lock: {err}")
+            }
+        })?;
+        Ok(Self {
+            _lock_handle: handle,
+        })
     }
 
     fn open_and_lock(target: &Path) -> Option<Self> {
@@ -213,6 +232,20 @@ mod tests {
             let resolved = lock_file_location().expect("runtime dir is present");
             assert!(resolved.ends_with("nixarchy-meetingai-instance.lock"));
         }
+    }
+
+    #[test]
+    fn database_daemon_lock_is_exclusive_until_released() {
+        let db = std::env::temp_dir().join(format!("nm-owner-{}.db", uuid::Uuid::new_v4()));
+        let first = InstanceLock::acquire_database(&db).unwrap();
+        let alias = db.parent().unwrap().join(".").join(db.file_name().unwrap());
+        assert!(matches!(
+            InstanceLock::acquire_database(&alias),
+            Err(error) if error == "another daemon already owns the meeting database"
+        ));
+        drop(first);
+        drop(InstanceLock::acquire_database(&db).unwrap());
+        std::fs::remove_file(db.with_extension("db.daemon.lock")).unwrap();
     }
 
     #[test]

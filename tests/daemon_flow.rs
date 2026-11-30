@@ -1,16 +1,24 @@
 //! The daemon end to end over its socket, with a fake chat provider and fake
-//! transcript lines. No microphone, network or API key is involved.
+//! transcript lines. No microphone, external network or API key is involved.
 use nixarchy_meetingai::{
     cli,
     core::{credentials, vault::Vault},
     daemon::{Daemon, Options, server},
+    db::{Database, meetings, repos::candidates},
     speech::transcription::{LiveEvent, TranscriptLine},
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    ffi::OsStr,
+    os::unix::{fs::DirBuilderExt, process::ExitStatusExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixStream, unix::OwnedWriteHalf},
+    process::{Child, Command},
 };
 
 const SECRET: &str = "sk-very-secret-key-123";
@@ -21,8 +29,14 @@ async fn fake_provider() -> String {
 }
 
 /// Like [`fake_provider`], but the reply is computed from the request text.
-async fn fake_provider_with(reply: fn(&str) -> String) -> String {
-    provider_with(move |request| async move { reply(&request) }).await
+async fn fake_provider_with(
+    reply: impl Fn(&str) -> String + Clone + Send + Sync + 'static,
+) -> String {
+    provider_with(move |request| {
+        let reply = reply.clone();
+        async move { reply(&request) }
+    })
+    .await
 }
 
 async fn provider_with<F, R>(reply: F) -> String
@@ -83,7 +97,11 @@ struct Client {
 
 impl Client {
     async fn connect(path: &PathBuf) -> Self {
-        let (reader, writer) = UnixStream::connect(path).await.unwrap().into_split();
+        Self::from_stream(UnixStream::connect(path).await.unwrap())
+    }
+
+    fn from_stream(stream: UnixStream) -> Self {
+        let (reader, writer) = stream.into_split();
         Self {
             reader: BufReader::new(reader),
             writer,
@@ -102,9 +120,16 @@ impl Client {
     }
 
     async fn call(&mut self, cmd: &str, args: Value) -> Value {
+        self.call_from(cmd, args, None).await
+    }
+
+    async fn call_from(&mut self, cmd: &str, args: Value, origin: Option<&str>) -> Value {
         self.next += 1;
         let id = self.next;
-        let request = format!("{}\n", json!({"id": id, "cmd": cmd, "args": args}));
+        let request = format!(
+            "{}\n",
+            json!({"id": id, "cmd": cmd, "args": args, "origin": origin})
+        );
         self.writer.write_all(request.as_bytes()).await.unwrap();
         loop {
             let value = self.line().await.expect("socket closed");
@@ -164,6 +189,354 @@ fn final_line(channel: u8, text: &str, start: f64) -> LiveEvent {
         start,
         end: start + 2.0,
     })
+}
+
+const RECOVERY_LINES: [&str; 2] = [
+    "The budget is due Friday.",
+    "Finance needs the draft first.",
+];
+
+#[test]
+#[ignore = "subprocess fixture for interrupted_capture_recovers_saved_history"]
+fn interrupted_capture_fixture() {
+    let Some(mode) = std::env::var_os("MEETINGAI_CAPTURE_FIXTURE") else {
+        return;
+    };
+    let socket = cli::socket_path().unwrap();
+    let _runtime_lock = cli::InstanceLock::acquire().unwrap();
+    let mut options = Options::from_env().unwrap();
+    let _database_lock = cli::InstanceLock::acquire_database(&options.db_path).unwrap();
+    options.capture = false;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let daemon = Daemon::new(options).unwrap();
+        if mode == "saved" {
+            for (key, value) in [
+                ("chat_provider", "ollama"),
+                ("chat_model", ""),
+                ("auto_response", "off"),
+            ] {
+                daemon
+                    .handle("settings.set", json!({"key": key, "value": value}), None)
+                    .await
+                    .unwrap();
+            }
+            daemon
+                .handle("record.start", json!({}), None)
+                .await
+                .unwrap();
+            daemon.inject_live(final_line(1, RECOVERY_LINES[0], 6.0));
+            daemon.inject_live(final_line(1, RECOVERY_LINES[1], 4.0));
+        }
+        server::serve(&socket, daemon).await.unwrap();
+    });
+}
+
+fn recovery_command(program: impl AsRef<OsStr>, root: &Path, run: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_RUNTIME_DIR", root.join(run))
+        .kill_on_drop(true);
+    if let Some(libs) = std::env::var_os("LD_LIBRARY_PATH") {
+        command.env("LD_LIBRARY_PATH", libs);
+    }
+    command
+}
+
+async fn recovery_client(child: &mut Child, socket: &Path) -> Client {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "daemon exited at startup"
+            );
+            if let Ok(stream) = UnixStream::connect(socket).await {
+                return Client::from_stream(stream);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("daemon did not bind {}", socket.display()))
+}
+
+async fn quit_recovery_daemon(client: &mut Client, child: &mut Child) {
+    // The daemon can exit before the socket writer flushes its quit reply.
+    client
+        .writer
+        .write_all(b"{\"id\":\"quit\",\"cmd\":\"quit\"}\n")
+        .await
+        .unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("daemon did not exit on quit")
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
+async fn kill_capture_fixture(child: &mut Child) {
+    child.start_kill().unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+}
+
+#[tokio::test]
+async fn interrupted_capture_recovers_saved_history() {
+    let root = Path::new("/tmp").join(format!("nm-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let data = root.join("data/nixarchy-meetingai");
+    let db_path = data.join("nixarchy-meetingai.db");
+    let socket = cli::socket_path_in(&root.join("run"));
+    let other_socket = cli::socket_path_in(&root.join("other-run"));
+    let (requests, mut provider_requests) = tokio::sync::mpsc::unbounded_channel();
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider_stalled = stalled.clone();
+    let provider = provider_with(move |request| {
+        let requests = requests.clone();
+        let stalled = provider_stalled.clone();
+        async move {
+            requests.send(request).unwrap();
+            if stalled.load(std::sync::atomic::Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+            "Recovered recap.".into()
+        }
+    })
+    .await;
+    std::fs::create_dir_all(&data).unwrap();
+    let vault = Vault::open(&data).unwrap();
+    let mut credential = credentials::Credential::chat("ollama", SECRET);
+    credential.model = "mock".into();
+    credential.base_url = provider;
+    credentials::save(&vault, &credential).unwrap();
+    drop(vault);
+
+    let test_bin = std::env::current_exe().unwrap();
+    let daemon_bin = std::env::var_os("MEETINGAI_TEST_DAEMON")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_nixarchy-meetingai").into());
+    let fixture = |mode| {
+        recovery_command(&test_bin, &root, "run")
+            .args(["--ignored", "--exact", "interrupted_capture_fixture"])
+            .env("MEETINGAI_CAPTURE_FIXTURE", mode)
+            .spawn()
+            .unwrap()
+    };
+    let restart = |run| recovery_command(&daemon_bin, &root, run).spawn().unwrap();
+    let read_meeting = |id: &str| {
+        let db = Database::open_existing(&db_path).unwrap();
+        meetings::get(db.connection(), id).unwrap().unwrap()
+    };
+
+    let mut owner = fixture("saved");
+    let mut client = recovery_client(&mut owner, &socket).await;
+    let state = client.call("state.get", json!({})).await;
+    assert_eq!(state["data"]["recording"], true, "{state}");
+    let saved = state["data"]["meeting"].as_str().unwrap();
+    let saved_args = json!({"meeting": saved});
+    let transcript = client.call("transcript.get", saved_args.clone()).await["data"].clone();
+    let lines = transcript["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), RECOVERY_LINES.len());
+    for text in RECOVERY_LINES {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["text"] == text && line["id"].is_string())
+        );
+    }
+    let active = read_meeting(saved);
+    assert!(!active.capture_interrupted);
+    assert_eq!(active.ended_at, None);
+
+    for (run, message) in [
+        ("run", "another instance is already running"),
+        (
+            "other-run",
+            "another daemon already owns the meeting database",
+        ),
+    ] {
+        let contender = recovery_command(&daemon_bin, &root, run)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(10), contender.wait_with_output())
+            .await
+            .expect("contending daemon did not exit")
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(message),
+            "{error}"
+        );
+        assert_eq!(read_meeting(saved), active);
+        assert_eq!(
+            client.call("state.get", json!({})).await["data"]["recording"],
+            true
+        );
+    }
+    assert!(!other_socket.exists());
+    kill_capture_fixture(&mut owner).await;
+
+    let mut owner = fixture("idle");
+    let mut client = recovery_client(&mut owner, &socket).await;
+    assert_eq!(client.call("record.start", json!({})).await["ok"], true);
+    let state = client.call("state.get", json!({})).await;
+    let empty = state["data"]["meeting"].as_str().unwrap();
+    assert_ne!(empty, saved);
+    assert_eq!(read_meeting(empty).line_count, 0);
+    kill_capture_fixture(&mut owner).await;
+
+    {
+        let db = Database::open_existing(&db_path).unwrap();
+        let c = db.connection();
+        let candidate = candidates::create(c, "Synthetic interview").unwrap();
+        candidates::link_meeting(c, &candidate.id, saved).unwrap();
+        candidates::set_local_only(c, &candidate.id, true).unwrap();
+        let cutoff = meetings::begin_recap(c, saved).unwrap();
+        meetings::finish_recap(c, saved, Ok(("Original zephyrcodex notes.", &cutoff))).unwrap();
+    }
+
+    let mut daemon = restart("run");
+    let mut client = recovery_client(&mut daemon, &socket).await;
+    assert_eq!(
+        client.call("state.get", json!({})).await["data"]["recording"],
+        false
+    );
+    let saved_record = read_meeting(saved);
+    let empty_record = read_meeting(empty);
+    for (record, count, duration) in [(&saved_record, 2, 8), (&empty_record, 0, 0)] {
+        assert!(record.capture_interrupted, "{record:?}");
+        assert_eq!(record.ended_at, None);
+        assert_eq!(record.line_count, count);
+        assert_eq!(record.duration_seconds, duration);
+    }
+    let history = client.call("session.list", json!({})).await;
+    let rows = history["data"].as_array().unwrap();
+    for (id, count) in [(saved, 2), (empty, 0)] {
+        let row = rows.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["capture_interrupted"], true, "{row}");
+        assert_eq!(row["line_count"], count, "{row}");
+    }
+    let empty_lines = client
+        .call("transcript.get", json!({"meeting": empty}))
+        .await;
+    assert_eq!(empty_lines["data"]["lines"], json!([]), "{empty_lines}");
+    let agent_history = client
+        .call_from("session.list", json!({}), Some("mcp"))
+        .await;
+    let agent_rows = agent_history["data"].as_array().unwrap();
+    assert!(agent_rows.iter().any(|row| row["id"] == empty));
+    assert!(agent_rows.iter().all(|row| row["id"] != saved));
+    let refused = client
+        .call_from("transcript.get", saved_args.clone(), Some("mcp"))
+        .await;
+    assert!(
+        refused["error"].as_str().unwrap().contains("local-only"),
+        "{refused}"
+    );
+    assert_eq!(
+        client.call("transcript.get", saved_args.clone()).await["data"],
+        transcript
+    );
+    assert!(provider_requests.try_recv().is_err());
+    stalled.store(true, std::sync::atomic::Ordering::Relaxed);
+    let retry = client.call("notes.regenerate", saved_args.clone()).await;
+    assert_eq!(retry["ok"], true, "{retry}");
+    tokio::time::timeout(Duration::from_secs(20), provider_requests.recv())
+        .await
+        .expect("recap did not reach the stalled provider")
+        .unwrap();
+    let notes = client.call("notes.get", saved_args.clone()).await;
+    assert_eq!(notes["data"]["status"], "pending", "{notes}");
+    assert_eq!(notes["data"]["text"], "Original zephyrcodex notes.");
+    kill_capture_fixture(&mut daemon).await;
+    stalled.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    let mut control = fixture("idle");
+    let mut client = recovery_client(&mut control, &socket).await;
+    assert_eq!(client.call("record.start", json!({})).await["ok"], true);
+    let state = client.call("state.get", json!({})).await;
+    assert_eq!(state["data"]["recording"], true);
+    let fresh = state["data"]["meeting"].as_str().unwrap();
+    assert_ne!(fresh, saved);
+    assert_ne!(fresh, empty);
+    assert_eq!(client.call("record.stop", json!({})).await["ok"], true);
+    quit_recovery_daemon(&mut client, &mut control).await;
+    let stopped = read_meeting(fresh);
+    assert!(stopped.ended_at.is_some());
+    assert!(!stopped.capture_interrupted);
+
+    let mut daemon = restart("other-run");
+    let mut client = recovery_client(&mut daemon, &other_socket).await;
+    assert_eq!(read_meeting(saved), saved_record);
+    assert_eq!(read_meeting(empty), empty_record);
+    assert_eq!(read_meeting(fresh), stopped);
+    assert_eq!(
+        client.call("transcript.get", saved_args.clone()).await["data"],
+        transcript
+    );
+    let notes = client.call("notes.get", saved_args.clone()).await;
+    assert_eq!(notes["data"]["status"], "interrupted", "{notes}");
+    assert_eq!(notes["data"]["processing"], false, "{notes}");
+    assert_eq!(notes["data"]["text"], "Original zephyrcodex notes.");
+    {
+        let db = Database::open_existing(&db_path).unwrap();
+        let matches = meetings::search(db.connection(), "zephyrcodex", 5).unwrap();
+        assert!(matches.iter().any(|record| record.id == saved));
+    }
+    let unexpected =
+        tokio::time::timeout(Duration::from_millis(250), provider_requests.recv()).await;
+    assert!(
+        unexpected.is_err(),
+        "provider traffic before explicit recap request: {unexpected:?}"
+    );
+
+    let retry = client.call("notes.regenerate", saved_args.clone()).await;
+    assert_eq!(retry["ok"], true, "{retry}");
+    let request = tokio::time::timeout(Duration::from_secs(20), provider_requests.recv())
+        .await
+        .expect("explicit recap never reached the provider")
+        .unwrap();
+    for text in RECOVERY_LINES {
+        assert!(request.contains(text), "missing committed line: {text}");
+    }
+    assert_eq!(client.event("notes.updated").await["meeting"], saved);
+    let notes = client.call("notes.get", saved_args).await;
+    assert_eq!(notes["data"]["capture_interrupted"], true, "{notes}");
+    assert!(
+        notes["data"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Recovered recap."),
+        "{notes}"
+    );
+    assert_eq!(
+        client.call("session.delete", json!({"id": empty})).await["ok"],
+        true
+    );
+    let history = client.call("session.list", json!({})).await;
+    assert!(
+        history["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != empty)
+    );
+    quit_recovery_daemon(&mut client, &mut daemon).await;
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
