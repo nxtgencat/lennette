@@ -51,3 +51,4 @@ Revert code without undoing additive ownership metadata. Removed plaintext files
 - Cleanup moves an entry into a private directory and verifies it there. If the public name is already occupied when a staged entry needs restoring, both files are kept and the error reports the staged location.
 - A failed re-export retains the previous published ownership for the same directory. A new file written before ownership is published remains unverified and may be retained on retry.
 - An interrupted write or cleanup can leave a private staging directory. Its contents remain available for recovery. Verify interruption and sync behavior before release.
+- A subsequent export or confirmed cleanup restores a staged file only when its identity and digest match published ownership and its original name is free. The daemon performs no staging sweep at startup. An edited file, a conflicting name, or a sync copy is retained.

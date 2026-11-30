@@ -1053,6 +1053,14 @@ fn owned_directory(
     let previous = previous
         .filter(|old| old.identity == identity)
         .map_or(&[][..], |old| &old.files);
+    let check_location = || {
+        let current = entry_at(folder, OsStr::new(name))?.ok_or_else(changed_export)?;
+        if Identity::of(&current.metadata()?) != identity {
+            return Err(changed_export());
+        }
+        Ok(())
+    };
+    restore_staged(&directory, previous, check_location)?;
     let mut owned = Vec::new();
     for (base, data) in files {
         owned.push(choose_owned_file(
@@ -1063,13 +1071,6 @@ fn owned_directory(
             &owned,
         )?);
     }
-    let check_location = || {
-        let current = entry_at(folder, OsStr::new(name))?.ok_or_else(changed_export)?;
-        if Identity::of(&current.metadata()?) != identity {
-            return Err(changed_export());
-        }
-        Ok(())
-    };
     let names = owned.iter().map(|file| file.name.clone()).collect();
     if screenshots {
         for old in previous {
@@ -1106,6 +1107,7 @@ fn fill_pinned(
         notes.push(old.notes.clone());
         notes
     });
+    restore_staged(&pinned.directory, &previous_notes, || pinned.check(path))?;
     if let Some(previous) = previous
         && previous.ownership.is_none()
         && previous.write_id.is_none()
@@ -1302,6 +1304,10 @@ pub fn remove_tracked_shot(
         let Some(directory) = &child.entry else {
             continue;
         };
+        restore_staged(directory, &child.files, || {
+            cleanup.check_folder(folder)?;
+            child.check(&folder.directory)
+        })?;
         for file in &child.files {
             if file.name != ".owned-files" && file.sha256 == digest {
                 unlink_owned(directory, file, || {
@@ -1388,6 +1394,9 @@ impl ExportCleanup {
             FolderEntry::Directory(folder) => folder,
         };
         self.check_folder(folder)?;
+        if !self.legacy_notes {
+            restore_staged(&folder.directory, &self.notes, || self.check_folder(folder))?;
+        }
         report.retained = directory_names(&folder.directory)?
             .into_iter()
             .map(PathBuf::from)
@@ -1396,6 +1405,10 @@ impl ExportCleanup {
             *path = PathBuf::from(child.name);
             child.check(&folder.directory)?;
             if let Some(directory) = &child.entry {
+                restore_staged(directory, &child.files, || {
+                    self.check_folder(folder)?;
+                    child.check(&folder.directory)
+                })?;
                 let names = directory_names(directory)?;
                 report
                     .retained
@@ -1479,6 +1492,64 @@ impl CleanupReport {
     }
 }
 
+const STAGE_PREFIX: &str = ".meetingai-cleanup-";
+
+fn restore_staged(
+    dir: &File,
+    files: &[OwnedFile],
+    check_location: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    for stage_name in directory_names(dir)? {
+        if !stage_name
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGE_PREFIX))
+            .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+        {
+            continue;
+        }
+        let Some(stage) = entry_at(dir, &stage_name)? else {
+            continue;
+        };
+        let metadata = stage.metadata()?;
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            continue;
+        }
+        let names = directory_names(&stage)?;
+        if let [name] = names.as_slice()
+            && let Some(file) = files.iter().find(|file| OsStr::new(&file.name) == name)
+            && entry_at(dir, name)?.is_none()
+            && let Some(entry) = entry_at(&stage, name)?
+            && matching_file(&entry, file)?.is_some()
+        {
+            check_location()?;
+            match move_noreplace(&stage, name, dir, name) {
+                Ok(()) => {
+                    let restored = entry_at(dir, name)?.ok_or_else(changed_export)?;
+                    if matching_file(&restored, file)?.is_none() {
+                        move_noreplace(dir, name, &stage, name)?;
+                        return Err(changed_export());
+                    }
+                    let _ = fs::remove_dir(fd_path(dir).join(&stage_name));
+                    check_location()?;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unlink_owned(
     dir: &File,
     owned: &OwnedFile,
@@ -1504,7 +1575,7 @@ fn act_on_owned<T>(
 
     // Move the current entry before checking it again, so a replacement at the public
     // pathname cannot be unlinked. Restore any entry that turns out to be somebody else's.
-    let stage_name = format!(".meetingai-cleanup-{}", uuid::Uuid::new_v4());
+    let stage_name = format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4());
     let stage_path = fd_path(dir).join(&stage_name);
     DirBuilder::new().mode(0o700).create(&stage_path)?;
     let outcome = (|| {
@@ -1746,6 +1817,33 @@ mod tests {
         let report = prepare_cleanup(&tracked).unwrap().run().unwrap();
         assert_eq!(report.removed, [PathBuf::from("notes.md")]);
         assert!(shot.is_file());
+    }
+
+    #[test]
+    fn recovery_restores_only_the_recorded_file_to_a_free_name() {
+        let t = Tmp::new();
+        let dir = File::open(&t.0).unwrap();
+        let path = t.0.join("notes.md");
+        let owned = write_owned_file(&dir, "notes.md".into(), b"original notes").unwrap();
+        let copy = t.0.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::nil()));
+        let stage = t.0.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
+        mkdir(&copy).unwrap();
+        mkdir(&stage).unwrap();
+        fs::copy(&path, copy.join("notes.md")).unwrap();
+        fs::rename(&path, stage.join("notes.md")).unwrap();
+        fs::write(&path, b"independent edit").unwrap();
+
+        let files = std::slice::from_ref(&owned);
+        restore_staged(&dir, files, || Ok(())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"independent edit");
+        assert_eq!(fs::read(stage.join("notes.md")).unwrap(), b"original notes");
+
+        fs::remove_file(&path).unwrap();
+        restore_staged(&dir, files, || Ok(())).unwrap();
+        let entry = entry_at(&dir, OsStr::new("notes.md")).unwrap().unwrap();
+        assert!(matching_file(&entry, &owned).unwrap().is_some());
+        assert!(!stage.exists());
+        assert_eq!(fs::read(copy.join("notes.md")).unwrap(), b"original notes");
     }
 
     #[test]
