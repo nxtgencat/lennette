@@ -38,3 +38,10 @@ Use an isolated Nixarchy MicroVM for every test and debug run. Create a fresh gu
 ## Rollback
 
 Revert the paired daemon and shell changes together from a cleanly stopped guest. Preserve the history database and committed transcripts. Prior binaries again wait for artifacts before capture.
+
+## Verification environment
+
+The stock shell guest's Nix store was read-only. The manager built the test
+executables with `cargo test --no-run` and ran them in the disposable MicroVM.
+The daemon-flow tests, targeted handoff tests, headless call-state suite and
+real-daemon shell smoke passed in the guest.

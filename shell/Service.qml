@@ -19,6 +19,8 @@ Item {
     property double offeredFor: -1   // the call (its start) already offered or auto-started
     property double calledKey: 0     // the call (its start) that reached "call"; it may end through "maybe"
     property bool waiting: false     // a call came before the daemon or its settings were ready
+    property double deferredKey: 0   // a call (its start) deferred during ordinary capture finishing
+    property double retriedKey: 0    // the call (its start) already retried once after transient finishing
     property double stopGen: 0       // the countdown (daemon gen, a u64) already notified
     property bool chipShown: false   // the inactivity notification for this chip is up
 
@@ -36,10 +38,20 @@ Item {
         root.react();
     }
 
+    function checkFinishing() {
+        if (client.state.finishing === true || client.recording || root.deferredKey === 0) return;
+        var k = root.deferredKey;
+        root.deferredKey = 0;
+        if (calls.call !== "call" || (calls.since || 1) !== k || root.retriedKey === k) return;
+        root.retriedKey = k;
+        root.offeredFor = -1;
+        root.react();
+    }
+
     Connections {
         target: client
         function onConnectedChanged() {
-            if (!client.connected) return;
+            if (!client.connected) { root.deferredKey = 0; root.retriedKey = 0; return; }
             client.send("notice.take", {}, function(r) {
                 if (r.ok && r.data && r.data.text) Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", String(r.data.text)]);
             });
@@ -65,13 +77,27 @@ Item {
     // The overlay's consent banner lives in another Client, so a refused start (candidate not told,
     // or local_only) is shown as a notification here; the interviewer then starts it from the overlay.
     function startNotes(quiet, title, reason) {
+        var key = calls.since || 1;
         var args = title ? { new: true, title: title } : { new: true };
         if (reason) args.reason = reason;
         client.send("record.start", args, function(r) {
             var e = String(r.error || "");
             if (r.ok) { if (!quiet) Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", "Taking notes"]); return; }
+            var transient = e.indexOf("Finishing the previous transcript") === 0 || e.indexOf("the previous meeting is still being saved") === 0;
+            if (transient && reason === "call" && root.retriedKey !== key) {
+                if (calls.call === "call" && (calls.since || 1) === key) {
+                    root.offeredFor = -1;
+                    if (client.state.finishing === true) {
+                        root.deferredKey = key;
+                    } else {
+                        root.retriedKey = key;
+                        root.react();
+                    }
+                }
+                return;
+            }
             if (!quiet && e.indexOf("language_unsupported: ") === 0) {
-                root.offer(e.replace("language_unsupported: ", "Recording was not started: "), "no", "Dismiss", calls.since || 1);
+                root.offer(e.replace("language_unsupported: ", "Recording was not started: "), "no", "Dismiss", key);
                 return;
             }
             Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", e.replace(/^(consent_required|local_only|language_unsupported): /, "") + (e.indexOf("consent_required: ") === 0 ? " Open the overlay and start recording." : "")]);
@@ -115,6 +141,7 @@ Item {
         var key = calls.since || 1;
         if (calls.call !== "call" || client.recording || root.offeredFor === key) return "idle";
         if (client.state.handoff_pending === true) return "idle";   // the old notes are being saved; checkHandoff() starts this call's notes when they are
+        if (client.state.finishing === true) { root.deferredKey = key; root.waiting = false; return "waiting"; }   // ordinary capture drain; checkFinishing() retries once if still current
         if (!client.connected || !client.settingsReady) { root.waiting = true; return "waiting"; }   // settings decide auto-record
         root.waiting = false;
         root.offeredFor = key;
@@ -136,6 +163,7 @@ Item {
         }
         function onStateChanged() {
             root.checkHandoff();
+            root.checkFinishing();
             var st = client.state.stopping;
             if (st && st.gen !== root.stopGen) {
                 root.stopGen = st.gen;
@@ -158,14 +186,18 @@ Item {
             if (!root.calls.seen) return;
             if (client.connected) client.send("calendar.refresh", {});
             if (root.calls.call === "call") {
+                if ((root.calls.since || 1) !== root.deferredKey) root.deferredKey = 0;
                 root.react();
-            } else if (root.calls.call === "maybe" && (root.calls.since || 1) !== root.calledKey) root.calledKey = 0;   // a different call
-            else if (root.calls.call === "none") {
+            } else if (root.calls.call === "maybe" && (root.calls.since || 1) !== root.calledKey) {
+                root.calledKey = 0;   // a different call
+                root.deferredKey = 0;
+            } else if (root.calls.call === "none") {
                 // "call" may end through "maybe": the daemon ends notes it owns; the rest stay, so say so
                 if (root.calledKey !== 0 && client.recording && !client.state.for_call)
                     root.offer("The call ended. Notes are still recording.", "stop", "Stop notes", root.calledKey, root.recId());
                 root.calledKey = 0;
                 root.waiting = false;
+                root.deferredKey = 0;
             }
         }
     }

@@ -711,15 +711,17 @@ class Handler(socketserver.StreamRequestHandler):
                 self.send({"id": req["id"], "ok": True, "data": {}})
                 cast({"event": "state", **state})
                 continue
-            if cmd == "test.new_call":   # the daemon stopped the old notes for a different call: saving takes finish_ms, then the handoff token shows
-                FINISH[0] = time.time() + req.get("args", {}).get("finish_ms", 0) / 1000
-                state.update(recording=False, stopping=None, inactivity_chip=None, handoff=None, handoff_pending=True)
+            if cmd in ("test.new_call", "test.manual_drain"):
+                handoff = cmd == "test.new_call"
+                FINISH[0] = time.time() + req.get("args", {}).get("finish_ms", 2500) / 1000
+                state.update(recording=False, finishing=True, stopping=None, inactivity_chip=None, handoff=None, handoff_pending=handoff)
                 self.send({"id": req["id"], "ok": True, "data": {}})
                 cast({"event": "state", **state})
-                def ready():
+                def ready(handoff=handoff):
                     time.sleep(max(FINISH[0] - time.time(), 0))
-                    HANDOFFS[0] += 1
-                    state.update(handoff=HANDOFFS[0], handoff_pending=False)
+                    if handoff:
+                        HANDOFFS[0] += 1
+                    state.update(finishing=False, handoff=HANDOFFS[0] if handoff else None, handoff_pending=False)
                     cast({"event": "state", **state})
                 threading.Thread(target=ready, daemon=True).start()
                 continue
