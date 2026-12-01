@@ -156,6 +156,12 @@ impl Client {
         }
     }
 
+    async fn call_ok(&mut self, cmd: &str, args: Value) -> Value {
+        let reply = self.call(cmd, args).await;
+        assert_eq!(reply["ok"], true, "{cmd}: {reply}");
+        reply["data"].clone()
+    }
+
     async fn event(&mut self, name: &str) -> Value {
         self.event_where(|e| e["event"] == name).await
     }
@@ -1428,6 +1434,126 @@ async fn interviewer_session_then_delete_leaves_nothing() {
         assert_eq!(rows, 0, "{table} still has rows");
     }
     assert_eq!(client.call("quit", json!({})).await["ok"], true);
+}
+
+#[tokio::test]
+async fn local_delete_requires_a_current_export_preview() {
+    use nixarchy_meetingai::{
+        core::models::settings::MeetingMode,
+        db::{Database, exports, meetings, repos::candidates},
+    };
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("delete-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let db_path = root.join("test.db");
+    let db = Database::open(&db_path).unwrap();
+    let c = db.connection();
+    let plain = meetings::start(c, "Plain", "", "en", None, MeetingMode::default()).unwrap();
+    let meeting =
+        meetings::start(c, "Interview", "", "en", None, MeetingMode::Interviewer).unwrap();
+    for id in [&plain, &meeting] {
+        meetings::finish(c, id, 10).unwrap();
+    }
+    let candidate = candidates::create(c, "Ada").unwrap().id;
+    candidates::link_meeting(c, &candidate, &meeting).unwrap();
+    candidates::add_document(c, &candidate, "cv", "cv.txt", "Synthetic CV", None, "").unwrap();
+
+    let daemon = Daemon::new(Options {
+        db_path,
+        vault_dir: root.join("data"),
+        capture: false,
+    })
+    .unwrap();
+    let socket = cli::socket_path_in(&root.join("run"));
+    let server = tokio::spawn({
+        let socket = socket.clone();
+        async move { server::serve(&socket, daemon).await }
+    });
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut client = Client::connect(&socket).await;
+    client
+        .call_ok(
+            "settings.set",
+            json!({"key": "export_folder", "value": root.join("exports")}),
+        )
+        .await;
+    let exported = client
+        .call_ok("meetings.export", json!({"meeting": plain}))
+        .await;
+    let notes = PathBuf::from(exported["path"].as_str().unwrap()).join("notes.md");
+    let original = fs::read(&notes).unwrap();
+    client.call_ok("session.delete", json!({"id": plain})).await;
+    assert!(meetings::get(c, &plain).unwrap().is_none());
+    assert!(exports::tracked(c, &plain).unwrap().is_none());
+    assert_eq!(fs::read(notes).unwrap(), original);
+
+    let export_args = json!({"meeting": meeting});
+    let exported = client.call_ok("meetings.export", export_args.clone()).await;
+    let folder = PathBuf::from(exported["path"].as_str().unwrap());
+    let args = json!({"id": candidate});
+    let confirm =
+        |preview: &Value| json!({"id": candidate, "token": preview["token"].as_str().unwrap()});
+    let preview = client
+        .call_ok("candidates.delete.preview", args.clone())
+        .await;
+    assert_eq!(preview["path"], exported["path"]);
+    let exported_again = client.call_ok("meetings.export", export_args).await;
+    assert_eq!(exported_again["path"], exported["path"]);
+    let stale = client.call("candidates.delete", confirm(&preview)).await;
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert!(
+        stale["error"].as_str().unwrap().contains("stale"),
+        "{stale}"
+    );
+
+    let tracked = exports::tracked(c, &meeting).unwrap().unwrap();
+    let preview = client
+        .call_ok("candidates.delete.preview", args.clone())
+        .await;
+    let moved = root.join("moved");
+    fs::rename(&folder, &moved).unwrap();
+    let failed = client.call_ok("candidates.delete", confirm(&preview)).await;
+    assert_eq!(failed["deleted"], false, "{failed}");
+    assert!(failed["cleanup_error"].is_string(), "{failed}");
+    assert_eq!(failed["cleanup"]["retained"], json!(["."]));
+    assert!(meetings::get(c, &meeting).unwrap().is_some());
+    assert_eq!(exports::tracked(c, &meeting).unwrap(), Some(tracked));
+    assert!(candidates::get(c, &candidate).unwrap().is_some());
+    assert!(moved.join("notes.md").is_file());
+    fs::rename(moved, &folder).unwrap();
+
+    let preview = client.call_ok("candidates.delete.preview", args).await;
+    let document = folder.join("documents/cv.txt.md");
+    assert_eq!(fs::read(&document).unwrap(), b"Synthetic CV");
+    fs::write(&document, b"Edited CV").unwrap();
+    let unrelated = folder.join("personal.txt");
+    fs::write(&unrelated, b"Personal notes").unwrap();
+    let deleted = client.call_ok("candidates.delete", confirm(&preview)).await;
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    let cleanup = &deleted["cleanup"];
+    let removed = cleanup["removed"].as_array().unwrap();
+    let retained = cleanup["retained"].as_array().unwrap();
+    assert!(removed.contains(&json!("notes.md")), "{cleanup}");
+    for path in ["documents/cv.txt.md", "personal.txt"] {
+        assert!(retained.contains(&json!(path)), "{cleanup}");
+    }
+    assert!(!folder.join("notes.md").exists());
+    assert_eq!(fs::read(document).unwrap(), b"Edited CV");
+    assert_eq!(fs::read(unrelated).unwrap(), b"Personal notes");
+    assert!(meetings::get(c, &meeting).unwrap().is_none());
+    assert!(exports::tracked(c, &meeting).unwrap().is_none());
+    assert!(candidates::get(c, &candidate).unwrap().is_none());
+
+    assert_eq!(client.call("quit", json!({})).await["ok"], true);
+    server.await.unwrap().unwrap();
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
 }
 
 static CLOUD_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

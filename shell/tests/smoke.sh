@@ -804,4 +804,23 @@ if bad:
     sys.exit(1)
 print("lines: correct, bookmark, ask, meeting view links, regenerate and saved sources ok")
 PY
+# Both deletion entry points share preview and confirmation.
+ln -sf "$here/tests/harness-delete-export.qml" "$work/cfg/shell.qml"
+export XDG_RUNTIME_DIR="$work/run-delete-export"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/delete-export.log" --interviewer --delete-export &
+fake=$!
+sleep 0.5
+timeout 15 quickshell -p "$work/cfg" > "$work/delete-export.out" 2> "$work/delete-export.err" || true
+kill "$fake" 2>/dev/null || true
+if grep -aE "$qml_bad" "$work/delete-export.err" "$work/delete-export.out"; then exit 1; fi
+python3 - "$work/delete-export.out" <<'CHECK'
+import json, sys
+line = next((line for line in open(sys.argv[1]) if "DELETE_EXPORT " in line), "")
+observed = json.loads(line.split("DELETE_EXPORT ", 1)[1]) if line else {}
+expected = {"meetingChoice": True, "meetingKept": True, "candidateKeptEdit": True}
+if observed != expected:
+    sys.exit(f"FAIL (delete export): {observed}")
+print("delete export: database-only default and candidate cleanup outcome passed")
+CHECK
 echo "smoke ok"

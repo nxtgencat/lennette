@@ -58,6 +58,7 @@ grounded = "--grounded" in sys.argv   # citations, search, old-window jump, rena
 NEXT_TURN = threading.Event()
 lines_mode = "--lines" in sys.argv    # line actions (correct, bookmark, ask), meeting view, regenerate, and saved sources
 export_ask = "--export-ask" in sys.argv   # emit export.folder_needed after connect
+delete_export = "--delete-export" in sys.argv
 library = "--library" in sys.argv     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
 LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": ""}
 stopping_arg = next((a.split("=", 1)[1] if "=" in a else "call_end:7:30" for a in sys.argv if a == "--stopping" or a.startswith("--stopping=")), None)
@@ -428,9 +429,16 @@ def iv_cmd(cmd, a):
     if cmd == "candidate.local_only":
         c["row"]["local_only"] = a["on"]
         return True, c["row"], None
+    if cmd == "candidates.delete.preview":
+        data = {"path": "/tmp/candidate-preview", "token": "candidate-version"} if delete_export else {"path": None, "token": None}
+        return True, data, None
     if cmd == "candidates.delete":
+        if delete_export and a.get("token") != "candidate-version":
+            return False, "missing candidate token", None
         del CANDS[a["id"]]
         DATA["candidates.list"] = [k["row"] for k in CANDS.values()]
+        if delete_export:
+            return True, {"deleted": True, "cleanup": {"removed": ["notes.md"], "retained": ["user.md"]}}, None
         return True, {}, None
     if cmd == "questions.generate":
         return True, {"questions": c["qs"], "dropped": 2}, c["row"]["id"]
@@ -878,6 +886,16 @@ class Handler(socketserver.StreamRequestHandler):
             if cmd == "voice.delete":
                 VOICE.update(enrolled=False, model="", created=0)
                 self.send({"id": req["id"], "ok": True, "data": {}})
+                continue
+            if delete_export and cmd in ("session.delete.preview", "session.delete"):
+                args = req.get("args", {})
+                if cmd == "session.delete.preview":
+                    response = {"ok": True, "data": {"path": "/tmp/meeting-preview", "token": "meeting-version"}}
+                elif args.get("token"):
+                    response = {"ok": False, "error": "database-only choice unexpectedly sent a token"}
+                else:
+                    response = {"ok": True, "data": {}}
+                self.send({"id": req["id"], **response})
                 continue
             if iv and cmd.startswith(("candidate", "questions.")):
                 ok, data, announce = iv_cmd(cmd, req.get("args", {}))

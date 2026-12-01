@@ -159,7 +159,7 @@ Item {
         if (root.autoShotsAsked) go();
         else root.ask("Automatic screenshots capture the meeting window only, even when it is hidden or covered. The export folder may sync elsewhere. Check that you may capture what others share.", "Start", go);
     }
-    function ask(message, confirmText, yes) { confirm.ask(message, confirmText, yes); }   // the one confirmation dialog
+    function ask(message, confirmText, yes, options) { confirm.ask(message, confirmText, yes, options); }   // the one confirmation dialog
     function focusProbe(next) {   // tests/keys.sh: what has the keyboard focus; next = do what Tab does first
         var w = card.Window.window;
         if (!w) return "no-window";
@@ -399,7 +399,7 @@ Item {
                 Library {
                     id: lib
                     settingsHeader: settingsControls
-                    onConfirmRequested: function(message, label, yes) { root.ask(message, label, yes); }
+                    onConfirmRequested: function(message, label, yes, options) { root.ask(message, label, yes, options); }
                     onCloseRequested: root.library = false
                     visible: root.library
                     client: backend

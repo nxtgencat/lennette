@@ -483,5 +483,62 @@ Item {
         }
     }
 
+    function formatDeleteOutcome(data, trackedPath, usedToken) {
+        if (!usedToken)
+            return trackedPath !== "" ? ("Deleted from database. Export kept at " + trackedPath + ".") : "";
+        var cleanup = (data && data.cleanup) || {};
+        var removed = Array.isArray(cleanup.removed) ? cleanup.removed : [];
+        var absent = Array.isArray(cleanup.absent) ? cleanup.absent : [];
+        var retained = Array.isArray(cleanup.retained) ? cleanup.retained : [];
+        var removedCount = removed.length;
+        var outPath = (data && data.path) ? String(data.path) : trackedPath;
+        var text = "Deleted" + (outPath !== "" ? " (" + outPath + ")" : "") + ": " + removedCount + " export file" + (removedCount === 1 ? "" : "s") + " removed";
+        if (absent.length > 0)
+            text += ". Already absent: " + absent.length;
+        if (retained.length > 0)
+            text += ". Kept " + retained.length + " edited or legacy file" + (retained.length === 1 ? "" : "s") + ": " + retained.join(", ");
+        return text + ".";
+    }
+
+    function deleteWithPreview(opts) {
+        root.send(opts.previewCmd, { id: opts.id }, function(pr) {
+            if (!pr.ok) {
+                if (opts.onPreviewError) opts.onPreviewError(root.plainError(pr.error || "request failed"));
+                return;
+            }
+            var pd = pr.data || {};
+            var path = pd.path ? String(pd.path) : "";
+            var token = pd.token ? String(pd.token) : "";
+            var previewErr = pd.cleanup_error ? String(pd.cleanup_error) : "";
+            var msg = opts.baseMessage;
+            if (path !== "")
+                msg += "\n\nTracked local export: " + path + "\nManually moved, earlier, or synced copies are not removed.";
+            var runDelete = function(useToken, done) {
+                var args = { id: opts.id };
+                if (useToken && token !== "") args.token = token;
+                root.send(opts.deleteCmd, args, function(r) {
+                    var deleted = r.ok && (!r.data || r.data.deleted !== false);
+                    if (!deleted) {
+                        var err = !r.ok ? root.plainError(r.error || "Delete failed.") : String((r.data && r.data.cleanup_error) || "Delete failed.");
+                        var retained = (r.data && r.data.cleanup && Array.isArray(r.data.cleanup.retained)) ? r.data.cleanup.retained : [];
+                        var detail = err + (retained.length > 0 ? " Kept: " + retained.join(", ") + "." : "");
+                        if (opts.onError) opts.onError(detail);
+                        done(false, detail, useToken);
+                        return;
+                    }
+                    var outcome = root.formatDeleteOutcome(r.data, path, useToken && token !== "");
+                    done(true);
+                    if (opts.onSuccess) opts.onSuccess(outcome);
+                });
+            };
+            opts.confirmRequested(msg, "Delete", function(done) { runDelete(false, done); }, {
+                async: true,
+                detail: previewErr !== "" ? ("Export cleanup unavailable: " + previewErr) : "",
+                altText: token !== "" ? "Delete + export" : "",
+                alt: token !== "" ? function(done) { runDelete(true, done); } : null
+            });
+        });
+    }
+
     Component.onCompleted: sock.connected = true
 }

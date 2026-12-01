@@ -109,7 +109,7 @@ Item {
         if (cur.selected) { root.client.setSetting("personal_context", a); root.client.setSetting("meeting_context", b); }
     }
     property string promptKind: "answer"
-    signal confirmRequested(string message, string label, var yes)
+    signal confirmRequested(string message, string label, var yes, var options)
     function candidateHook(what) { candTab.hook(what); }
     function exportMeeting(id) {
         root.notesMeeting = id;
@@ -190,24 +190,42 @@ Item {
         });
     }
     function deleteSession(s) {
-        var id = s.id, rid = String(s.id), kind = s.kind;
-        root.confirmRequested("Delete \"" + s.title + "\"? " + (kind === "meeting" ? "The transcript, notes and items of this meeting are removed." : "This chat is removed."), "Delete", function() {
-            root.client.send("session.delete", { id: id }, function(r) {
-                if (!r.ok) { root.error = String(r.error || "Delete failed."); return; }
-                if (root.selectedId === rid) {
-                    root.selectedId = "";
-                    root.narrowNotes = false;
-                    root.notes = "";
-                    root.notesStale = false;
-                    root.recapStatus = "";
-                    root.recapError = "";
-                    root.notesProcessing = false;
-                    root.notesCaptureInterrupted = false;
-                    root.notesPhase = "";
-                }
-                root.menuFor = "";
-                root.load();
-            });
+        var id = s.id, rid = String(s.id);
+        var deleted = function(outcome) {
+            if (outcome !== "") root.exportStatus = outcome;
+            if (root.selectedId === rid) {
+                root.selectedId = "";
+                root.narrowNotes = false;
+                root.notes = "";
+                root.notesStale = false;
+                root.recapStatus = "";
+                root.recapError = "";
+                root.notesProcessing = false;
+                root.notesCaptureInterrupted = false;
+                root.notesPhase = "";
+            }
+            root.menuFor = "";
+            root.load();
+        };
+        if (s.kind !== "meeting") {
+            root.confirmRequested("Delete \"" + s.title + "\"? This chat is removed.", "Delete", function(done) {
+                root.client.send("session.delete", { id: id }, function(r) {
+                    if (!r.ok) { done(false, root.client.plainError(r.error || "Delete failed."), false); return; }
+                    done(true);
+                    deleted("");
+                });
+            }, { async: true });
+            return;
+        }
+        root.client.deleteWithPreview({
+            previewCmd: "session.delete.preview",
+            deleteCmd: "session.delete",
+            id: id,
+            baseMessage: "Delete \"" + s.title + "\"? The transcript, notes and items of this meeting are removed.",
+            confirmRequested: root.confirmRequested,
+            onPreviewError: function(err) { root.exportStatus = err; },
+            onError: function(err) { root.exportStatus = err; },
+            onSuccess: deleted
         });
     }
     function fetchMeetingView(meeting) {
@@ -888,7 +906,7 @@ Item {
                                         ts: root.theme.ts
                                         text: "Delete"
                                         bordered: true
-                                        onClicked: root.confirmRequested("Delete this screenshot? It is removed from the meeting and its export folder. Copies already synced elsewhere are not.", "Delete", function() { var id = srow2.modelData.id; root.client.send("screenshots.delete", { id: id }, function(r) { if (root.shotOpen === String(id)) { root.shotOpen = ""; root.shotData = ""; } if (!r.ok) root.exportStatus = String(r.error || "Delete failed."); else if (r.data && r.data.export_error) root.exportStatus = String(r.data.export_error); root.fetchShots(root.selectedId); }); })
+                                        onClicked: root.confirmRequested("Delete this screenshot? It is removed from the meeting and its export folder. Copies already synced elsewhere are not.", "Delete", function() { var id = srow2.modelData.id; root.client.send("screenshots.delete", { id: id }, function(r) { if (root.shotOpen === String(id)) { root.shotOpen = ""; root.shotData = ""; } if (!r.ok) root.exportStatus = String(r.error || "Delete failed."); else if (r.data && r.data.export_error) root.exportStatus = String(r.data.export_error); root.fetchShots(root.selectedId); }); }, null)
                                     }
                                 }
                                 Image {
@@ -979,7 +997,7 @@ Item {
                         Input { id: nameField; objectName: "profileName"; accessibleName: "Profile name"; ts: root.theme.ts; Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter }
                         IconButton { ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Rename"; enabled: root.cur !== null && nameField.text.trim() !== "" && nameField.text !== root.cur.name; opacity: enabled ? 1 : 0.5
                             onClicked: { var n = nameField.text.trim(), o = root.cur.name; root.selName = n; root.client.send("profiles.rename", { name: o, new_name: n }, root.reload); } }
-                        IconButton { objectName: "deleteProfile"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Delete"; onClicked: { var p = root.cur; root.confirmRequested("Delete the profile \"" + p.name + "\"? Its about-me, meeting brief and " + (p.documents || []).length + " attached document(s) are removed.", "Delete", function() { root.client.send("profiles.delete", { name: p.name }, root.reload); root.selName = ""; }); } }
+                        IconButton { objectName: "deleteProfile"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Delete"; onClicked: { var p = root.cur; root.confirmRequested("Delete the profile \"" + p.name + "\"? Its about-me, meeting brief and " + (p.documents || []).length + " attached document(s) are removed.", "Delete", function() { root.client.send("profiles.delete", { name: p.name }, root.reload); root.selName = ""; }, null); } }
                     }
                     UiText { textFormat: Text.PlainText; text: "About me"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body }
                     Hint { text: "Your role and experience; used in every answer." }
@@ -1028,7 +1046,7 @@ Item {
             visible: root.tab === "candidate"
             client: root.client
             theme: root.theme
-            onConfirmRequested: function(message, label, yes) { root.confirmRequested(message, label, yes); }
+            onConfirmRequested: function(message, label, yes, options) { root.confirmRequested(message, label, yes, options); }
             width: parent.width; height: parent.height - y
         }
 
@@ -1181,7 +1199,7 @@ Item {
                                             if (!r.ok) root.error = String(r.error || "request failed");
                                             root.load();
                                         });
-                                    });
+                                    }, null);
                                 }
                             }
                         }

@@ -69,6 +69,12 @@ pub struct IdArg {
     pub id: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DeleteArg {
+    pub id: String,
+    pub token: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SessionNew {

@@ -150,6 +150,8 @@ impl Database {
                 ("meeting_note_chunks", "read_at", "TEXT"),
                 ("meeting_recaps", "read_at", "TEXT"),
                 ("messages", "sources", "TEXT"),
+                ("meeting_exports", "write_id", "TEXT"),
+                ("meeting_exports", "ownership", "TEXT"),
             ] {
                 let present: bool = connection.query_row(
                     "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
