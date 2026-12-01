@@ -349,6 +349,7 @@ struct Recording {
     local: bool,
     for_call: bool,
     call_class: String,
+    call_identity: Option<String>,
     kept: bool,
     handled_since: Option<f64>,
 }
@@ -1893,6 +1894,7 @@ impl Daemon {
                         r.handled_since = Some(call.since);
                         r.for_call = true;
                         r.call_class = call.window_class.clone();
+                        r.call_identity = call.call_identity.clone();
                         tracing::info!(event = "adopt", reason = "call", origin = "system");
                     }
                 } else if call.schema < 2 && !r.kept && owns_call(&call, r.since_ms) {
@@ -1927,22 +1929,32 @@ impl Daemon {
         g.call = reading;
         self.elig_gen.fetch_add(1, Ordering::AcqRel);
         Self::sync_auto_pause(&mut g);
-        if g.call.call == "call" && !g.call.window_class.is_empty() {
+        if g.call.call == "call" {
             let class = g.call.window_class.clone();
+            let identity = g.call.call_identity.clone();
             if let Some(r) = g
                 .recording
                 .as_mut()
                 .filter(|r| r.for_call && !r.stop.load(Ordering::Relaxed))
             {
-                if r.call_class.is_empty() {
-                    r.call_class = class;
-                } else if !r.kept && r.call_class != class {
+                let different = match (&r.call_identity, &identity) {
+                    (Some(previous), Some(current)) => previous != current,
+                    _ => !r.call_class.is_empty() && !class.is_empty() && r.call_class != class,
+                };
+                if !r.kept && different {
                     g.handoff_seq += 1;
                     g.handoff = Some(Handoff {
                         token: g.handoff_seq,
                         at: Instant::now(),
                     });
                     let _ = self.stop_locked(&mut g, "new_call", "system");
+                } else {
+                    if r.call_identity.is_none() {
+                        r.call_identity = identity;
+                    }
+                    if !class.is_empty() {
+                        r.call_class = class;
+                    }
                 }
             }
         }
@@ -4082,6 +4094,7 @@ impl Daemon {
                 } else {
                     String::new()
                 },
+                call_identity: for_call.then(|| g.call.call_identity.clone()).flatten(),
                 kept: false,
                 handled_since: (for_call && g.call.schema >= 2).then_some(g.call.since),
             });
@@ -11492,6 +11505,7 @@ mod command_tests {
             local: false,
             for_call: false,
             call_class: String::new(),
+            call_identity: None,
             kept: false,
             handled_since: None,
         });
@@ -13580,6 +13594,32 @@ mod command_tests {
         let mut reading = call_reading(2, "call", now_ms() as f64, "native");
         reading.window_class = class.into();
         reading
+    }
+
+    #[tokio::test]
+    async fn handoff_uses_a_confirmed_identity_even_in_the_same_app() {
+        let d = daemon();
+        let mut call = classed_call("teams");
+        call.call_identity = Some("same_call".into());
+        d.on_call_reading(call.clone());
+        d.handle("record.start", json!({}), None).await.unwrap();
+
+        d.on_call_reading(call_reading(2, "maybe", call.since, "fallback"));
+        call.window = "replacement".into();
+        d.on_call_reading(call.clone());
+        assert_eq!(d.state_value(&d.inner.lock())["recording"], true);
+        assert!(d.inner.lock().stopping.is_none());
+
+        let mut ambiguous = call.clone();
+        ambiguous.call_identity = None;
+        d.on_call_reading(ambiguous);
+        assert_eq!(d.state_value(&d.inner.lock())["recording"], true);
+
+        call.call_identity = Some("new_call".into());
+        d.on_call_reading(call);
+        let state = d.state_value(&d.inner.lock());
+        assert_eq!(state["handoff_pending"], true);
+        assert_eq!(state["recording"], false);
     }
 
     #[tokio::test]
