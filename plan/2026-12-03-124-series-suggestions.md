@@ -4,16 +4,15 @@ issue: 124
 spec: spec/2026-12-03-124-series-suggestions.md
 coders:
   1: codex   # another provider: additive migration, partial unique index and the item-moving repo function; exact SQL
-  3: codex   # another provider: suggest/accept/set_series with the gog backfill match and one transaction; small tricky logic
+  3: codex   # another provider: suggest/accept/set_series with the unambiguous calendar match, write-time rechecks and busy guards; small tricky logic
 tiers:
   1: "heavy — schema migration on the user's encrypted database"
-  2: "standard — one new calendar field and auto-join at meeting start, with daemon tests"
-  3: "heavy — moves meetings and their items between series in one transaction; a wrong move mixes meetings"
+  2: "standard — one calendar field, an ambiguity check and auto-join at meeting start, with daemon tests"
+  3: "heavy — moves meetings and their items between series in one transaction, races with note generation; a wrong move mixes meetings"
   4: "standard — one QML row in Library plus fake-daemon scenarios, checked by the headless shell suite"
-  5: "light — manager-run live check and a counts-only note, no code"
 reviewers:
   - codex      # plan reviewer (manager is Claude): read-only second-opinion on this draft
-  - codex-diff # diff reviewer: Claude implements steps 2 and 4; Codex reviews the full diff fresh, given only plan, diff and contract
+  - codex-diff # diff reviewer: Claude implements steps 2 and 4; a fresh Codex review gets only the plan, the diff and the contract
 files:
   - plan/2026-12-03-124-series-suggestions.md
   - src/db/schema/schema.sql
@@ -39,211 +38,249 @@ followed without opening the intent or spec.
 
 ## Approved decisions
 
-- **Signal:** the calendar's `recurringEventId` only. Title and time slot
-  are not used.
+- **Signal:** the calendar's `recurringEventId` only.
 - **Eligible meeting:**
-  - `meetings.mode = 'team_meeting'` (the `MeetingMode::TeamMeeting`
-    string);
-  - no linked candidate (`candidates.meeting_id`);
-  - not the meeting being recorded (`g.meeting_id` while
-    `g.recording.is_some()`).
+  - `meetings.mode = 'team_meeting'`;
+  - no linked candidate, tested with
+    `NOT EXISTS (SELECT 1 FROM candidates WHERE meeting_id = m.id)`.
 - **Storage:**
-  - `calendar::Event.recurring_id` lives in memory only; it is never
-    written to `calendar.json` or logged.
+  - `calendar::Event.recurring_id` lives in memory only.
   - `meetings.recurrence TEXT` and `series.recurrence TEXT` are additive
     columns.
   - `CREATE UNIQUE INDEX IF NOT EXISTS idx_series_recurrence ON series(recurrence) WHERE recurrence IS NOT NULL`.
-- **Auto-join at start.** When all of these hold, the meeting starts in
-  the series:
-  - the meeting is eligible;
-  - no series was chosen in the composer (`g.series` is `None`);
-  - the current event has a `recurring_id`;
-  - a series with that recurrence exists.
-
-  Nothing else joins automatically.
-- **`series.suggest {meeting}`** (new). The spec returned only the
-  suggestion; this plan adds `series` so the shell can show the
-  meeting's current series from the same call. It returns:
-  - `{"series": {id, name} | null, "suggestion": null | {existing, name, earlier}}`;
-  - `suggestion` is null unless the meeting is eligible, has a
-    `recurrence` and has no series;
-  - `existing` is the series with that recurrence, or null;
+  - Never in `calendar.json` or logs.
+- **At start:**
+  - The recurrence is stored only when the picked event is the only
+    linked event current at that moment. With another overlapping linked
+    event of a different id, no recurrence is stored and nothing
+    auto-joins.
+  - Auto-join happens only when all of these hold:
+    - the meeting is eligible;
+    - no series was chosen in the composer;
+    - there is a recurrence;
+    - a series with that recurrence exists.
+- **The composer choice survives a detected call start.** The `new: true`
+  reset keeps the pending session's series, as it keeps the candidate.
+- **`series.suggest {meeting}`** (read-only, writes nothing):
+  - returns `{"series": {id,name}|null, "suggestion": null|{existing, name, earlier}}`;
+  - the suggestion needs an eligible meeting with no series and a
+    recurrence, stored or inferred;
   - `name` is the meeting title, made unique against `series.name` with
     " 2", " 3" and so on;
-  - `earlier` is the count of earlier eligible meetings without a series
-    from the same recurring event, in the last 90 days.
-- **Backfill matching:**
-  - Meetings whose `recurrence` is stored match it directly.
-  - Older meetings (recurrence NULL) are matched with one call,
-    `gog --readonly --no-input calendar events --all --json --results-only --from <90 days ago> --to <now>`:
-    a meeting matches an event with the same `recurringEventId` that
-    starts within ±10 minutes of the meeting's `started_at`. The match
-    stores the meeting's `recurrence`.
-  - The lookup is cached per recurrence id for the daemon's run, so it
-    runs once.
-  - Without `gog`, only stored recurrences count.
-- **`series.accept {meeting, name?, series?, backfill: bool}`** runs in
-  one transaction:
-  1. create the series with `recurrence` set, or use the given existing
-     series;
-  2. set `series_id` on the meeting **and its `meeting_items`**;
-  3. with `backfill`, do the same for the `earlier` meetings.
-
-  It returns `{series, added}`. A name clash gives the existing "taken"
-  error.
-- **`meetings.set_series {meeting, series: id | null}`** moves one
-  finished eligible meeting (and its items) into another series, or out
-  of any series.
+  - `earlier` is the count of eligible earlier meetings without a series,
+    within 90 days, with the same recurrence (stored or inferred).
+- **Inference:**
+  - One `gog --readonly --no-input calendar events --all --all-pages --json --results-only --from <now-90d> --to <now>`
+    call, cached for the daemon's run and shared across requests.
+  - A meeting matches recurrence R only when **exactly one** event of
+    the lookup (any id) starts within ±10 minutes of its `started_at`,
+    and that event's `recurringEventId` is R.
+- **`series.accept {meeting, name?, series?, backfill}`:** one
+  transaction that rechecks at write time:
+  - the meeting is eligible, has no series and is not busy;
+  - its recurrence is non-empty (stored, or inferred and then stamped);
+  - a given `series` has that same recurrence;
+  - the series is created or reused (a name clash gives the "taken"
+    error);
+  - it then assigns `meetings.series_id` and `meeting_items.series_id`;
+  - with backfill, it does the same for each rechecked earlier match,
+    skipping busy ones;
+  - it returns `{series, added}`.
+- **`meetings.set_series {meeting, series|null}`:** the same guards, and a
+  non-null series must exist.
 - **Guards:**
-  - `series.accept` and `meetings.set_series` refuse ineligible meetings
-    and the meeting being recorded.
-  - All three new commands are refused for `ctl --agent` and MCP.
-- **Shell:** in `shell/Library.qml`'s notes header, under the title:
-  - **With a suggestion:** a row "Recurring meeting." with:
-    - **Make series "‹name›"**, or **Join "‹name›"** when one exists;
-    - an "Also add N earlier meetings" checkbox, ticked, shown when
-      N > 0;
-    - **Not now**, which only hides the row until the view is reopened.
+  - No move while `g.recording.is_some()` (recording or resume).
+  - **Busy** means the meeting is `g.finishing_meeting`, or its recap
+    status is pending.
+  - After a move, when the moved meeting is the session's stopped meeting
+    (`g.meeting_id` or `g.resume_meeting`), reload `g.series` and emit
+    state.
+  - The three new commands are absent from the agent and MCP allowlists,
+    and tested for both.
+- **Shell:** in the `shell/Library.qml` notes header:
+  - **With a suggestion:** "Recurring meeting." with **Make series
+    "‹name›"** or **Join "‹name›"**, an "Also add N earlier meetings"
+    checkbox (ticked, shown when N > 0), and **Not now**, which hides the
+    row until the view is reopened.
   - **With a series:** "Series: ‹name›" with **Leave**.
-  - There is no desktop notification; that belongs to #127.
-- **Privacy:**
-  - No titles, names or event ids in logs.
-  - Tests and fixtures use invented names and ids only. This is a public
-    repo.
+  - A delayed reply never acts on another selection.
+- **#122:** its fixed context is per meeting and unaffected. Carry-over
+  reaches prompts through `open_for_series`.
+- **Privacy:** no titles, names or event ids in logs. Invented names and
+  ids in tests (public repo).
 
 ## Steps
 
-1. **Storage and repo functions.** `src/db/schema/schema.sql` (series
-   table at line 255), `src/db/mod.rs` (additive-columns loop at about
-   line 143), `src/db/repos/meetings.rs` and `src/db/repos/items.rs`
-   (series functions at lines 72–105).
-   - Add `meetings.recurrence` and `series.recurrence` through the
-     additive loop. Do not add them to `CREATE TABLE`: #123 learned that
-     `tests/old_data.rs` compares the schemas of new and migrated
-     databases.
-   - Create the partial unique index after the loop.
-   - `meetings::set_recurrence(c, meeting, Option<&str>)` and
+1. **Storage and repo functions.**
+   Files: `src/db/schema/schema.sql`, `src/db/mod.rs` (additive loop,
+   about line 143; partial index after it), `src/db/repos/meetings.rs`,
+   `src/db/repos/items.rs` (series functions, lines 72–105).
+   Deps: none.
+   - Add the two columns through the loop only, never in `CREATE TABLE`.
+     `tests/old_data.rs` compares fresh and migrated schemas.
+   - `meetings::set_recurrence(c, meeting, &str)` and
      `meetings::recurrence(c, meeting) -> Option<String>`.
-   - `meetings::eligible_for_series(c, meeting) -> bool`: mode is
-     `team_meeting` and no linked candidate, using
-     `NOT EXISTS (SELECT 1 FROM candidates WHERE meeting_id = m.id)`.
-   - `items::series_create_for(c, name, recurrence: Option<&str>) -> Result<String>`.
-     Keep `series_create` as a wrapper.
-   - `items::series_by_recurrence(c, rec) -> Option<SeriesRecord>`.
-   - `items::assign_series(c, meeting, series: Option<&str>) -> Result<()>`
-     updates `meetings.series_id` and `meeting_items.series_id` for that
-     meeting. The caller supplies the transaction.
-   - `meetings::earlier_in_recurrence(c, rec, before_started_at, since) -> Vec<String>`
-     returns eligible meetings with that recurrence and no series.
+   - `meetings::eligible_for_series(c, meeting) -> bool`.
+   - `meetings::series_candidates(c, since) -> Vec<(id, started_at, recurrence: Option<String>)>`
+     lists eligible meetings without a series, started since that time.
+   - `items::series_create_for(c, name, Option<&str>)`, with
+     `series_create` kept as a wrapper;
+     `items::series_by_recurrence(c, rec)`;
+     `items::series_recurrence(c, series) -> Option<String>`.
+   - `items::assign_series(c, meeting, Option<&str>)` updates
+     `meetings.series_id` and `meeting_items.series_id` for that meeting.
+     The caller holds the transaction. Existing `origin_item` links are
+     untouched.
    - Tests:
      - round trips;
      - the unique index refuses a second series with the same
        recurrence;
-     - `assign_series` moves the items and clears them on `None`;
-     - `eligible_for_series` is false for an interview, an interviewer,
-       a general meeting and a candidate-linked meeting;
-     - an unlinked candidate (`meeting_id` NULL) does not make every
-       meeting ineligible;
+     - `assign_series` moves and clears the items, keeping `origin_item`;
+     - eligibility is false for interview, interviewer, general and
+       candidate-linked meetings;
+     - an unlinked candidate doesn't hide other meetings;
      - an old database gains both columns and the index.
    - Verify: `devenv shell -- cargo test --lib db::` and
      `devenv shell -- cargo test --test old_data`.
    - Heavy: record a red run.
 
-2. **Recurrence at start and auto-join.** `src/daemon/calendar.rs`
-   (`Event` and `pick` at line 95) and `src/daemon/session.rs` (meeting
-   start at about lines 4205–4240, where #123 takes `current` and the
-   attendees).
-   - `Event.recurring_id: String` comes from `e["recurringEventId"]`.
-   - `carry` (#123) needs no change: the id comes from the list call.
-   - At start:
-     - take `recurring_id` from `current`;
-     - when the meeting would be eligible (the mode setting is
-       `TeamMeeting` and `g.candidate` is `None`), `g.series` is `None`
-       and `series_by_recurrence` finds a series, pass its id to
+2. **Recurrence at start, auto-join, composer choice.**
+   Files: `src/daemon/calendar.rs` (`Event`, and `pick` at line 95),
+   `src/daemon/session.rs` (the `new` reset at about line 4181, where
+   `keep` holds the candidate, consent, local_only and language; meeting
+   start at about 4205–4240).
+   Deps: 1.
+   - `Event.recurring_id` comes from `recurringEventId`.
+   - Ambiguity:
+     - add `pub ambiguous: bool` to `Event`;
+     - `pick` sets it when another linked event with a different `id`
+       overlaps the picked event's time;
+     - at start, an ambiguous event gives no recurrence and no auto-join.
+       The title and attendees keep today's behaviour.
+   - Add `g.series` to the `keep` tuple of the `new` reset, restored as
+     the candidate is restored.
+   - Add `g.series_chosen: bool`:
+     - true when `session.new` set a series;
+     - false on any other reset.
+
+     Auto-join requires `!g.series_chosen && g.series.is_none()`.
+   - At start, for an eligible, non-ambiguous current event with a
+     `recurring_id`:
+     - if `series_by_recurrence` finds a series, pass it to
        `meetings::start` and set `g.series`;
-     - after `meetings::start` succeeds, call `meetings::set_recurrence`
-       when the id is non-empty, logging a `warn!` without the id on
-       error.
-   - Add an event with `recurringEventId` to
-     `tests/fixtures/gog-events.json`.
+     - after start succeeds, `set_recurrence`, with a `warn!` without the
+       id on error.
+   - Fixture: two events with `recurringEventId` in
+     `tests/fixtures/gog-events.json`, one overlapping another linked
+     event.
    - Tests:
-     - `pick` keeps the id;
-     - a daemon test: with a series holding recurrence "rec-1", starting
-       a team meeting on a current event with "rec-1" joins it, and
-       `last_time.get` sees it;
-     - there is no join when the composer chose a series, for a general
-       mode meeting, or when no series matches;
-     - the meeting's `recurrence` is stored.
+     - `pick` keeps the id and flags ambiguity;
+     - a daemon test: a series with recurrence "rec-1" plus a team
+       meeting on a current "rec-1" event joins it;
+     - no join and no stored recurrence for an ambiguous event;
+     - no join when the composer chose another series, both directly and
+       across a `new: true` call start;
+     - no join for a general meeting or a candidate-linked team meeting;
+     - recurrence stored for a non-ambiguous event.
    - Update the `Event` literals in existing tests.
    - Verify: `devenv shell -- cargo test --lib calendar` and
      `devenv shell -- cargo test --lib session::`.
 
-3. **Commands.** `src/daemon/protocol.rs`, `src/daemon/session.rs`
-   (dispatch near `"series.create"` at line 7424, the agent allowlist at
-   about 7187, the MCP narrowing at about 7204) and
-   `src/daemon/calendar.rs`.
+3. **Commands.**
+   Files: `src/daemon/protocol.rs`, `src/daemon/session.rs` (dispatch
+   near `"series.create"` at line 7424; allowlists at about 7187 and
+   7204), `src/daemon/calendar.rs`.
+   Deps: 1, 2.
    - `calendar::fetch_range(program, from_ms, to_ms) -> Option<String>`
-     mirrors `fetch`, with the same flags and timeout and silent failure.
-   - `calendar::recurring_starts(json, rec) -> Vec<i64>`: the start times
-     (ms) of events with that `recurringEventId`.
-   - `series.suggest`:
-     - parse `{meeting}`;
-     - read eligibility, series, recurrence, title and `started_at`;
-     - for `earlier`, combine the stored matches
-       (`earlier_in_recurrence`) with older meetings whose recurrence is
-       NULL, that are eligible and without a series, and whose
-       `started_at` is within 90 days. For those:
-       - one `fetch_range` call, done **outside** `inner.lock()` and
-         cached in `Inner` as a map from recurrence id to start times;
-       - match within ±10 minutes and store the recurrence on each match;
-     - return the shape in Approved decisions.
+     with `--all --all-pages`, a timeout of 30 s, silent failure.
+   - `calendar::starts(json) -> Vec<(i64, String)>`: each event's start
+     ms and its `recurringEventId` (empty for one-off events).
+   - `calendar::infer(starts, started_at_ms) -> Option<String>`: the
+     recurrence when exactly one start is within ±10 minutes and it has a
+     non-empty id; otherwise `None`.
+   - Cache in `Inner`: `Option<Arc<Vec<(i64, String)>>>`.
+     - It is filled by the first request that needs it.
+     - The fetch runs outside `inner.lock()`, serialised by a
+       `tokio::sync::Mutex` like `calendar_gate`, so concurrent requests
+       share one call.
+   - `series.suggest` (read-only):
+     - read the meeting row, its series and its eligibility;
+     - read the stored recurrence, or infer it (only when `gog` and
+       candidates need it);
+     - compute `earlier` from `series_candidates(now-90d)` with stored or
+       inferred recurrence equal to R and `started_at` before the
+       meeting's.
    - `series.accept`:
-     - refuse when not eligible or when it is the recording meeting;
-     - in one `unchecked_transaction`, create or reuse the series (the
-       name defaults to the suggestion, made unique), then
-       `assign_series` for the meeting and, with `backfill`, for each
-       earlier match recomputed inside the transaction from stored
-       recurrences. The suggest call has already stored those
-       recurrences.
-     - emit the existing series refresh (`series.list` changes) and
-       return `{series, added}`.
-   - `meetings.set_series`: the same guards; `series` must exist when
-     not null.
-   - Add all three to the non-agent set. They must be refused for agent
-     and MCP origins; check both lists and add a test.
-   - Tests use invented titles and a fixture JSON for `fetch_range`. Make
-     the program name injectable as `calendar::fetch` already is, or
-     test `recurring_starts` plus a matcher function separately. They
-     cover:
-     - the suggestion: none, make, join, name made unique, the earlier
-       count from stored recurrences and from the fixture (±10 minutes
-       and the 90-day bound);
-     - accept: with and without backfill, the items moved, the name
-       clash, and the three refusals;
+     - refuse when `g.recording.is_some()`;
+     - fetch or reuse the cache before locking;
+     - then, under the lock, in one `unchecked_transaction`, recheck
+       everything in Approved decisions (eligible, no series, not busy,
+       R non-empty, a given series' recurrence equal to R);
+     - stamp inferred recurrences;
+     - create or reuse the series;
+     - `assign_series` for the meeting and the rechecked backfill
+       candidates (busy ones skipped);
+     - commit;
+     - reload `g.series` if a moved meeting is the session's stopped
+       meeting, then `emit_state`.
+   - `meetings.set_series`: the same refusal, busy check, existence check
+     and reload.
+   - The shell refreshes `series.list` itself (`Client.refreshSeries`).
+     The daemon sends no extra event.
+   - Tests, with invented ids and a fake `gog` executable (a script in a
+     temp dir that checks its arguments include `--all-pages` and prints
+     a fixture):
+     - `infer`:
+       - one match;
+       - no match beyond 10 minutes;
+       - **two competing events in both orders give `None`**;
+       - a one-off event alone gives `None`;
+     - suggest: none, make, join, name made unique, earlier counts
+       (stored and inferred, the 90-day bound);
+     - suggest writes nothing (the database is unchanged);
+     - accept:
+       - with and without backfill, moving the meeting's items;
+       - a name clash;
+       - a stale or repeated accept;
+       - a series with another recurrence is refused;
+       - an ineligible meeting is refused;
+       - refused during a recording;
+       - a busy target is refused and a busy backfill candidate skipped,
+         using `g.finishing_meeting` or a pending recap;
+     - a move followed by `session.restore` and resume shows the new
+       series in `state.get` and the database;
      - set_series: Leave, and a move between series;
-     - agent and MCP refusal.
+     - agent and MCP refusal for all three commands.
    - Verify: `devenv shell -- cargo test --lib session::` and
      `devenv shell -- cargo test`.
    - Traps:
-     - Never `.await` while holding `inner.lock()`.
-     - Never log titles or ids.
+     - No `.await` under `inner.lock()`.
+     - No titles or ids in logs.
      - Heavy: record a red run.
 
-4. **Shell.** `shell/Library.qml` (notes header, about lines 715–735)
-   and the fake daemon and tests.
-   - When the selected session is a meeting, call `series.suggest` on
-     selection, and again after accept or Leave.
-   - Render the two rows, using `IconButton` and the existing checkbox
-     component (grep `CheckBox`/`Toggle` in `shell/`).
-   - Every control gets an `objectName`: `seriesSuggest`, `seriesMake`,
-     `seriesBackfill`, `seriesNotNow`, `seriesRow`, `seriesLeave`.
-   - Accept calls `series.accept` with `backfill` from the checkbox, then
-     refreshes `series.list` (`client.refreshSeries` exists) and the row.
-   - Fake daemon: implement the three commands with an in-memory series,
-     and add a scenario flag (`--series-suggest`) with one suggestion,
-     `earlier: 2`.
-   - `smoke.sh`: check that the row shows, Make accepts and flips to
-     "Series: …", Leave flips back, and Not now hides it.
+4. **Shell.**
+   Files: `shell/Library.qml` (notes header, about lines 715–735; the
+   delayed-reply guard pattern at about line 178), the fake daemon,
+   `smoke.sh`, `ci.sh`, `harness-library.qml`.
+   Deps: 3 (the command contract).
+   - On selecting a meeting, call `series.suggest`. Guard the reply with
+     the selected id and a request counter, as the notes view does.
+   - Render the rows with `IconButton` and `Check`. The objectNames are
+     `seriesSuggest`, `seriesMake`, `seriesBackfill`, `seriesNotNow`,
+     `seriesRow` and `seriesLeave`.
+   - Accept sends `series.accept` with `backfill` from the checkbox and
+     `series` when joining. After accept or Leave, re-query and call
+     `client.refreshSeries()`.
+   - Fake daemon: an in-memory series and the three commands, recording
+     each payload. Add a scenario flag `--series-suggest` with a make
+     suggestion (`earlier: 2`) and a join suggestion on another meeting.
+   - `smoke.sh` checks:
+     - the row and the earlier count show;
+     - Make sends `backfill: true`, and unticking sends `false`;
+     - Join sends the existing id;
+     - the row flips to "Series: …", and Leave flips it back;
+     - Not now hides the row, and it is back after reopening;
+     - a delayed reply for A after B is selected does nothing on B.
    - `ci.sh`: add the scenario.
    - Verify:
      ```bash
@@ -251,25 +288,17 @@ followed without opening the intent or spec.
      nix develop .#shell -c shell/tests/smoke.sh
      nix develop .#shell -c shell/tests/ci.sh
      ```
-     The suite runs headless only.
-   - Traps:
-     - Use `headless.sh`; never start quickshell directly.
-     - No `/tmp/nm.*` wildcards (memory: shell probes).
-
-5. **Live check.** Manager only; no code.
-   - On the owner's database, after `nix build` and a local daemon run of
-     the branch, call `series.suggest` on the latest standup through
-     `nixarchy-meetingai ctl` (not `--agent`). Record only whether there
-     is a suggestion and the `earlier` count.
-   - Accept only with the owner's go-ahead in the conversation. Then
-     confirm that `last_time.get` for the new series returns the previous
-     standup and a count of open items.
-   - Record the counts in Evidence; there is no eval doc.
+   - Traps: use `headless.sh` only, and no `/tmp/nm.*` wildcards.
 
 ## Post-merge
 
-1. Rebuild Home Manager (the owner) and accept the standup series from
-   the notes view.
+1. The owner rebuilds Home Manager.
+2. Live check, counts only:
+   - open the latest standup's notes; the suggestion appears with the
+     earlier standups counted through the calendar inference;
+   - accept;
+   - the next standup joins at start, and during it "last time" shows
+     the previous standup and its open items.
 
 ## Tests
 
@@ -286,9 +315,9 @@ nix develop .#shell -c shell/tests/ci.sh
 ## Rollback
 
 - Revert the PR.
-- The new columns and index stay, unused, which is harmless.
-- Series created and meetings or items moved stay as they are. The
-  existing composer series flow keeps working with them.
+- The columns and index stay, unused, which is harmless.
+- Series created and meetings or items moved stay as they are, and work
+  with the existing composer flow.
 
 ## Deviations
 
@@ -297,3 +326,14 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 9 findings
+- codex r1 F1 [blocker] An ambiguous calendar match can stamp the wrong recurrence (two calls at the same time) => fixed (spec and plan: exactly-one-event rule for inference and an ambiguity flag at start; tests for competing events in both orders)
+- codex r1 F2 [blocker] A move during note generation leaves new items in the old series => fixed (busy guard: refuse a busy target, skip busy backfill; paused-provider test)
+- codex r1 F3 [blocker] Accept trusts a stale suggestion or an unrelated series id => fixed (write-time rechecks: eligible, no series, non-empty recurrence, a given series' recurrence must match; stale, repeated and wrong-series tests)
+- codex r1 F4 A detected call start drops the composer's series => fixed (the reset keeps the pending series; `series_chosen` blocks auto-join; test)
+- codex r1 F5 Leave or a move versus resume can disagree on the active series => fixed (no moves while recording or resume is in progress; `g.series` reloaded after a move of the session's stopped meeting; test)
+- codex r1 F6 The 90-day lookup omits later pages (gog returns 10 by default) => fixed (`--all-pages`; fake-gog argument check; one shared cache)
+- codex r1 F7 The suggest reply shape changed the approved contract => fixed (spec amended to the `{series, suggestion}` shape, for re-approval)
+- codex r1 F8 The live check cannot work as written (old meetings have no recurrence; owner database writes) => fixed (the selected meeting's recurrence is inferred too; suggest writes nothing; the live check moves to post-merge and is driven by the owner)
+- codex r1 F9 Shell checks miss Join, the payloads, reopening and stale replies; start-path tests are missing => fixed (step 4 checks and step 2 start-path tests added)
