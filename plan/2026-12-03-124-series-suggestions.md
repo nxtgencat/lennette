@@ -73,8 +73,9 @@ followed without opening the intent or spec.
   - One `gog --readonly --no-input calendar events --all --all-pages --json --results-only --from <now-90d> --to <now>`
     call, cached for the daemon's run and shared across requests.
   - A meeting matches recurrence R only when **exactly one** event of
-    the lookup (any id) starts within ±10 minutes of its `started_at`,
-    and that event's `recurringEventId` is R.
+    the lookup that has a call link (as in `pick`) starts within ±10
+    minutes of its `started_at`, and that event's `recurringEventId` is R.
+    The owner approved linked-only matching on 2026-12-03.
 - **`series.accept {meeting, name?, series?, backfill}`:** one
   transaction that rechecks at write time:
   - the meeting is eligible, has no series and is not busy;
