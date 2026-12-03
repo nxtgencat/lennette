@@ -409,6 +409,8 @@ known intermittent failure; rerun once.
 - 3: `devenv shell -- cargo test --lib discard` → ok, 7 passed (the event after Finalize only; none with a signal, for interviewer or interview mode, after Regenerate, or with a rolling job held; `notes.get` `discardable` false during Regenerate, rolling and a reopening recording; `session.discard` deletes, `needs_confirmation` keeps an exported meeting and its export row, `not_discardable` after a signal, a candidate, a running job or an unsaved signal; refused for `agent` and `mcp`; `session.delete` unchanged)
 - 3: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 633 lib tests passed; clippy `-D warnings` and `cargo fmt --check` clean
 - 3 red: `devenv shell -- cargo test --lib session_discard_rechecks` with the export check removed from `session_discard` → FAILED, `called Result::unwrap_err() on an Ok value: Object {}` (the exported meeting was deleted)
+- 4: `devenv shell -- cargo test --lib a_near_empty_session_gets_no_ai_title` → ok (2 lines: no title request, "Session · 17:11" kept; 3 lines: one request)
+- 4: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 634 lib tests passed, no failures in any binary; clippy `-D warnings` and `cargo fmt --check` clean
 
 ## Review triage
 

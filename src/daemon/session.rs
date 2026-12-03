@@ -1370,6 +1370,9 @@ fn normalize(text: &str) -> String {
 }
 
 /// A title that passes judgement is replaced for interviews.
+/// Below this many lines a session keeps its "Session · HH:MM" name.
+const MIN_TITLE_LINES: i64 = 3;
+
 fn neutral_title(title: String, interview: bool, said: &[String]) -> String {
     if interview && guard::assessment(&title, said).is_some() {
         "Interview".into()
@@ -5083,7 +5086,7 @@ impl Daemon {
                 meetings::get(c, meeting)
                     .ok()
                     .flatten()
-                    .map(|row| row.title),
+                    .map(|row| (row.title, row.line_count)),
             )
         };
         let finalize = || async {
@@ -5123,7 +5126,8 @@ impl Daemon {
         if !regenerate
             && !named
             && !body.trim().is_empty()
-            && let Some(original_title) = original_title
+            && let Some((original_title, lines)) = original_title
+            && lines >= MIN_TITLE_LINES
             && let Some(provider) = &provider
             && let Some(client) = provider.client
             && authorize().is_ok()
@@ -15608,6 +15612,65 @@ cat "$0.json"
             .await
             .unwrap();
         assert!(!exists(&d, &m));
+    }
+
+    #[tokio::test]
+    async fn a_near_empty_session_gets_no_ai_title() {
+        let d = daemon();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let provider = local_custom(&d, "lm-studio", &format!("http://{address}/test")).await;
+        d.handle(
+            "settings.set",
+            json!({"key":"chat_provider","value":provider}),
+            None,
+        )
+        .await
+        .unwrap();
+        for lines in [2, 3] {
+            let meeting = {
+                let g = d.inner.lock();
+                let c = g.db.connection();
+                let m = meetings::start(c, "Session · 17:11", "", "en", None, MeetingMode::General)
+                    .unwrap();
+                for i in 0..lines {
+                    meetings::add_line(c, &m, "them", None, "The comet is bright.", i as f64, 1.)
+                        .unwrap();
+                }
+                m
+            };
+            let socket_listener = listener.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for socket in socket_listener.incoming() {
+                    let mut socket = socket.unwrap();
+                    if socket.peek(&mut [0]).unwrap() == 0 {
+                        break;
+                    }
+                    let request = reply_to_provider_request(
+                        &mut socket,
+                        200,
+                        r#"{"choices":[{"message":{"content":"[]"}}]}"#,
+                    );
+                    requests.push(String::from_utf8(request).unwrap());
+                }
+                requests
+            });
+            d.finish_meeting_artifacts(&meeting, false, false).await;
+            drop(std::net::TcpStream::connect(address).unwrap());
+            let titles = server
+                .join()
+                .unwrap()
+                .iter()
+                .filter(|r| r.contains("title of two to six plain words"))
+                .count();
+            assert_eq!(titles, usize::from(lines >= 3), "{lines} lines");
+            if lines < 3 {
+                let g = d.inner.lock();
+                let row = meetings::get(g.db.connection(), &meeting).unwrap().unwrap();
+                assert_eq!(row.title, "Session · 17:11");
+            }
+        }
     }
 }
 
