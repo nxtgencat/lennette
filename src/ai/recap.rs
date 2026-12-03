@@ -188,11 +188,6 @@ fn continuation<'a>(open: &'a [ItemRecord], id: Option<&str>) -> Option<&'a Item
 /// the other. The earlier item survives, unless only the later one continues an earlier task:
 /// the "Earlier task?" callout names that one.
 pub fn reconcile(connection: &Connection, meeting: &str) -> crate::db::Result<()> {
-    let rank = |s: &str| match s {
-        "done" => 2,
-        "open" => 1,
-        _ => 0,
-    };
     let mut kept: Vec<(ItemRecord, Vec<String>)> = Vec::new();
     for item in items::list(connection, Scope::Meeting(meeting), None)? {
         let words = tokens(&item.text);
@@ -208,29 +203,55 @@ pub fn reconcile(connection: &Connection, meeting: &str) -> crate::db::Result<()
         } else {
             (k.clone(), item)
         };
-        let merged = ItemRecord {
-            status: if rank(&gone.status) > rank(&keep.status) {
-                gone.status
-            } else {
-                keep.status.clone()
-            },
-            owner: keep.owner.clone().or(gone.owner),
-            due: keep.due.clone().or(gone.due),
-            origin_item: keep.origin_item.clone().or(gone.origin_item),
-            ..keep
-        };
-        let patch = items::ItemPatch {
-            status: Some(merged.status.clone()),
-            owner: merged.owner.clone(),
-            due: merged.due.clone(),
-            origin_item: merged.origin_item.clone(),
-            ..items::ItemPatch::default()
-        };
-        items::update(connection, &merged.id, &patch)?;
-        items::delete(connection, &gone.id)?;
-        *k = merged;
+        *k = merge_into(connection, &keep, &gone)?;
     }
     items::finalize(connection, meeting)
+}
+
+/// Fold `gone` into `keep`: updates `keep`, deletes `gone`, and returns the merged record. The
+/// status is the better of the two (done > open > dropped); a blank owner, due or link is filled
+/// from the other; the earliest source line wins; the result is minor only if both were.
+fn merge_into(
+    connection: &Connection,
+    keep: &ItemRecord,
+    gone: &ItemRecord,
+) -> crate::db::Result<ItemRecord> {
+    let rank = |s: &str| match s {
+        "done" => 2,
+        "open" => 1,
+        _ => 0,
+    };
+    let merged = ItemRecord {
+        status: if rank(&gone.status) > rank(&keep.status) {
+            gone.status.clone()
+        } else {
+            keep.status.clone()
+        },
+        owner: keep.owner.clone().or_else(|| gone.owner.clone()),
+        due: keep.due.clone().or_else(|| gone.due.clone()),
+        origin_item: keep
+            .origin_item
+            .clone()
+            .or_else(|| gone.origin_item.clone()),
+        source_line: match (keep.source_line, gone.source_line) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        },
+        minor: keep.minor && gone.minor,
+        ..keep.clone()
+    };
+    let patch = items::ItemPatch {
+        status: Some(merged.status.clone()),
+        owner: merged.owner.clone(),
+        due: merged.due.clone(),
+        origin_item: merged.origin_item.clone(),
+        source_line: merged.source_line,
+        minor: Some(merged.minor),
+        ..items::ItemPatch::default()
+    };
+    items::update(connection, &merged.id, &patch)?;
+    items::delete(connection, &gone.id)?;
+    Ok(merged)
 }
 
 pub(crate) struct NotesProvider<'a> {
@@ -1229,5 +1250,85 @@ mod tests {
         reconcile(c, &m).unwrap();
         assert!(items::get(c, &b).unwrap().is_none());
         assert_eq!(items::get(c, &a).unwrap().unwrap().status, "open");
+    }
+
+    #[test]
+    fn reconcile_keeps_the_earliest_source_line_when_the_later_item_survives() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = meetings::start(c, "M", "", "en", None, Default::default()).unwrap();
+        let old = items::insert(
+            c,
+            &NewItem {
+                meeting_id: &m,
+                kind: "action",
+                text: "Earlier",
+                ..NewItem::default()
+            },
+        )
+        .unwrap();
+        let first = items::insert(
+            c,
+            &NewItem {
+                meeting_id: &m,
+                kind: "action",
+                text: "Send the budget to finance",
+                source_line: Some(9),
+                ..NewItem::default()
+            },
+        )
+        .unwrap();
+        // Only the later item links to an earlier one, so it survives.
+        let later = items::insert(
+            c,
+            &NewItem {
+                meeting_id: &m,
+                kind: "action",
+                text: "Send the budget to finance",
+                source_line: Some(3),
+                origin_item: Some(old.as_str()),
+                ..NewItem::default()
+            },
+        )
+        .unwrap();
+        reconcile(c, &m).unwrap();
+        assert!(items::get(c, &first).unwrap().is_none());
+        let survivor = items::get(c, &later).unwrap().unwrap();
+        assert_eq!(survivor.source_line, Some(3));
+    }
+
+    #[test]
+    fn reconcile_merges_a_minor_and_a_non_minor_duplicate_into_a_non_minor_item() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = meetings::start(c, "M", "", "en", None, Default::default()).unwrap();
+        let minor = items::insert(
+            c,
+            &NewItem {
+                meeting_id: &m,
+                kind: "action",
+                text: "Send the budget to finance",
+                ..NewItem::default()
+            },
+        )
+        .unwrap();
+        items::set_minor(c, &minor, true).unwrap();
+        let firm = items::insert(
+            c,
+            &NewItem {
+                meeting_id: &m,
+                kind: "action",
+                text: "Send the budget to finance team",
+                ..NewItem::default()
+            },
+        )
+        .unwrap();
+        reconcile(c, &m).unwrap();
+        // The earlier, minor item survives; the merge is minor only if both were.
+        let left = items::list(c, Scope::Meeting(&m), None).unwrap();
+        let [one] = &left[..] else { panic!("{left:?}") };
+        assert_eq!(one.id, minor);
+        assert!(!one.minor);
+        assert!(items::get(c, &firm).unwrap().is_none());
     }
 }

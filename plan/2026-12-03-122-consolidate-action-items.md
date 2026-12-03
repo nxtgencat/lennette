@@ -334,6 +334,10 @@ None yet.
 - 1: `devenv shell -- cargo clippy --all-targets -- -D warnings` → Finished, no warnings
 - 1 red: `devenv shell -- cargo test --lib existing_meeting_item_gains_minor` with the migration loop entry removed → FAILED: no such column: minor
 
+- 2: `devenv shell -- cargo test --lib recap::` → test result: ok. 11 passed; 0 failed (2 new merge tests)
+- 2: `devenv shell -- cargo test --lib session::` → test result: ok. 226 passed; 0 failed
+- 2: `devenv shell -- cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` → clean
+
 ## Review triage
 
 - codex r1: 8 findings

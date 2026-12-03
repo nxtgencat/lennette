@@ -58,6 +58,12 @@ pub struct ItemPatch {
     pub owner: Option<String>,
     pub due: Option<String>,
     pub origin_item: Option<String>,
+    /// Set only by merges; clients cannot send it.
+    #[serde(skip)]
+    pub source_line: Option<i64>,
+    /// Set only by merges; clients cannot send it.
+    #[serde(skip)]
+    pub minor: Option<bool>,
 }
 
 /// Which items to list.
@@ -237,6 +243,8 @@ pub fn update(connection: &Connection, id: &str, patch: &ItemPatch) -> Result<bo
              owner = CASE WHEN ?4 IS NULL THEN owner ELSE NULLIF(?4, '') END,
              due = CASE WHEN ?5 IS NULL THEN due ELSE NULLIF(?5, '') END,
              origin_item = CASE WHEN ?6 IS NULL THEN origin_item ELSE NULLIF(?6, '') END,
+             source_line = COALESCE(?7, source_line),
+             minor = COALESCE(?8, minor),
              draft = 0
          WHERE id = ?1",
         params![
@@ -245,7 +253,9 @@ pub fn update(connection: &Connection, id: &str, patch: &ItemPatch) -> Result<bo
             patch.text,
             patch.owner,
             patch.due,
-            patch.origin_item
+            patch.origin_item,
+            patch.source_line,
+            patch.minor
         ],
     )?;
     Ok(changed > 0)
