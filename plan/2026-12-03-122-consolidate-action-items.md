@@ -337,6 +337,11 @@ None yet.
 - 2: `devenv shell -- cargo test --lib recap::` → test result: ok. 11 passed; 0 failed (2 new merge tests)
 - 2: `devenv shell -- cargo test --lib session::` → test result: ok. 226 passed; 0 failed
 - 2: `devenv shell -- cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` → clean
+- 3: `devenv shell -- cargo test --lib recap::` → test result: ok. 15 passed; 0 failed
+- 3: `devenv shell -- cargo test --lib session::` → test result: ok. 227 passed; 0 failed (consolidation_runs_once_at_meeting_end_and_never_on_regenerate)
+- 3: `devenv shell -- cargo test --lib db::` → test result: ok. 71 passed; 0 failed
+- 3: `devenv shell -- cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` → clean
+- 3 red: `devenv shell -- cargo test --lib consolidation_runs_once_at_meeting_end` with the notes() call disabled → FAILED: left: 0, right: 1
 
 ## Review triage
 
