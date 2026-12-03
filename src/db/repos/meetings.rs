@@ -145,6 +145,48 @@ pub fn mode(c: &Connection, id: &str) -> MeetingMode {
     .and_then(|s| MeetingMode::parse(&s))
     .unwrap_or_default()
 }
+pub fn set_recurrence(c: &Connection, meeting: &str, recurrence: &str) -> Result<()> {
+    c.execute(
+        "UPDATE meetings SET recurrence=?2 WHERE id=?1",
+        params![meeting, recurrence],
+    )?;
+    Ok(())
+}
+
+pub fn recurrence(c: &Connection, meeting: &str) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT recurrence FROM meetings WHERE id=?1",
+        [meeting],
+        |r| r.get(0),
+    )
+    .optional()?
+    .flatten())
+}
+
+const SERIES_ELIGIBILITY: &str = "m.mode='team_meeting'
+    AND NOT EXISTS (SELECT 1 FROM candidates WHERE meeting_id=m.id)";
+
+pub fn eligible_for_series(c: &Connection, meeting: &str) -> Result<bool> {
+    Ok(c.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM meetings m WHERE m.id=?1 AND {SERIES_ELIGIBILITY})"),
+        [meeting],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn series_candidates(
+    c: &Connection,
+    since: &str,
+) -> Result<Vec<(String, String, Option<String>)>> {
+    let mut statement = c.prepare(&format!(
+        "SELECT m.id,m.started_at,m.recurrence FROM meetings m
+         WHERE m.series_id IS NULL AND m.started_at>=?1 AND {SERIES_ELIGIBILITY}"
+    ))?;
+    Ok(statement
+        .query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn set_attendees(c: &Connection, meeting: &str, names: &[String]) -> Result<()> {
     let json = if names.is_empty() {
         None
@@ -610,6 +652,49 @@ pub fn format_duration(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn series_candidates_filter_mode_candidate_series_and_start() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let team = MeetingMode::TeamMeeting;
+        let meeting = start(c, "Comet", "", "", None, team).unwrap();
+        let date = get(c, &meeting).unwrap().unwrap().started_at;
+        assert_eq!(recurrence(c, &meeting).unwrap(), None);
+        set_recurrence(c, &meeting, "rec-comet").unwrap();
+        assert_eq!(
+            recurrence(c, &meeting).unwrap().as_deref(),
+            Some("rec-comet")
+        );
+        for mode in [
+            MeetingMode::Interview,
+            MeetingMode::Interviewer,
+            MeetingMode::General,
+        ] {
+            let id = start(c, "Echo", "", "", None, mode).unwrap();
+            assert!(!eligible_for_series(c, &id).unwrap());
+        }
+        let linked = start(c, "Nova", "", "", None, team).unwrap();
+        c.execute(
+            "INSERT INTO candidates(id,meeting_id) VALUES ('ember',?1),('lunar',NULL)",
+            [&linked],
+        )
+        .unwrap();
+        assert!(!eligible_for_series(c, &linked).unwrap());
+        assert!(eligible_for_series(c, &meeting).unwrap());
+        let series = crate::db::items::series_create(c, "Mica").unwrap();
+        start(c, "Quartz", "", "", Some(&series), team).unwrap();
+        let old = start(c, "Beryl", "", "", None, team).unwrap();
+        c.execute(
+            "UPDATE meetings SET started_at='2000-01-01' WHERE id=?1",
+            [&old],
+        )
+        .unwrap();
+        assert_eq!(
+            series_candidates(c, &date).unwrap(),
+            [(meeting, date, Some("rec-comet".into()))]
+        );
+    }
 
     #[test]
     fn attendees_round_trip_and_tolerate_missing_or_corrupt_names() {

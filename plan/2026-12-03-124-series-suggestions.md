@@ -325,6 +325,10 @@ None yet.
 
 ## Evidence
 
+- 1 red: `devenv shell -- cargo test --lib db::` (partial unique index removed) → FAILED: series_recurrence_is_optional_and_unique, additive_columns_are_added_to_an_old_database
+- 1: `devenv shell -- cargo test --lib db::` → 76 passed; `cargo test --test old_data` → 5 passed
+- 1: `devenv shell -- cargo clippy --all-targets -- -D warnings` → clean; `cargo fmt --check` → clean
+
 ## Review triage
 
 - codex r1: 9 findings

@@ -78,10 +78,18 @@ const COLUMNS: &str = "id, meeting_id, series_id, kind, text, owner, due, status
     (SELECT id FROM meeting_lines WHERE rowid = source_line) AS line, minor";
 
 pub fn series_create(connection: &Connection, name: &str) -> Result<String> {
+    series_create_for(connection, name, None)
+}
+
+pub fn series_create_for(
+    connection: &Connection,
+    name: &str,
+    recurrence: Option<&str>,
+) -> Result<String> {
     let id = Uuid::new_v4().to_string();
     connection.execute(
-        "INSERT INTO series (id, name) VALUES (?1, ?2)",
-        params![id, name.trim()],
+        "INSERT INTO series (id, name, recurrence) VALUES (?1, ?2, ?3)",
+        params![id, name.trim(), recurrence],
     )?;
     Ok(id)
 }
@@ -109,6 +117,41 @@ fn series_row(row: &rusqlite::Row) -> rusqlite::Result<SeriesRecord> {
         name: row.get(1)?,
         created_at: row.get(2)?,
     })
+}
+
+pub fn series_by_recurrence(c: &Connection, recurrence: &str) -> Result<Option<SeriesRecord>> {
+    Ok(c.query_row(
+        "SELECT id, name, created_at FROM series WHERE recurrence=?1",
+        [recurrence],
+        series_row,
+    )
+    .optional()?)
+}
+
+pub fn series_recurrence(c: &Connection, series: &str) -> Result<Option<String>> {
+    Ok(
+        c.query_row("SELECT recurrence FROM series WHERE id=?1", [series], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten(),
+    )
+}
+
+pub fn assign_series(
+    tx: &rusqlite::Transaction<'_>,
+    meeting: &str,
+    series: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE meetings SET series_id=?2 WHERE id=?1",
+        params![meeting, series],
+    )?;
+    tx.execute(
+        "UPDATE meeting_items SET series_id=?2 WHERE meeting_id=?1",
+        params![meeting, series],
+    )?;
+    Ok(())
 }
 
 pub fn insert(connection: &Connection, item: &NewItem) -> Result<String> {
@@ -311,6 +354,69 @@ mod tests {
         let got = list(c, Scope::Meeting(&m), None).unwrap();
         let lines: Vec<_> = got.iter().map(|i| i.line.clone()).collect();
         assert!(lines.contains(&Some(line)) && lines.contains(&None));
+    }
+
+    #[test]
+    fn series_recurrence_is_optional_and_unique() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let plain = series_create(c, "Opal").unwrap();
+        series_create(c, "Mica").unwrap();
+        assert_eq!(series_recurrence(c, &plain).unwrap(), None);
+        let id = series_create_for(c, "Comet", Some("rec-comet")).unwrap();
+        assert_eq!(
+            series_recurrence(c, &id).unwrap().as_deref(),
+            Some("rec-comet")
+        );
+        assert_eq!(
+            series_by_recurrence(c, "rec-comet").unwrap(),
+            series_get(c, &id).unwrap()
+        );
+        assert!(series_by_recurrence(c, "rec-missing").unwrap().is_none());
+        assert!(series_create_for(c, "Nova", Some("rec-comet")).is_err());
+    }
+
+    #[test]
+    fn assigning_series_moves_only_the_meetings_items_and_keeps_origin() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let first = series_create(c, "Quartz").unwrap();
+        let next = series_create(c, "Topaz").unwrap();
+        let meeting =
+            |name| meetings::start(c, name, "", "", Some(&first), Default::default()).unwrap();
+        let earlier = meeting("Comet");
+        let current = meeting("Orbit");
+        let item = NewItem {
+            meeting_id: &earlier,
+            series_id: Some(&first),
+            kind: "action",
+            text: "Trace orbit",
+            ..Default::default()
+        };
+        let origin = insert(c, &item).unwrap();
+        let child = insert(
+            c,
+            &NewItem {
+                meeting_id: &current,
+                origin_item: Some(&origin),
+                ..item
+            },
+        )
+        .unwrap();
+        for target in [Some(next.as_str()), None] {
+            let tx = c.unchecked_transaction().unwrap();
+            assign_series(&tx, &current, target).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(meeting_series(c, &current).unwrap().as_deref(), target);
+            let moved = get(c, &child).unwrap().unwrap();
+            assert_eq!(moved.series_id.as_deref(), target);
+            assert_eq!(moved.origin_item.as_deref(), Some(origin.as_str()));
+            assert_eq!(
+                get(c, &origin).unwrap().unwrap().series_id.as_ref(),
+                Some(&first)
+            );
+            assert_eq!(meeting_series(c, &earlier).unwrap().as_ref(), Some(&first));
+        }
     }
 
     #[test]

@@ -154,6 +154,8 @@ impl Database {
                 ("meeting_exports", "write_id", "TEXT"),
                 ("meeting_exports", "ownership", "TEXT"),
                 ("meeting_items", "minor", "INTEGER NOT NULL DEFAULT 0"),
+                ("meetings", "recurrence", "TEXT"),
+                ("series", "recurrence", "TEXT"),
             ] {
                 let present: bool = connection.query_row(
                     "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
@@ -166,6 +168,10 @@ impl Database {
                     ))?;
                 }
             }
+            connection.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_series_recurrence
+                 ON series(recurrence) WHERE recurrence IS NOT NULL",
+            )?;
             let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if version < 2 {
                 // The old begin overwrote coverage, and the old failure cleared only the body.
@@ -302,7 +308,10 @@ mod tests {
             let db = Database::open(&path).unwrap();
             db.connection()
                 .execute_batch(
-                    "ALTER TABLE meetings DROP COLUMN attendees;
+                    "DROP INDEX idx_series_recurrence;
+                     ALTER TABLE meetings DROP COLUMN recurrence;
+                     ALTER TABLE series DROP COLUMN recurrence;
+                     ALTER TABLE meetings DROP COLUMN attendees;
                      ALTER TABLE meeting_lines DROP COLUMN heard;
                      ALTER TABLE meeting_lines DROP COLUMN edited_at;
                      ALTER TABLE meeting_note_chunks DROP COLUMN read_at;
@@ -315,6 +324,8 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let c = db.connection();
         for (table, column) in [
+            ("meetings", "recurrence"),
+            ("series", "recurrence"),
             ("meetings", "attendees"),
             ("meeting_lines", "heard"),
             ("meeting_lines", "edited_at"),
@@ -332,6 +343,15 @@ mod tests {
                 .unwrap();
             assert!(found, "{table}.{column}");
         }
+        let indexed: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_index_list('series')
+             WHERE name='idx_series_recurrence' AND \"unique\" AND partial)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(indexed);
         drop(db);
         Database::open(&path).unwrap();
     }
