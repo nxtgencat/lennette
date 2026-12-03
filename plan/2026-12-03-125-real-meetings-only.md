@@ -411,6 +411,7 @@ known intermittent failure; rerun once.
 - 3 red: `devenv shell -- cargo test --lib session_discard_rechecks` with the export check removed from `session_discard` → FAILED, `called Result::unwrap_err() on an Ok value: Object {}` (the exported meeting was deleted)
 - 4: `devenv shell -- cargo test --lib a_near_empty_session_gets_no_ai_title` → ok (2 lines: no title request, "Session · 17:11" kept; 3 lines: one request)
 - 4: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 634 lib tests passed, no failures in any binary; clippy `-D warnings` and `cargo fmt --check` clean
+- 6: `grep -n 'arrival order' skills/meetingai/SKILL.md` → line 31: rows in arrival order, the last row's `line` as the cursor, sort by `t0` for time order
 
 ## Review triage
 
