@@ -443,6 +443,9 @@ known intermittent failure; rerun once.
 - review r2 F3 red: `devenv shell -- cargo test --lib an_event_that_starts_during_the_lookup` with overlap only while still recording and on at the lookup's start → FAILED, `left: Some(0)`
 - review r2 F4 red: `devenv shell -- cargo test --lib a_shell_calendar_refresh_is_tagged` with `calendar.refresh` untagged → FAILED, `Elapsed(())` (no lookup pending for the meeting)
 - review r2 F5 red: `devenv shell -- cargo test --lib an_event_ending_soon_counts` with the display pick instead of every span → FAILED, `left: None`
+- 7: docs/eval/2026-12-voice-assistant-capture.md
+- 7: `pw-dump` sampled 60 s while the assistant spoke → one `Stream/Output/Audio` node (`Nixi`, `WebKitWebProcess`) linked to the default sink, which is the captured sink (`output_device` unset)
+- 7: follow-up issue #141 opened
 
 ## Review triage
 
