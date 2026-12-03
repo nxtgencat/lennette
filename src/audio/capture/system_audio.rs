@@ -383,6 +383,15 @@ impl SystemAudio {
         }
     }
 
+    /// Queue samples as if the recorder had just delivered them.
+    pub(crate) fn queue_for_test(&self, samples: &[f32]) {
+        let mut queue = self.samples.lock().unwrap();
+        if queue.is_empty() {
+            *queue = SampleQueue::new(1 << 16);
+        }
+        queue.push(samples);
+    }
+
     pub(crate) fn moved_for_test(name: &str) -> Self {
         let mut audio = Self::stopped_for_test();
         let child = Command::new("sleep")

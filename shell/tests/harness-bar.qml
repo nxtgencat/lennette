@@ -9,6 +9,7 @@ ShellRoot {
     property int step: 0
     property var out: ({})
     property string frozen: ""
+    property string frozenRec: ""
     function labels() { return bar.menuModel.map(function(m) { return m.label; }).join("|"); }
 
     QtObject {   // stand-in for the shell's plugin host
@@ -44,7 +45,7 @@ ShellRoot {
     }
 
     readonly property var steps: [
-        function() { root.out.idleMenu = root.labels(); root.out.idleChip = bar.statusText; },
+        function() { root.out.idleMenu = root.labels(); root.out.idleChip = bar.statusText; overlay.nowOpen = false; },
         function() { bar.choose("record.start"); },
         function() { root.out.recMenu = root.labels(); root.out.recChip = bar.statusText; ctl.send("test.bar", { cloud: true }); },
         function() { root.out.cloudChip = bar.statusText; ctl.send("test.bar", { mic: false }); },
@@ -57,14 +58,14 @@ ShellRoot {
             root.out.afterOpenChip = bar.statusText; root.out.unseenAfterOpen = BarState.answerUnseen; root.out.libraryAfterMeetings = overlay.library;
             service.askRecent();
         },
-        function() { root.out.libraryAfterAsk = overlay.library; service.meetings(); },
+        function() { root.out.libraryAfterAsk = overlay.library; root.out.nowOpenAfterAsk = overlay.nowOpen; overlay.nowOpen = false; service.meetings(); },
         function() { root.out.libraryAgain = overlay.library; service.catchUp(); },
-        function() { root.out.libraryAfterCatchUp = overlay.library; service.bookmark(); },
+        function() { root.out.libraryAfterCatchUp = overlay.library; root.out.nowOpenAfterCatchUp = overlay.nowOpen; service.bookmark(); },
         function() { bar.choose("record.pause"); },
-        function() { root.out.pausedChip = bar.statusText; root.out.pausedMenu = root.labels(); root.frozen = bar.timer; },
+        function() { root.out.pausedChip = bar.statusText; root.out.pausedMenu = root.labels(); root.frozen = bar.timer; root.frozenRec = overlay.elapsed; },
         function() {},
         function() {},
-        function() { root.out.timerFrozen = bar.timer === root.frozen; service.pause(); },   // the IPC toggles: resume
+        function() { root.out.timerFrozen = bar.timer === root.frozen; root.out.recFrozen = overlay.elapsed === root.frozenRec; service.pause(); },   // the IPC toggles: resume
         function() { root.out.resumedChip = bar.statusText; root.out.resumedMenu = root.labels(); ctl.send("test.fail", { on: true }); },
         function() { service.catchUp(); },
         function() { service.askRecent(); },

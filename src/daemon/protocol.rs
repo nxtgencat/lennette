@@ -62,6 +62,10 @@ pub struct ChatSend {
     pub no_context: bool,
     #[serde(default)]
     pub app_request: bool,
+    /// Daemon-built questions only (catch-up): the meeting and cancel epoch the quoted text
+    /// came from. Never read from a request.
+    #[serde(skip)]
+    pub bound: Option<(String, u64)>,
 }
 
 #[derive(Debug, Deserialize)]

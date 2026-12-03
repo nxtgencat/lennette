@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -363,6 +363,22 @@ impl Recording {
     }
 }
 
+/// Counts one running turn with a remote destination, until it ends or is aborted.
+struct RemoteTurn(Arc<AtomicUsize>);
+
+impl RemoteTurn {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count.clone())
+    }
+}
+
+impl Drop for RemoteTurn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Stopping {
     generation: u64,
     reason: &'static str,
@@ -570,6 +586,8 @@ pub struct Daemon {
     send_epoch: AtomicU64,
     autoshots_epoch: AtomicU64,
     elig_gen: AtomicU64,
+    /// Running chat turns whose provider chain can leave the machine: Cloud stays on while any runs.
+    remote_turns: Arc<AtomicUsize>,
     #[cfg(test)]
     auto_capture: Mutex<Option<AutoCapture>>,
     #[cfg(test)]
@@ -948,7 +966,12 @@ fn plan_chain(
 fn stays_local(config: &ProviderConfig) -> bool {
     let loopback = (config.base_url.is_empty() && config.id != "openai-compatible-stt")
         || loopback_url(&config.base_url);
-    loopback && config.id != "ollama-cloud" && !config.model.to_lowercase().ends_with("-cloud")
+    let model = config.model.to_lowercase();
+    // Ollama runs hosted models through a loopback server: `gpt-oss:120b-cloud`, `glm-4.7:cloud`.
+    loopback
+        && config.id != "ollama-cloud"
+        && !model.ends_with("-cloud")
+        && !model.ends_with(":cloud")
 }
 
 fn loopback_url(url: &str) -> bool {
@@ -1535,6 +1558,7 @@ impl Daemon {
             send_epoch: AtomicU64::new(0),
             autoshots_epoch: AtomicU64::new(0),
             elig_gen: AtomicU64::new(0),
+            remote_turns: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             auto_capture: Mutex::new(None),
             #[cfg(test)]
@@ -1878,7 +1902,8 @@ impl Daemon {
         let chat = [false, true]
             .into_iter()
             .any(|live| chat_leaves(&self.chain(&g.settings, live, local)));
-        chat || r.speech.as_ref().is_some_and(speech_leaves)
+        chat || self.remote_turns.load(Ordering::Relaxed) > 0
+            || r.speech.as_ref().is_some_and(speech_leaves)
     }
 
     /// The current recording's latest line by start time, for the key commands.
@@ -1901,11 +1926,12 @@ impl Daemon {
 
     async fn catch_up(self: &Arc<Self>, minutes: Option<u32>) -> Result<Value, String> {
         const EMPTY: &str = "Nothing to catch up on yet";
-        let (minutes, quoted) = {
+        let (minutes, quoted, bound) = {
             let g = self.inner.lock();
             Self::last_line(&g, EMPTY)?;
             let minutes = minutes.unwrap_or(g.settings.catch_up_minutes).clamp(1, 60);
             let meeting = g.meeting_id.clone().unwrap();
+            let epoch = self.send_epoch.load(Ordering::Relaxed);
             let now = g.meeting_offset + g.recording.as_ref().unwrap().active().as_secs_f64();
             let c = g.db.connection();
             let mut q = c
@@ -1930,7 +1956,7 @@ impl Daemon {
             if lines.is_empty() {
                 return Err(EMPTY.into());
             }
-            (minutes, lines.join("\n"))
+            (minutes, lines.join("\n"), (meeting, epoch))
         };
         let text = format!(
             "Catch me up on the last {minutes} minutes: what was discussed, decided and asked of me?\n\n{quoted}"
@@ -1938,6 +1964,7 @@ impl Daemon {
         self.chat_send(
             protocol::ChatSend {
                 text,
+                bound: Some(bound),
                 ..Default::default()
             },
             false,
@@ -2717,7 +2744,10 @@ impl Daemon {
         args: protocol::ChatSend,
         agent: bool,
     ) -> Result<Value, String> {
-        let epoch = self.send_epoch.load(Ordering::Relaxed);
+        let epoch = args
+            .bound
+            .as_ref()
+            .map_or_else(|| self.send_epoch.load(Ordering::Relaxed), |(_, e)| *e);
         let cancelled = || Ok(json!({"turn": null, "cancelled": true}));
         let mut question = args.text.trim().to_owned();
         let mut app_request = args.app_request;
@@ -2840,6 +2870,7 @@ impl Daemon {
             Some(epoch),
             app_request,
             agent,
+            args.bound.as_ref().map(|(m, _)| m.as_str()),
         )? {
             Some(turn) => Ok(json!({"turn": turn})),
             None => cancelled(),
@@ -2858,11 +2889,16 @@ impl Daemon {
         epoch: Option<u64>,
         app_request: bool,
         agent: bool,
+        meeting: Option<&str>,
     ) -> Result<Option<u64>, String> {
         let mut guard = self.inner.lock();
         let g = &mut *guard;
         if epoch.is_some_and(|e| e != self.send_epoch.load(Ordering::Relaxed)) {
             return Ok(None);
+        }
+        // Text quoted from one meeting never goes out under another meeting's privacy.
+        if meeting.is_some_and(|m| g.meeting_id.as_deref() != Some(m)) {
+            return Err("The meeting changed; ask again.".into());
         }
         if automatic && g.recording.is_none() {
             return Err("Not recording.".into());
@@ -3016,7 +3052,10 @@ impl Daemon {
         let said = Self::said_now(g);
         let me = self.clone();
         let cancel = Arc::new(cancel_rx);
+        // The turn keeps its own chain: a later settings change must not clear Cloud while it runs.
+        let remote = chat_leaves(&chain).then(|| RemoteTurn::new(&self.remote_turns));
         g.request = Some(tokio::spawn(async move {
+            let _remote = remote;
             let result = if guarded {
                 // Interviewer answers are held back until the verdict guard has seen them.
                 let text = guard::with_retry(&said, |extra| {
@@ -3043,6 +3082,8 @@ impl Daemon {
                     .map_err(|e| e.to_string())
             };
             me.finish_turn(turn, result, automatic);
+            drop(_remote);
+            me.emit_state(&me.inner.lock());
         }));
         Ok(Some(turn))
     }
@@ -3376,7 +3417,7 @@ impl Daemon {
         };
         if let Some(question) = question
             && let Err(error) =
-                self.begin_send(question, None, true, false, None, None, false, false)
+                self.begin_send(question, None, true, false, None, None, false, false, None)
         {
             self.error(error);
         }
@@ -4639,7 +4680,7 @@ impl Daemon {
         }
         let (mut closing, mut done, mut deadline) = (false, false, None);
         let mut system_on = true;
-        let mut paused = false;
+        let mut pause_seen = self.inner.lock().pause_gen;
         let mut levels = Levels::default();
         let mut last_tick = Instant::now();
         while !done {
@@ -4650,7 +4691,7 @@ impl Daemon {
                 deadline = Some(Instant::now() + Duration::from_secs(15));
                 if let Some(mut s) = session.take() {
                     // A pause this tick has not applied yet must still hold back its audio.
-                    s.set_paused(Self::paused(&self.inner.lock()));
+                    self.sync_pause(&mut s, &mut pause_seen);
                     events = s.stop();
                 }
             } else if session.is_some() {
@@ -4671,11 +4712,7 @@ impl Daemon {
                         }
                     }
                 }
-                let want = Self::paused(&self.inner.lock());
-                if want != paused {
-                    paused = want;
-                    session.as_mut().unwrap().set_paused(want);
-                }
+                self.sync_pause(session.as_mut().unwrap(), &mut pause_seen);
                 events.extend(session.as_mut().unwrap().pump());
             }
             for event in events {
@@ -4753,6 +4790,20 @@ impl Daemon {
         }
         drop(live);
         self.finish_recording(&meeting).await;
+    }
+
+    /// Bring the capture session up to the daemon's pause state. The generation, not the flag,
+    /// decides: a pause that began and ended between two polls still discards what it held.
+    fn sync_pause(&self, session: &mut ListenSession, seen: &mut u64) {
+        let (generation, paused) = {
+            let g = self.inner.lock();
+            (g.pause_gen, Self::paused(&g))
+        };
+        if generation != *seen {
+            *seen = generation;
+            session.set_paused(true);
+            session.set_paused(paused);
+        }
     }
 
     fn tap_audio(&self, samples: &[f32]) {
@@ -12512,6 +12563,11 @@ cat "$0.json"
             assert!(!stays_local(&cfg(bad, "llama3")), "{bad}");
         }
         assert!(!stays_local(&cfg("", "gpt-oss:120b-cloud")));
+        assert!(!stays_local(&cfg("", "glm-4.7:cloud")));
+        assert!(!stays_local(&cfg(
+            "http://127.0.0.1:11434/v1",
+            "GLM-4.7:Cloud"
+        )));
         let mut cloud = cfg("", "gpt-oss:120b");
         cloud.id = "ollama-cloud".into();
         assert!(!stays_local(&cloud));
@@ -13504,6 +13560,7 @@ cat "$0.json"
                 Some(epoch),
                 false,
                 false,
+                None,
             );
             assert_eq!(turn, Ok(None), "{cmd}");
         }
@@ -15657,6 +15714,85 @@ cat "$0.json"
     }
 
     #[tokio::test]
+    async fn cloud_stays_on_while_a_turn_holds_a_remote_chain() {
+        let d = daemon();
+        {
+            let mut g = d.inner.lock();
+            g.meeting_id = Some("m".into());
+            g.recording = Some(Recording {
+                started: Instant::now(),
+                since_ms: 0,
+                stop: Arc::new(AtomicBool::new(false)),
+                speech: Some(ProviderConfig::new("parakeet-local", "", "")),
+                local: false,
+                for_call: false,
+                call_class: String::new(),
+                call_identity: None,
+                kept: false,
+                handled_since: None,
+                paused_at: None,
+                paused: Duration::ZERO,
+            });
+        }
+        // Local-only now: the settings alone say local.
+        d.local_only.store(true, Ordering::Relaxed);
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], false);
+        let turn = RemoteTurn::new(&d.remote_turns);
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], true);
+        drop(turn);
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], false);
+    }
+
+    #[tokio::test]
+    async fn catch_up_text_never_reaches_another_meeting_or_a_cancelled_epoch() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let meeting = d.inner.lock().meeting_id.clone().unwrap();
+        let epoch = d.send_epoch.load(Ordering::Relaxed);
+        let bound = |m: &str, e: u64| protocol::ChatSend {
+            text: "Catch me up on the last 5 minutes".into(),
+            bound: Some((m.to_owned(), e)),
+            ..Default::default()
+        };
+        assert_eq!(
+            d.chat_send(bound("another-meeting", epoch), false)
+                .await
+                .unwrap_err(),
+            "The meeting changed; ask again."
+        );
+        let cancelled = d
+            .chat_send(bound(&meeting, epoch + 1), false)
+            .await
+            .unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ollama_cloud_tag_is_cloud_and_never_used_local_only() {
+        let hosted = ProviderConfig::new("ollama", "", "glm-4.7:cloud");
+        assert!(!local_notes_provider(&hosted));
+        assert!(chat_leaves(&[hosted]), "the chip shows Cloud");
+        let d = daemon();
+        let mut s = d.inner.lock().settings.clone();
+        s.chat_provider = "ollama".into();
+        s.chat_model = "glm-4.7:cloud".into();
+        for live in [false, true] {
+            assert!(
+                d.chain(&s, live, true)
+                    .iter()
+                    .all(|c| !c.model.ends_with(":cloud")),
+                "a local-only interview must not use a hosted Ollama model"
+            );
+        }
+        assert!(
+            d.chain(&s, false, false)
+                .iter()
+                .any(|c| c.model == "glm-4.7:cloud")
+        );
+    }
+
+    #[tokio::test]
     async fn cloud_is_off_when_idle_and_for_a_local_only_interview() {
         let d = daemon();
         assert_eq!(d.state_value(&d.inner.lock())["cloud"], false);
@@ -15773,6 +15909,31 @@ cat "$0.json"
         assert_eq!(d.inner.lock().settings.catch_up_minutes, 60);
         let settings = d.handle("settings.get", json!({}), None).await.unwrap();
         assert!(settings["catch_up_minutes"].is_number(), "{settings}");
+    }
+
+    #[tokio::test]
+    async fn a_pause_over_before_the_next_poll_still_discards_its_audio() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let mut seen = d.inner.lock().pause_gen;
+        let mut capture = crate::speech::session::ListenSession::for_test(true);
+        // Held back by the echo gate when the pause begins.
+        let before = capture.feed_at(150, &vec![0.777; 3 * 800]);
+        // Pause, resume and stop, all before the capture loop polls again.
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        d.handle("record.pause", json!({"on": false}), None)
+            .await
+            .unwrap();
+        d.sync_pause(&mut capture, &mut seen);
+        let events = capture.stop();
+        let leaked = events
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Audio(a) if a.contains(&0.777)));
+        assert!(!leaked, "audio held at the pause reached the engine");
+        assert!(!before.is_empty());
+        d.handle("record.stop", json!({}), None).await.unwrap();
     }
 
     #[tokio::test]

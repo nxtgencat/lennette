@@ -284,6 +284,14 @@ impl Microphone {
             bypassed: false,
         }
     }
+
+    /// Queue samples as if the device had just captured them.
+    pub(crate) fn queue_for_test(&self, samples: &[f32]) {
+        match &self.capture {
+            Capture::Pulse(handle) => handle.queue_for_test(samples),
+            Capture::Cpal { samples: queue, .. } => queue.lock().unwrap().push(samples),
+        }
+    }
 }
 
 /// The input device whose description name is exactly `wanted`, if any.

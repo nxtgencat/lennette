@@ -279,7 +279,8 @@ want = {
     "cloudChip": "Cloud", "micChip": "Mic off", "bothChip": "Mic + Sys off", "sysChip": "Sys off",
     "answerChip": "Answer ready", "unseen": True, "afterOpenChip": "Cloud", "unseenAfterOpen": False,
     "libraryAfterMeetings": True, "libraryAfterAsk": False, "libraryAgain": True, "libraryAfterCatchUp": False,
-    "pausedChip": "Paused", "pausedMenu": rec.replace("Pause", "Resume"), "timerFrozen": True,
+    "nowOpenAfterAsk": True, "nowOpenAfterCatchUp": True,
+    "pausedChip": "Paused", "pausedMenu": rec.replace("Pause", "Resume"), "timerFrozen": True, "recFrozen": True,
     "resumedChip": "Cloud", "resumedMenu": rec, "stoppedMenu": idle,
 }
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
