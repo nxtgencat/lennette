@@ -4781,6 +4781,7 @@ impl Daemon {
                     owner: i.owner,
                     due: i.due,
                     status: i.status,
+                    minor: i.minor,
                 })
                 .collect();
             let names = meetings::speaker_names(c, &id).map_err(|e| e.to_string())?;

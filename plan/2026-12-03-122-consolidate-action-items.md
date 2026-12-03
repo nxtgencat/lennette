@@ -342,6 +342,8 @@ None yet.
 - 3: `devenv shell -- cargo test --lib db::` → test result: ok. 71 passed; 0 failed
 - 3: `devenv shell -- cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` → clean
 - 3 red: `devenv shell -- cargo test --lib consolidation_runs_once_at_meeting_end` with the notes() call disabled → FAILED: left: 0, right: 1
+- 4: `devenv shell -- cargo test --lib export::` → test result: ok. 28 passed; 0 failed (minor_actions_follow_a_mentioned_line)
+- 4: `devenv shell -- cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` → clean
 
 ## Review triage
 
