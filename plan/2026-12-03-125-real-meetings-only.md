@@ -454,6 +454,7 @@ known intermittent failure; rerun once.
 - review r3 F1 red: `devenv shell -- cargo test --lib an_event_that_starts_after_the_lookup` without keeping the tick's spans → FAILED, `left: Some(0)`
 - review r3 F2 red: `devenv shell -- cargo test --lib an_idle_refresh_keeps` without keeping the refresh's spans → FAILED, `left: None` (no signal at start)
 - review r3 F3 red: `devenv shell -- cargo test --lib a_call_reading_without_a_start` without the call reading at start → FAILED, `left: None`
+- review fixes: `nix build --no-link` after cfb5c6e → exit 0
 
 ## Review triage
 
