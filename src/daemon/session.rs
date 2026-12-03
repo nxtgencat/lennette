@@ -1663,7 +1663,7 @@ impl Daemon {
         };
         let dir =
             crate::cli::socket_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-        let event = if enabled {
+        let mut event = if enabled {
             match super::calendar::fetch("gog", now).await {
                 Some(out) => super::calendar::pick(&out, now),
                 None => {
@@ -1683,6 +1683,15 @@ impl Daemon {
         } else {
             None
         };
+        if let Some(next) = event.as_mut() {
+            let held = self.inner.lock().calendar.clone();
+            if super::calendar::carry(held.as_ref(), next)
+                && let Some(raw) =
+                    super::calendar::fetch_raw("gog", &next.calendar_id, &next.event_id).await
+            {
+                next.attendees = super::calendar::attendees(&raw);
+            }
+        }
         if let Some(dir) = &dir {
             if enabled {
                 super::calendar::write(dir, event.as_ref(), now);
@@ -4205,11 +4214,9 @@ impl Daemon {
                 let given: String = title.trim().chars().take(120).collect();
                 // Preserve explicit titles and calendar names. A call window is a starting name.
                 let now = now_ms();
-                let cal = g
-                    .calendar
-                    .as_ref()
-                    .filter(|e| e.current(now))
-                    .map(|e| e.title.clone());
+                let current = g.calendar.as_ref().filter(|e| e.current(now));
+                let cal = current.map(|e| e.title.clone());
+                let attendees = current.map(|e| e.attendees.clone()).unwrap_or_default();
                 let call_window_name =
                     reason == "call" || (origin == "shell" && g.call.call == "call");
                 let named = cal.is_some() || (!call_window_name && !given.is_empty());
@@ -4225,10 +4232,15 @@ impl Daemon {
                     g.settings.meeting_mode,
                 )
                 .map_err(|e| e.to_string());
-                if let Ok(id) = &started
-                    && named
-                {
-                    g.named_meeting = Some(id.clone());
+                if let Ok(id) = &started {
+                    if named {
+                        g.named_meeting = Some(id.clone());
+                    }
+                    if !attendees.is_empty()
+                        && meetings::set_attendees(g.db.connection(), id, &attendees).is_err()
+                    {
+                        tracing::warn!("could not store the meeting attendees");
+                    }
                 }
                 started
             };
@@ -10889,6 +10901,9 @@ mod command_tests {
             title: "Cal".into(),
             start: now - 1000,
             end,
+            calendar_id: String::new(),
+            event_id: String::new(),
+            attendees: vec!["Kiran Rao".into()],
         };
         d.inner.lock().calendar = Some(ev(now + 60_000));
         d.handle("record.start", json!({"title": "Window"}), None)
@@ -10896,6 +10911,10 @@ mod command_tests {
             .unwrap();
         let m = d.inner.lock().meeting_id.clone().unwrap();
         assert_eq!(d.inner.lock().named_meeting.as_deref(), Some(m.as_str()));
+        assert_eq!(
+            meetings::attendees(d.inner.lock().db.connection(), &m).unwrap(),
+            ["Kiran Rao"]
+        );
         d.finish_recording(&m).await;
         d.inner.lock().calendar = Some(ev(now - 1));
         d.handle(

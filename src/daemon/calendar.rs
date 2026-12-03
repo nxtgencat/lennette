@@ -20,6 +20,10 @@ pub struct Event {
     pub title: String,
     pub start: i64,
     pub end: i64,
+    pub calendar_id: String,
+    pub event_id: String,
+    /// Names for the glossary; never logged and not written to `calendar.json`.
+    pub attendees: Vec<String>,
 }
 
 impl Event {
@@ -111,6 +115,13 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
                 title: title.chars().take(120).collect(),
                 start,
                 end,
+                calendar_id: ["calendarId", "CalendarID"]
+                    .iter()
+                    .find_map(|k| e[*k].as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                event_id: e["id"].as_str().unwrap_or_default().to_string(),
+                attendees: Vec::new(),
             };
             (LINKS.iter().any(|l| text.contains(l)) && !title.is_empty() && e.current(now))
                 .then_some(e)
@@ -156,6 +167,92 @@ pub async fn fetch(program: &str, now: i64) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8(out.stdout).ok())?
+}
+
+/// Copy the held attendees when `next` is the same event; true when a raw fetch is still needed.
+pub fn carry(held: Option<&Event>, next: &mut Event) -> bool {
+    match held {
+        Some(h) if !next.event_id.is_empty() && h.event_id == next.event_id => {
+            next.attendees.clone_from(&h.attendees);
+            false
+        }
+        _ => !next.event_id.is_empty() && !next.calendar_id.is_empty(),
+    }
+}
+
+/// `gog calendar raw` stdout for one event, or None on any failure.
+pub async fn fetch_raw(program: &str, calendar_id: &str, event_id: &str) -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(program)
+            .args(["--readonly", "--no-input", "calendar", "raw"])
+            .args([calendar_id, event_id])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).ok())?
+}
+
+fn title_case(part: &str) -> String {
+    let mut c = part.chars();
+    c.next().map_or_else(String::new, |f| {
+        f.to_uppercase()
+            .chain(c.flat_map(char::to_lowercase))
+            .collect()
+    })
+}
+
+/// Glossary names from a raw event: display names, else a letters-only email local part. Skips
+/// the user and rooms; at most 30 names of 60 characters, with `<`, `>` and line breaks removed.
+pub fn attendees(raw_json: &str) -> Vec<String> {
+    let Ok(root) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for a in root["attendees"].as_array().into_iter().flatten() {
+        if a["self"].as_bool() == Some(true) || a["resource"].as_bool() == Some(true) {
+            continue;
+        }
+        let shown = a["displayName"].as_str().unwrap_or_default();
+        let name = if shown.trim().is_empty() {
+            let local = a["email"].as_str().and_then(|m| m.split('@').next());
+            let parts: Vec<&str> = local.unwrap_or_default().split(['.', '_']).collect();
+            if parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(char::is_alphabetic))
+            {
+                parts
+                    .iter()
+                    .map(|p| title_case(p))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                continue;
+            }
+        } else {
+            shown.to_string()
+        };
+        let name: String = name
+            .chars()
+            .filter(|c| !matches!(c, '<' | '>' | '\r' | '\n'))
+            .take(60)
+            .collect();
+        let name = name.trim().to_string();
+        if !name.is_empty() {
+            names.push(name);
+        }
+        if names.len() == 30 {
+            break;
+        }
+    }
+    names
 }
 
 /// `calendar.json` (0600) in the daemon's runtime directory, for meeting-mode to use as a confirmer.
@@ -215,6 +312,73 @@ mod tests {
         assert_eq!(pick(&list, 10 * m).unwrap().title, "First");
         assert_eq!(pick(&list, 29 * m).unwrap().title, "Second");
         assert_eq!(pick(&list, -5 * m).unwrap().title, "First");
+    }
+
+    #[test]
+    fn pick_keeps_the_ids_under_both_key_spellings() {
+        let now = parse_time("2026-10-27T14:05:00+01:00").unwrap();
+        let e = pick(FIXTURE, now).unwrap();
+        assert_eq!(
+            (e.calendar_id.as_str(), e.event_id.as_str()),
+            ("team@example.com", "d4")
+        );
+        let lower = FIXTURE.replace("CalendarID", "calendarId");
+        assert_eq!(pick(&lower, now).unwrap().calendar_id, "team@example.com");
+        // no ids: the title is still picked
+        let now = parse_time("2026-10-27T10:05:00+01:00").unwrap();
+        let e = pick(FIXTURE, now).unwrap();
+        assert_eq!(e.title, "Sprint planning");
+        assert_eq!(e.calendar_id, "");
+    }
+
+    #[test]
+    fn attendee_names_follow_the_rules() {
+        let long = "x".repeat(80);
+        let raw = json!({"attendees": [
+            {"email": "me@example.com", "displayName": "Me Myself", "self": true},
+            {"email": "room@example.com", "displayName": "Room 4", "resource": true},
+            {"email": "kiran.rao@example.com"},
+            {"email": "ann_lee@example.com"},
+            {"email": "dev42@example.com"},
+            {"email": "a..b@example.com"},
+            {"email": "x@example.com", "displayName": "Ann <Lee>\nJr"},
+            {"email": "y@example.com", "displayName": long},
+        ]})
+        .to_string();
+        let names = attendees(&raw);
+        let capped = "x".repeat(60);
+        assert_eq!(
+            names,
+            ["Kiran Rao", "Ann Lee", "Ann LeeJr", capped.as_str()]
+        );
+        let many = json!({"attendees": (0..40).map(|i| json!({"displayName": format!("P{i}")})).collect::<Vec<_>>()});
+        assert_eq!(attendees(&many.to_string()).len(), 30);
+        assert!(attendees("nope").is_empty());
+    }
+
+    #[test]
+    fn carry_fetches_once_per_event() {
+        let ev = |id: &str, who: &[&str]| Event {
+            title: "t".into(),
+            start: 0,
+            end: 1,
+            calendar_id: "c".into(),
+            event_id: id.into(),
+            attendees: who.iter().map(|s| s.to_string()).collect(),
+        };
+        let held = ev("a", &["Kiran Rao"]);
+        let mut same = ev("a", &[]);
+        assert!(!carry(Some(&held), &mut same));
+        assert_eq!(same.attendees, ["Kiran Rao"]);
+        let mut other = ev("b", &[]);
+        assert!(carry(Some(&held), &mut other));
+        assert!(other.attendees.is_empty());
+        assert!(carry(None, &mut other));
+    }
+
+    #[tokio::test]
+    async fn a_missing_gog_raw_is_none() {
+        assert!(fetch_raw("/nonexistent/gog", "c", "e").await.is_none());
     }
 
     #[tokio::test]
