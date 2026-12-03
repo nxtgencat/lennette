@@ -651,7 +651,7 @@ impl Drop for NotesJob {
         if self.kind == NotesJobKind::Rolling {
             g.rolling.remove(&self.meeting);
         } else {
-            g.artifacts.remove(&self.meeting);
+            let local = g.artifacts.remove(&self.meeting).and_then(|a| a.local);
             self.daemon.emit(
                 "notes.processing",
                 json!({"meeting": self.meeting, "processing": false}),
@@ -660,10 +660,13 @@ impl Drop for NotesJob {
                 self.daemon.emit_state(&g);
             }
             if let Some(status) = self.saved_status {
-                self.daemon.emit(
-                    "notes.updated",
-                    json!({"meeting": self.meeting, "status": status}),
-                );
+                let mut event = json!({"meeting": self.meeting, "status": status});
+                if self.kind == NotesJobKind::Finalize {
+                    // Unknown privacy counts as local, so the shell offers no copy.
+                    event["final"] = json!(true);
+                    event["local"] = json!(local.unwrap_or(true));
+                }
+                self.daemon.emit("notes.updated", event);
             }
         }
     }
@@ -7081,6 +7084,15 @@ impl Daemon {
         }
     }
 
+    /// The notes text for the shell's Copy summary, rechecking privacy at click time.
+    fn notes_summary(&self, meeting: &str) -> Result<Value, String> {
+        if self.meeting_privacy(&self.inner.lock(), meeting) != Some(false) {
+            return Err("local_only: this meeting's notes stay on this machine.".into());
+        }
+        let notes = self.notes_get(meeting)?;
+        Ok(json!({"text": notes["text"]}))
+    }
+
     fn notes_get(&self, meeting: &str) -> Result<Value, String> {
         let g = self.inner.lock();
         let c = g.db.connection();
@@ -7965,6 +7977,7 @@ impl Daemon {
             "speakers.rename" => self.speakers_rename(parse(args)?),
             "now.get" => Ok(self.now_get()),
             "notes.get" => self.notes_get(&parse::<protocol::MeetingArg>(args)?.meeting),
+            "notes.summary" => self.notes_summary(&parse::<protocol::MeetingArg>(args)?.meeting),
             "notes.regenerate" => {
                 let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
                 let (job, language) = {
@@ -10337,6 +10350,86 @@ mod command_tests {
             capture: false,
         })
         .unwrap()
+    }
+
+    async fn notes_updated_after(d: &Arc<Daemon>, meeting: &str, kind: NotesJobKind) -> Value {
+        let mut events = d.subscribe();
+        let mut job = d
+            .register_notes(&mut d.inner.lock(), meeting, kind)
+            .unwrap();
+        job.saved_status = Some("ready");
+        drop(job);
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev["event"] == "notes.updated" {
+                return ev;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn notes_updated_marks_only_the_final_job_and_its_privacy() {
+        let d = daemon();
+        let (plain, private) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let plain =
+                meetings::start(c, "Plan sync", "", "en", None, Default::default()).unwrap();
+            let private =
+                meetings::start(c, "Interview", "", "en", None, Default::default()).unwrap();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &private).unwrap();
+            candidates::set_local_only(c, &cand.id, true).unwrap();
+            (plain, private)
+        };
+        let ev = notes_updated_after(&d, &plain, NotesJobKind::Finalize).await;
+        assert_eq!(
+            (&ev["final"], &ev["local"]),
+            (&json!(true), &json!(false)),
+            "{ev}"
+        );
+        let ev = notes_updated_after(&d, &plain, NotesJobKind::Regenerate).await;
+        assert!(
+            ev.get("final").is_none() && ev.get("local").is_none(),
+            "{ev}"
+        );
+        let ev = notes_updated_after(&d, &private, NotesJobKind::Finalize).await;
+        assert_eq!(ev["local"], true, "{ev}");
+    }
+
+    #[tokio::test]
+    async fn notes_summary_rechecks_privacy_and_refuses_agents() {
+        let d = daemon();
+        let (meeting, cand) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let meeting =
+                meetings::start(c, "Interview", "", "en", None, Default::default()).unwrap();
+            let cutoff = meetings::begin_recap(c, &meeting).unwrap();
+            meetings::finish_recap(c, &meeting, Ok(("Summary body", &cutoff))).unwrap();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &meeting).unwrap();
+            (meeting, cand.id)
+        };
+        let args = json!({"meeting": meeting});
+        let got = d.handle("notes.summary", args.clone(), None).await.unwrap();
+        assert_eq!(got["text"], "Summary body");
+        for origin in ["agent", "mcp"] {
+            let err = d
+                .handle("notes.summary", args.clone(), Some(origin))
+                .await
+                .unwrap_err();
+            assert_eq!(err, "not allowed for agents", "{origin}");
+        }
+        d.handle(
+            "candidate.local_only",
+            json!({"id": cand, "on": true}),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = d.handle("notes.summary", args, None).await.unwrap_err();
+        assert!(err.starts_with("local_only:"), "{err}");
     }
 
     #[tokio::test]
