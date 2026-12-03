@@ -205,6 +205,24 @@ Item {
         }
     }
 
+    function notifyError(text) { Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", String(text)]); }
+    // A key command for the current recording; the answer view opens on success, errors become a notification.
+    function ask(cmd, args) {
+        client.send(cmd, args, function(r) {
+            if (r.ok) { if (root.shell) root.shell.summon("nixarchy.meetingai", "{\"view\":\"answer\"}"); }
+            else root.notifyError(r.error || "request failed");
+        });
+    }
+    function catchUp() { root.ask("chat.catch_up", {}); }
+    function askRecent() { root.ask("chat.ask_recent", {}); }
+    function bookmark() {
+        client.send("bookmark.now", {}, function(r) { root.notifyError(r.ok ? "Bookmarked" : (r.error || "request failed")); });
+    }
+    function meetings() { if (root.shell) root.shell.summon("nixarchy.meetingai", "{\"library\":\"restore\"}"); }
+    function pause() {
+        client.send("record.pause", { on: client.state.paused !== true }, function(r) { if (!r.ok) root.notifyError(r.error || "request failed"); });
+    }
+
     // omarchy-shell meetingai toggle
     IpcHandler {
         target: "meetingai"
@@ -216,6 +234,11 @@ Item {
         function show(): string {
             return root.shell && root.shell.summon("nixarchy.meetingai", "{}") ? "ok" : "unavailable";
         }
+        function catchUp(): string { root.catchUp(); return "ok"; }
+        function askRecent(): string { root.askRecent(); return "ok"; }
+        function bookmark(): string { root.bookmark(); return "ok"; }
+        function meetings(): string { root.meetings(); return "ok"; }
+        function pause(): string { root.pause(); return "ok"; }
         function toggle(): string {
             return root.shell && root.shell.toggle("nixarchy.meetingai", "{}") ? "ok" : "unavailable";
         }

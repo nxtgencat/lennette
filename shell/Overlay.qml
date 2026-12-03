@@ -19,6 +19,7 @@ Item {
     property var shell: null
     property var manifest: null
     property bool opened: false
+    onOpenedChanged: { BarState.overlayOpen = root.opened; if (root.opened) BarState.answerUnseen = false; }
     property bool library: false
     property bool setupDismissed: false
     property string seriesError: ""
@@ -120,6 +121,10 @@ Item {
     function open(payloadJson) {
         root.opened = true;
         root.setupDismissed = false;
+        var p = {};
+        try { p = JSON.parse(payloadJson || "{}") || {}; } catch (e) { p = {}; }
+        if (typeof p.library === "string") root.showLibrary(p.library);
+        else if (p.view === "answer") root.library = false;
         root.loadModels();
         Qt.callLater(function() { composer.focusInput(); });
     }
