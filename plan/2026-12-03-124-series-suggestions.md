@@ -28,6 +28,7 @@ files:
   - shell/tests/smoke.sh
   - shell/tests/ci.sh
   - shell/tests/harness-library.qml
+  - shell/tests/harness-series.qml   # new (step 4 deviation)
 dependencies: []
 ---
 
@@ -327,6 +328,7 @@ nix develop .#shell -c shell/tests/ci.sh
 - Step 3 (manager fix in review): `calendar::starts` counts only events with a call link, the same filter `pick` uses. On the owner's calendar, every standup has two recurring events at 10:00 (one without a link), so "exactly one event" over all events would never match. With linked events only, each standup has exactly one. Test `inference_counts_only_linked_events`.
 - Step 3 (manager fix in review): a failed `gog` range lookup is not cached, so the next request retries instead of disabling inference until a restart.
 - Step 3: `added` counts the target meeting plus backfilled ones. Inference honours `calendar_enabled`. The gog program is a daemon field (`gog_program`) so tests can use a fake executable.
+- Step 4: the checks are in a new `shell/tests/harness-series.qml`, not added to `harness-library.qml`, which is already long and phase-timed. `ci.sh` is unchanged because it already runs `smoke.sh`, which now includes the series section. The Library also shows an error line (`seriesError`) when an accept or Leave is refused.
 
 ## Evidence
 
@@ -339,6 +341,8 @@ nix develop .#shell -c shell/tests/ci.sh
 - 3 red: `devenv shell -- cargo test --lib series_commands` (series recurrence check disabled) → FAILED: series_commands_accept_rechecks_and_moves_items
 - 3: `devenv shell -- cargo test` → lib 622 passed, all integration targets passed (one earlier run hit the known intermittent `cli::tests::database_daemon_lock_is_exclusive_until_released`; the rerun passed)
 - 3: `devenv shell -- cargo clippy --all-targets -- -D warnings` → clean; `cargo fmt --check` → clean
+- 4: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0
+- 4: `nix develop .#shell -c bash shell/tests/smoke.sh` → "series: make, earlier, Not now, reopen, Leave, backfill payloads, join and late reply ok", "smoke ok"
 
 ## Review triage
 

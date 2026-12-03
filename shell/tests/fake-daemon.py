@@ -60,7 +60,8 @@ NEXT_TURN = threading.Event()
 lines_mode = "--lines" in sys.argv    # line actions (correct, bookmark, ask), meeting view, regenerate, and saved sources
 export_ask = "--export-ask" in sys.argv   # emit export.folder_needed after connect
 delete_export = "--delete-export" in sys.argv
-library = "--library" in sys.argv     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
+series_suggest = "--series-suggest" in sys.argv   # series.suggest offers: make (meeting 1, reply delayed 0.6 s) and join (meeting 3)
+library = "--library" in sys.argv or series_suggest     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
 LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": ""}
 stopping_arg = next((a.split("=", 1)[1] if "=" in a else "call_end:7:30" for a in sys.argv if a == "--stopping" or a.startswith("--stopping=")), None)
 inactivity_arg = next((int(a.split("=", 1)[1]) if "=" in a else 10 for a in sys.argv if a == "--inactivity" or a.startswith("--inactivity=")), None)
@@ -409,6 +410,10 @@ if team:
                 i["minor"] = True
     DATA["items.list"] = ITEMS
     DATA["last_time.get"] = {"meeting": "m1", "title": "Platform sync, 20 Oct", "started_at": "2026-10-20 10:00:00", "recap": "## Recap\nAgreed to **review the Kafka migration** this week.", "items": [{"id": "e1", "kind": "action", "text": "Write the migration runbook", "status": "open"}]}
+SERIES = {
+    "1": {"series": None, "suggestion": {"existing": None, "name": "Fake standup", "earlier": 2}},
+    "3": {"series": None, "suggestion": {"existing": {"id": "s9", "name": "Quick sync series"}, "name": "Quick sync", "earlier": 0}},
+}
 LOCK = threading.Lock()
 PROVIDER = {"provider": "claude-sub", "model": "haiku"}
 
@@ -813,6 +818,27 @@ class Handler(socketserver.StreamRequestHandler):
             elif cmd in ("screenshot.capture", "capture.clear", "chat.send"):   # a screenshot waits for the next question
                 state["capture"] = cmd == "screenshot.capture"
                 self.send({"event": "state", **state})
+            if series_suggest and cmd in ("series.suggest", "series.accept", "meetings.set_series"):
+                a = req.get("args", {})
+                log("payload " + cmd + " " + json.dumps(a, sort_keys=True))
+                m = str(a.get("meeting"))
+                row = SERIES.setdefault(m, {"series": None, "suggestion": None})
+                if cmd == "series.accept":
+                    offer = row["suggestion"] or {}
+                    target = offer.get("existing") or {"id": "s-new", "name": a.get("name") or offer.get("name")}
+                    row.update(series=target, suggestion=None, left=offer)
+                    data = {"series": target["id"], "added": 1 + (offer.get("earlier", 0) if a.get("backfill") else 0)}
+                elif cmd == "meetings.set_series":
+                    row.update(series=None, suggestion=row.pop("left", None))
+                    data = {"series": None, "added": 1}
+                else:
+                    data = {"series": row["series"], "suggestion": row["suggestion"]}
+                reply = {"id": req["id"], "ok": True, "data": data}
+                if cmd == "series.suggest" and m == "1":   # late: a reply for a meeting no longer selected must be dropped
+                    threading.Timer(0.6, self.send, args=(reply,)).start()
+                else:
+                    self.send(reply)
+                continue
             data = state if cmd == "state.get" else settings if cmd == "settings.get" else DATA.get(cmd, {})
             if slow and cmd == "settings.get":
                 threading.Timer(2.5, self.send, args=({"id": req["id"], "ok": True, "data": settings},)).start()

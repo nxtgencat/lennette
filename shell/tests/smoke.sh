@@ -216,6 +216,45 @@ print("library: selection, notes column and narrow swap, Escape, late reply, row
 PY
 grep -q "session.restore" "$work/library.log" || { echo "FAIL (library): Restore did not send session.restore" >&2; exit 1; }
 
+# Series suggestion (#124): make, earlier count, Not now and reopen, Leave, the backfill payloads, join, and a late reply.
+ln -sf "$here/tests/harness-series.qml" "$work/cfg/shell.qml"
+export XDG_RUNTIME_DIR="$work/run-series"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/series.log" --series-suggest &
+fake=$!
+sleep 0.5
+timeout 30 quickshell -p "$work/cfg" > "$work/series.out" 2> "$work/series.err" || true
+kill "$fake" 2>/dev/null || true
+if grep -aE "$qml_bad" "$work/series.err" "$work/series.out"; then echo "FAIL (series): QML errors above" >&2; exit 1; fi
+python3 - "$work/series.out" "$work/series.log" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "SERIES {" in l), None)
+if line is None:
+    sys.exit("FAIL (series): no harness dump")
+d = json.loads(line[line.index("SERIES ") + 7:])
+want = {
+    "make": "Make series \u201cFake standup\u201d", "earlier": "Also add 2 earlier meetings", "rowHiddenBefore": True,
+    "notNow": True, "hiddenAfterNotNow": True, "backAfterReopen": True,
+    "offerGone": True, "leftRowGone": True, "lateDropped": "Join \u201cQuick sync series\u201d",
+}
+bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
+for k, label in (("joined", "Series: Fake standup"), ("joinRow", "Series: Quick sync series")):
+    if not str(d.get(k, "")).startswith(label):
+        bad.append(f"{k}: want {label!r}..., got {d.get(k)!r}")
+accepts = [json.loads(l.split(" ", 2)[2]) for l in open(sys.argv[2]) if l.startswith("payload series.accept ")]
+expect = [{"backfill": True, "meeting": "1"}, {"backfill": False, "meeting": "1"}, {"backfill": False, "meeting": "3", "series": "s9"}]
+if accepts != expect:
+    bad.append(f"series.accept payloads: want {expect}, got {accepts}")
+leaves = [json.loads(l.split(" ", 2)[2]) for l in open(sys.argv[2]) if l.startswith("payload meetings.set_series ")]
+if leaves != [{"meeting": "1", "series": None}] * 2:
+    bad.append(f"meetings.set_series payloads: {leaves}")
+if bad:
+    for b in bad:
+        print("FAIL (series):", b, file=sys.stderr)
+    sys.exit(1)
+print("series: make, earlier, Not now, reopen, Leave, backfill payloads, join and late reply ok")
+PY
+
 # --locked: settings fixed by Nix are never sent (live_provider is free and still is; a locked provider keeps its model), and the Settings page loads.
 ln -sf "$here/tests/harness-locked.qml" "$work/cfg/shell.qml"
 export XDG_RUNTIME_DIR="$work/run-locked"
