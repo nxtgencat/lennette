@@ -3,6 +3,7 @@
 //!        items_eval --apply ITEMS.json --date YYYY-MM-DD --reply REPLY.txt
 //! ITEMS.json is the `.data` array of `ctl --agent items.list`. The report holds ids and counts only.
 
+use nixarchy_meetingai::ai::glossary::Glossary;
 use nixarchy_meetingai::ai::recap::{
     apply_consolidation, item_consolidation_prompts, parse_consolidation,
 };
@@ -72,7 +73,8 @@ fn main() -> Result<(), String> {
     );
 
     if !apply {
-        let (system, user) = item_consolidation_prompts(&date, &eligible, &fixed);
+        let (system, user) =
+            item_consolidation_prompts(&date, &eligible, &fixed, &Glossary::default());
         println!("{system}\n=====\n{user}");
         return Ok(());
     }
