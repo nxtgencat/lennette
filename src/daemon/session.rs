@@ -64,23 +64,17 @@ use crate::{
     },
 };
 
-/// Names and terms from the profile and meeting brief for the speech engine to spell right:
-/// capitalised words, acronyms and words with digits, first-seen order, <= 200 chars.
-fn glossary(personal: &str, meeting: &str) -> String {
+/// Attendee names, corrected spans and profile terms for the speech engine to spell right,
+/// in that order, whole entries only, <= 200 chars.
+fn glossary(g: &crate::ai::glossary::Glossary) -> String {
     let mut out = String::new();
     let mut seen = std::collections::HashSet::new();
-    for raw in personal
-        .split_whitespace()
-        .chain(meeting.split_whitespace())
-    {
-        let word = raw.trim_matches(|c: char| !c.is_alphanumeric());
-        // shortcut: sentence-initial words count as terms too; harmless as a hint.
-        let term = word.chars().count() >= 2
-            && word.chars().all(char::is_alphanumeric)
-            && (word.starts_with(char::is_uppercase) || word.chars().any(|c| c.is_ascii_digit()));
-        if !term || !seen.insert(word.to_lowercase()) {
-            continue;
-        }
+    let entries = g
+        .names
+        .iter()
+        .chain(g.fixes.iter().map(|(_, fixed)| fixed))
+        .chain(&g.terms);
+    for word in entries.filter(|w| seen.insert(w.to_lowercase())) {
         if out.len() + word.len() + 1 > 200 {
             break;
         }
@@ -1663,7 +1657,7 @@ impl Daemon {
         };
         let dir =
             crate::cli::socket_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-        let event = if enabled {
+        let mut event = if enabled {
             match super::calendar::fetch("gog", now).await {
                 Some(out) => super::calendar::pick(&out, now),
                 None => {
@@ -1683,6 +1677,15 @@ impl Daemon {
         } else {
             None
         };
+        if let Some(next) = event.as_mut() {
+            let held = self.inner.lock().calendar.clone();
+            if super::calendar::carry(held.as_ref(), next)
+                && let Some(raw) =
+                    super::calendar::fetch_raw("gog", &next.calendar_id, &next.event_id).await
+            {
+                next.attendees = super::calendar::attendees(&raw);
+            }
+        }
         if let Some(dir) = &dir {
             if enabled {
                 super::calendar::write(dir, event.as_ref(), now);
@@ -4205,11 +4208,9 @@ impl Daemon {
                 let given: String = title.trim().chars().take(120).collect();
                 // Preserve explicit titles and calendar names. A call window is a starting name.
                 let now = now_ms();
-                let cal = g
-                    .calendar
-                    .as_ref()
-                    .filter(|e| e.current(now))
-                    .map(|e| e.title.clone());
+                let current = g.calendar.as_ref().filter(|e| e.current(now));
+                let cal = current.map(|e| e.title.clone());
+                let attendees = current.map(|e| e.attendees.clone()).unwrap_or_default();
                 let call_window_name =
                     reason == "call" || (origin == "shell" && g.call.call == "call");
                 let named = cal.is_some() || (!call_window_name && !given.is_empty());
@@ -4225,10 +4226,15 @@ impl Daemon {
                     g.settings.meeting_mode,
                 )
                 .map_err(|e| e.to_string());
-                if let Ok(id) = &started
-                    && named
-                {
-                    g.named_meeting = Some(id.clone());
+                if let Ok(id) = &started {
+                    if named {
+                        g.named_meeting = Some(id.clone());
+                    }
+                    if !attendees.is_empty()
+                        && meetings::set_attendees(g.db.connection(), id, &attendees).is_err()
+                    {
+                        tracing::warn!("could not store the meeting attendees");
+                    }
                 }
                 started
             };
@@ -4345,7 +4351,10 @@ impl Daemon {
             let hints = {
                 let g = self.inner.lock();
                 SttHints {
-                    glossary: glossary(&g.settings.personal_context, &g.settings.meeting_context),
+                    glossary: glossary(&crate::ai::glossary::for_meeting(
+                        g.db.connection(),
+                        &meeting,
+                    )),
                 }
             };
             match LiveTranscriber::connect_config_with(config, hints).await {
@@ -8385,16 +8394,22 @@ mod routing_tests {
 #[cfg(test)]
 mod glossary_tests {
     use super::glossary;
+    use crate::ai::glossary::Glossary;
 
     #[test]
-    fn keeps_names_and_terms_once_and_caps_length() {
-        let g = glossary(
-            "I'm Olaf, an SRE at Freundcloud.",
-            "Interview with Priya about Kafka, k8s and Kafka.",
-        );
-        assert_eq!(g, "Olaf SRE Freundcloud Interview Priya Kafka k8s");
-        let long = "Word ".repeat(10) + &(0..100).map(|i| format!("Term{i} ")).collect::<String>();
-        assert!(glossary(&long, "").len() <= 200);
+    fn orders_names_fixes_terms_and_caps_length() {
+        let g = Glossary {
+            names: vec!["Kiran Rao".into()],
+            terms: vec!["Kafka".into(), "k8s".into()],
+            fixes: vec![("cafe ka".into(), "Kafka".into())],
+        };
+        assert_eq!(glossary(&g), "Kiran Rao Kafka k8s");
+        let long = Glossary {
+            terms: (0..100).map(|i| format!("Term{i}")).collect(),
+            ..Glossary::default()
+        };
+        assert!(glossary(&long).len() <= 200);
+        assert_eq!(glossary(&Glossary::default()), "");
     }
 }
 
@@ -8543,6 +8558,78 @@ mod command_tests {
                 assert!(!fixed.contains("Ship it"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_meeting_started_on_a_calendar_event_sends_its_attendees_in_the_team_chunk() {
+        use super::super::calendar::Event;
+        let d = daemon();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let provider = local_custom(&d, "lm-studio", &format!("http://{address}/test")).await;
+        d.handle(
+            "settings.set",
+            json!({"key":"chat_provider","value":provider}),
+            None,
+        )
+        .await
+        .unwrap();
+        let now = now_ms();
+        d.inner.lock().calendar = Some(Event {
+            title: "Cal".into(),
+            start: now - 1000,
+            end: now + 60_000,
+            calendar_id: String::new(),
+            event_id: String::new(),
+            attendees: vec!["Kiran Rao".into()],
+        });
+        d.handle("record.start", json!({"title": "Window"}), None)
+            .await
+            .unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            c.execute(
+                "UPDATE meetings SET mode=?2 WHERE id=?1",
+                rusqlite::params![m, MeetingMode::TeamMeeting.as_str()],
+            )
+            .unwrap();
+            meetings::add_line(c, &m, "them", None, "Kiran will ship it.", 1., 2.).unwrap();
+        }
+        let socket_listener = listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for socket in socket_listener.incoming() {
+                let mut socket = socket.unwrap();
+                if socket.peek(&mut [0]).unwrap() == 0 {
+                    break;
+                }
+                let request = reply_to_provider_request(
+                    &mut socket,
+                    200,
+                    r#"{"choices":[{"message":{"content":"Notes."}}]}"#,
+                );
+                requests.push(String::from_utf8(request).unwrap());
+            }
+            requests
+        });
+        d.finish_recording(&m).await;
+        for _ in 0..100 {
+            if ["ready", "failed"]
+                .contains(&d.notes_get(&m).unwrap()["status"].as_str().unwrap_or(""))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(std::net::TcpStream::connect(address).unwrap());
+        let jobs = server.join().unwrap();
+        assert!(
+            jobs.iter()
+                .any(|r| r.contains("<glossary>") && r.contains("Kiran Rao")),
+            "no request carried the glossary: {jobs:?}"
+        );
     }
 
     #[tokio::test]
@@ -10889,6 +10976,9 @@ mod command_tests {
             title: "Cal".into(),
             start: now - 1000,
             end,
+            calendar_id: String::new(),
+            event_id: String::new(),
+            attendees: vec!["Kiran Rao".into()],
         };
         d.inner.lock().calendar = Some(ev(now + 60_000));
         d.handle("record.start", json!({"title": "Window"}), None)
@@ -10896,6 +10986,10 @@ mod command_tests {
             .unwrap();
         let m = d.inner.lock().meeting_id.clone().unwrap();
         assert_eq!(d.inner.lock().named_meeting.as_deref(), Some(m.as_str()));
+        assert_eq!(
+            meetings::attendees(d.inner.lock().db.connection(), &m).unwrap(),
+            ["Kiran Rao"]
+        );
         d.finish_recording(&m).await;
         d.inner.lock().calendar = Some(ev(now - 1));
         d.handle(

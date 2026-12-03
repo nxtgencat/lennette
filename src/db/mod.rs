@@ -140,6 +140,7 @@ impl Database {
             }
             // Additive columns for databases made before these fields existed.
             for (table, column, decl) in [
+                ("meetings", "attendees", "TEXT"),
                 (
                     "meetings",
                     "capture_interrupted",
@@ -292,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn line_action_columns_are_added_to_an_old_database() {
+    fn additive_columns_are_added_to_an_old_database() {
         let dir = std::env::temp_dir().join(format!("nm-lines-old-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("h.db");
@@ -301,7 +302,8 @@ mod tests {
             let db = Database::open(&path).unwrap();
             db.connection()
                 .execute_batch(
-                    "ALTER TABLE meeting_lines DROP COLUMN heard;
+                    "ALTER TABLE meetings DROP COLUMN attendees;
+                     ALTER TABLE meeting_lines DROP COLUMN heard;
                      ALTER TABLE meeting_lines DROP COLUMN edited_at;
                      ALTER TABLE meeting_note_chunks DROP COLUMN read_at;
                      ALTER TABLE meeting_recaps DROP COLUMN read_at;
@@ -313,6 +315,7 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let c = db.connection();
         for (table, column) in [
+            ("meetings", "attendees"),
             ("meeting_lines", "heard"),
             ("meeting_lines", "edited_at"),
             ("meeting_note_chunks", "read_at"),

@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod chat;
+pub mod glossary;
 pub mod guard;
 pub mod recap;
 pub mod titling;

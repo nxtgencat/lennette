@@ -20,6 +20,14 @@
       "start": {"date": "2026-10-27"},
       "end": {"date": "2026-10-28"},
       "description": "https://zoom.us/j/1"
+    },
+    {
+      "id": "d4",
+      "CalendarID": "team@example.com",
+      "summary": "Afternoon sync",
+      "start": {"dateTime": "2026-10-27T14:00:00+01:00"},
+      "end": {"dateTime": "2026-10-27T15:00:00+01:00"},
+      "hangoutLink": "https://meet.google.com/xyz-abcd-efg"
     }
   ]
 }
