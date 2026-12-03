@@ -399,6 +399,11 @@ None yet.
 
 ## Evidence
 
+- 1: `devenv shell -- cargo test --lib discardable_rule` → ok (signal IS 0; NULL, each bound, unfinished, interviewer, interview and a linked candidate)
+- 1: `devenv shell -- cargo test --test old_data` → ok, 5 passed (the column comes from the additive loop)
+- 1: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 625 lib tests passed; clippy `-D warnings` and `cargo fmt --check` clean
+- 1 red: `devenv shell -- cargo test --lib discardable_rule` with `coalesce(m.signal,0)=0` → FAILED, `assertion failed: !discardable(c, &id).unwrap()` (a NULL meeting read as no signal)
+
 ## Review triage
 
 - codex r1: 6 findings

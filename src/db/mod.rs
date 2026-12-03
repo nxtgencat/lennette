@@ -156,6 +156,7 @@ impl Database {
                 ("meeting_items", "minor", "INTEGER NOT NULL DEFAULT 0"),
                 ("meetings", "recurrence", "TEXT"),
                 ("series", "recurrence", "TEXT"),
+                ("meetings", "signal", "INTEGER"),
             ] {
                 let present: bool = connection.query_row(
                     "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
