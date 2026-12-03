@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -30,18 +30,17 @@ pub enum AudioError {
     NotRunning,
 }
 
-/// After a resume, blocks for this long are still dropped: a pipe or callback buffer can hold
-/// audio captured just before the resume.
-const RESUME_SETTLE: Duration = Duration::from_millis(100);
+/// Stops or restarts one capture producer; an error on restart leaves it stopped.
+type PauseHook = Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
 
-/// A recording's pause, shared with every capture producer. A block enters a queue only when it
-/// was read wholly outside a pause: producers note `generation()` before reading and push with
-/// `push_from`, under the queue lock. Pausing clears every queue before it returns.
+/// A recording's pause, shared with its capture producers. Pausing stops every producer (the
+/// `parec` process, the microphone stream) and empties their queues before it returns; resuming
+/// starts fresh capture, so no pipe or device buffer from the pause survives.
 #[derive(Default)]
 pub struct PauseGate {
     paused: AtomicBool,
     generation: AtomicU64,
-    resumed: Mutex<Option<Instant>>,
+    hooks: Mutex<Vec<PauseHook>>,
     queues: Mutex<Vec<Weak<Mutex<SampleQueue>>>>,
 }
 
@@ -63,15 +62,39 @@ impl PauseGate {
         self.paused.load(Ordering::SeqCst)
     }
 
+    /// Bumped by every applied transition, so a consumer can tell it missed one.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
 
-    /// Pause or resume. Returns only after every attached queue has been emptied.
-    pub fn set(&self, on: bool) {
-        self.paused.store(on, Ordering::SeqCst);
+    /// Pause: stop every producer, then empty the queues. Resume: empty the queues, then start
+    /// fresh capture; if any producer cannot restart, all stay stopped, the gate stays paused and
+    /// the error is returned. Blocks while processes stop and start.
+    pub fn set(&self, on: bool) -> Result<(), String> {
+        let hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
+        if on {
+            self.paused.store(true, Ordering::SeqCst);
+            for hook in hooks.iter() {
+                let _ = hook(true);
+            }
+            self.clear();
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
+        self.clear();
+        if let Some(error) = hooks.iter().find_map(|hook| hook(false).err()) {
+            for hook in hooks.iter() {
+                let _ = hook(true);
+            }
+            self.clear();
+            return Err(error);
+        }
+        self.paused.store(false, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
-        *self.resumed.lock().unwrap_or_else(PoisonError::into_inner) = (!on).then(Instant::now);
+        Ok(())
+    }
+
+    fn clear(&self) {
         let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         for queue in queues.iter().filter_map(Weak::upgrade) {
             queue
@@ -82,27 +105,27 @@ impl PauseGate {
         }
     }
 
-    /// Gate a producer's queue: from now on only `push_from` blocks read outside a pause enter it.
-    pub(crate) fn attach(self: &Arc<Self>, queue: &Arc<Mutex<SampleQueue>>) {
+    /// Gate a producer: its queue is emptied by transitions and refuses blocks while paused, and
+    /// `hook` stops or restarts it.
+    pub(crate) fn attach(self: &Arc<Self>, queue: &Arc<Mutex<SampleQueue>>, hook: PauseHook) {
         self.queues
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Arc::downgrade(queue));
-        let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
-        queue.gate = Some(Arc::clone(self));
-        if self.paused() {
-            queue.data.clear();
+        {
+            let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.gate = Some(Arc::clone(self));
+            if self.paused() {
+                queue.data.clear();
+            }
         }
-    }
-
-    fn admits(&self, generation: u64) -> bool {
-        !self.paused()
-            && self.generation() == generation
-            && self
-                .resumed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_none_or(|at| at.elapsed() >= RESUME_SETTLE)
+        if self.paused() {
+            let _ = hook(true);
+        }
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hook);
     }
 }
 
@@ -124,18 +147,10 @@ impl SampleQueue {
         }
     }
 
-    /// The pause generation a producer notes before reading a block (0 when ungated).
-    pub(crate) fn epoch(queue: &Mutex<Self>) -> u64 {
-        queue
-            .lock()
-            .ok()
-            .and_then(|q| q.gate.as_ref().map(|g| g.generation()))
-            .unwrap_or(0)
-    }
-
-    /// Push a block read since `epoch`, unless a pause covered any part of it.
-    pub(crate) fn push_from(&mut self, epoch: u64, samples: &[f32]) {
-        if self.gate.as_ref().is_some_and(|g| !g.admits(epoch)) {
+    /// A producer's push: refused while its recording is paused (defence in depth; a paused
+    /// producer is stopped).
+    pub(crate) fn push_live(&mut self, samples: &[f32]) {
+        if self.gate.as_ref().is_some_and(|g| g.paused()) {
             return;
         }
         self.push(samples);
@@ -199,11 +214,99 @@ fn lock_phase(gate: &Gate) -> MutexGuard<'_, Phase> {
 enum Capture {
     Pulse(SystemAudio),
     Cpal {
-        gate: Gate,
-        worker: Option<JoinHandle<()>>,
+        /// Replaced on resume: pausing ends the worker and its stream.
+        stream: Arc<Mutex<CpalWorker>>,
+        requested: Option<String>,
+        paused: Arc<AtomicBool>,
         samples: Arc<Mutex<SampleQueue>>,
         failure: Arc<Mutex<Option<String>>>,
     },
+}
+
+/// The thread that owns one CPAL input stream.
+struct CpalWorker {
+    gate: Gate,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl CpalWorker {
+    /// Open the stream on its own thread and wait for it to report.
+    fn spawn(
+        requested: Option<String>,
+        samples: Arc<Mutex<SampleQueue>>,
+        failure: Arc<Mutex<Option<String>>>,
+    ) -> Result<(Self, String), AudioError> {
+        let gate: Gate = Arc::new((Mutex::new(Phase::Starting), Condvar::new()));
+        let worker = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                let opened = open_cpal(requested.as_deref(), samples, failure);
+                let mut phase = lock_phase(&gate);
+                if matches!(*phase, Phase::Stop) {
+                    return; // start gave up; the stream is dropped here
+                }
+                match opened {
+                    Ok((stream, name)) => {
+                        *phase = Phase::Live(name);
+                        gate.1.notify_all();
+                        while !matches!(*phase, Phase::Stop) {
+                            phase = gate.1.wait(phase).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        drop(phase);
+                        drop(stream);
+                    }
+                    Err(error) => {
+                        *phase = Phase::Failed(error);
+                        gate.1.notify_all();
+                    }
+                }
+            })
+        };
+        let guard = lock_phase(&gate);
+        let (mut phase, _) = gate
+            .1
+            .wait_timeout_while(guard, OPEN_DEADLINE, |p| matches!(p, Phase::Starting))
+            .unwrap_or_else(PoisonError::into_inner);
+        match std::mem::replace(&mut *phase, Phase::Stop) {
+            Phase::Live(name) => {
+                *phase = Phase::Live(name.clone());
+                drop(phase);
+                Ok((
+                    Self {
+                        gate,
+                        worker: Some(worker),
+                    },
+                    name,
+                ))
+            }
+            Phase::Failed(error) => {
+                drop(phase);
+                let _ = worker.join();
+                Err(error)
+            }
+            _ => {
+                drop(phase);
+                gate.1.notify_all();
+                Err(AudioError::Startup(
+                    "the input stream did not report within 7 seconds".into(),
+                ))
+            }
+        }
+    }
+
+    fn live(&self) -> bool {
+        matches!(*lock_phase(&self.gate), Phase::Live(_))
+            && self.worker.as_ref().is_some_and(|w| !w.is_finished())
+    }
+
+    /// End the stream; its callbacks have stopped when this returns.
+    fn stop(&mut self) {
+        *lock_phase(&self.gate) = Phase::Stop;
+        self.gate.1.notify_all();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// A microphone handle whose capture resources close when dropped.
@@ -241,66 +344,16 @@ impl Microphone {
                 let bypassed = explicit && sources.iter().any(|name| name == ECHO_CANCEL_SOURCE);
                 let samples = Arc::new(Mutex::new(SampleQueue::new(SAMPLE_RATE as usize * 2)));
                 let failure = Arc::new(Mutex::new(None));
-                let gate: Gate = Arc::new((Mutex::new(Phase::Starting), Condvar::new()));
-                let worker = {
-                    let (gate, samples, failure) = (
-                        Arc::clone(&gate),
-                        Arc::clone(&samples),
-                        Arc::clone(&failure),
-                    );
-                    thread::spawn(move || {
-                        let opened = open_cpal(requested.as_deref(), samples, failure);
-                        let mut phase = lock_phase(&gate);
-                        if matches!(*phase, Phase::Stop) {
-                            return; // start gave up; the stream is dropped here
-                        }
-                        match opened {
-                            Ok((stream, name)) => {
-                                *phase = Phase::Live(name);
-                                gate.1.notify_all();
-                                while !matches!(*phase, Phase::Stop) {
-                                    phase =
-                                        gate.1.wait(phase).unwrap_or_else(PoisonError::into_inner);
-                                }
-                                drop(phase);
-                                drop(stream);
-                            }
-                            Err(error) => {
-                                *phase = Phase::Failed(error);
-                                gate.1.notify_all();
-                            }
-                        }
-                    })
-                };
-                let name = {
-                    let guard = lock_phase(&gate);
-                    let (mut phase, _) = gate
-                        .1
-                        .wait_timeout_while(guard, OPEN_DEADLINE, |p| matches!(p, Phase::Starting))
-                        .unwrap_or_else(PoisonError::into_inner);
-                    match std::mem::replace(&mut *phase, Phase::Stop) {
-                        Phase::Live(name) => {
-                            *phase = Phase::Live(name.clone());
-                            name
-                        }
-                        Phase::Failed(error) => {
-                            drop(phase);
-                            let _ = worker.join();
-                            return Err(error);
-                        }
-                        _ => {
-                            drop(phase);
-                            gate.1.notify_all();
-                            return Err(AudioError::Startup(
-                                "the input stream did not report within 7 seconds".into(),
-                            ));
-                        }
-                    }
-                };
+                let (worker, name) = CpalWorker::spawn(
+                    requested.clone(),
+                    Arc::clone(&samples),
+                    Arc::clone(&failure),
+                )?;
                 Ok(Self {
                     capture: Capture::Cpal {
-                        gate,
-                        worker: Some(worker),
+                        stream: Arc::new(Mutex::new(worker)),
+                        requested,
+                        paused: Arc::new(AtomicBool::new(false)),
                         samples,
                         failure,
                     },
@@ -311,11 +364,46 @@ impl Microphone {
         }
     }
 
-    /// Gate this microphone's queue with a recording's pause.
+    /// Let a recording's pause stop and restart this microphone.
     pub fn attach_pause(&self, gate: &Arc<PauseGate>) {
         match &self.capture {
             Capture::Pulse(handle) => handle.attach_pause(gate),
-            Capture::Cpal { samples, .. } => gate.attach(samples),
+            Capture::Cpal {
+                stream,
+                requested,
+                paused,
+                samples,
+                failure,
+            } => {
+                let (stream, paused, queue, failure) = (
+                    Arc::downgrade(stream),
+                    Arc::clone(paused),
+                    Arc::downgrade(samples),
+                    Arc::downgrade(failure),
+                );
+                let requested = requested.clone();
+                gate.attach(
+                    samples,
+                    Box::new(move |on| {
+                        let (Some(stream), Some(queue), Some(failure)) =
+                            (stream.upgrade(), queue.upgrade(), failure.upgrade())
+                        else {
+                            return Ok(()); // the microphone is gone
+                        };
+                        let mut current = stream.lock().unwrap_or_else(PoisonError::into_inner);
+                        if on {
+                            paused.store(true, Ordering::SeqCst);
+                            current.stop();
+                            return Ok(());
+                        }
+                        let (fresh, _) = CpalWorker::spawn(requested.clone(), queue, failure)
+                            .map_err(|e| format!("Could not reopen the microphone: {e}"))?;
+                        *current = fresh;
+                        paused.store(false, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                );
+            }
         }
     }
 
@@ -348,14 +436,15 @@ impl Microphone {
         match &self.capture {
             Capture::Pulse(handle) => handle.is_running(),
             Capture::Cpal {
-                gate,
-                worker,
+                stream,
+                paused,
                 failure,
                 ..
             } => {
-                let live = matches!(*lock_phase(gate), Phase::Live(_));
-                let thread_up = worker.as_ref().is_some_and(|w| !w.is_finished());
-                live && thread_up && failure.lock().is_ok_and(|slot| slot.is_none())
+                // Stopped by a pause is not a failure.
+                (paused.load(Ordering::SeqCst)
+                    || stream.lock().unwrap_or_else(PoisonError::into_inner).live())
+                    && failure.lock().is_ok_and(|slot| slot.is_none())
             }
         }
     }
@@ -374,12 +463,8 @@ impl Microphone {
 
 impl Drop for Microphone {
     fn drop(&mut self) {
-        if let Capture::Cpal { gate, worker, .. } = &mut self.capture {
-            *lock_phase(gate) = Phase::Stop;
-            gate.1.notify_all();
-            if let Some(worker) = worker.take() {
-                let _ = worker.join();
-            }
+        if let Capture::Cpal { stream, .. } = &self.capture {
+            stream.lock().unwrap_or_else(PoisonError::into_inner).stop();
         }
     }
 }
@@ -391,14 +476,6 @@ impl Microphone {
             capture: Capture::Pulse(SystemAudio::moved_for_test("")),
             name: "fake microphone".to_owned(),
             bypassed: false,
-        }
-    }
-
-    /// Queue samples as if the device had just captured them.
-    pub(crate) fn queue_for_test(&self, samples: &[f32]) {
-        match &self.capture {
-            Capture::Pulse(handle) => handle.queue_for_test(samples),
-            Capture::Cpal { samples: queue, .. } => queue.lock().unwrap().push(samples),
         }
     }
 
@@ -490,7 +567,6 @@ fn open_cpal(
             stream_config,
             format,
             move |data, _| {
-                let epoch = SampleQueue::epoch(&samples);
                 let mixed = match data.sample_format() {
                     F32 => data
                         .as_slice::<f32>()
@@ -516,7 +592,7 @@ fn open_cpal(
                 }
                 resampler.process_into(&frames, &mut output);
                 if let Ok(mut queue) = samples.lock() {
-                    queue.push_from(epoch, &output);
+                    queue.push_live(&output);
                 }
             },
             move |error| match error.kind() {
@@ -623,44 +699,6 @@ fn pulse_source_names() -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_block_read_across_a_pause_and_resume_never_enters_the_queue() {
-        let gate = PauseGate::new();
-        let queue = Arc::new(Mutex::new(SampleQueue::new(1 << 16)));
-        gate.attach(&queue);
-        // The producer starts reading a block, then the pause begins and ends.
-        let epoch = SampleQueue::epoch(&queue);
-        gate.set(true);
-        gate.set(false);
-        thread::sleep(RESUME_SETTLE + Duration::from_millis(20));
-        queue.lock().unwrap().push_from(epoch, &[0.777; 800]);
-        assert!(
-            queue.lock().unwrap().is_empty(),
-            "a block spanning the pause entered"
-        );
-        // A block read wholly after the resume enters.
-        let epoch = SampleQueue::epoch(&queue);
-        queue.lock().unwrap().push_from(epoch, &[0.2; 800]);
-        assert!(!queue.lock().unwrap().is_empty());
-        // Pausing empties the queue, and nothing read while paused enters.
-        gate.set(true);
-        assert!(queue.lock().unwrap().is_empty());
-        let epoch = SampleQueue::epoch(&queue);
-        queue.lock().unwrap().push_from(epoch, &[0.777; 800]);
-        assert!(queue.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_block_read_just_before_a_resume_is_held_back_while_it_settles() {
-        let gate = PauseGate::new();
-        let queue = Arc::new(Mutex::new(SampleQueue::new(1 << 16)));
-        gate.attach(&queue);
-        gate.set(true);
-        gate.set(false);
-        let epoch = SampleQueue::epoch(&queue);
-        queue.lock().unwrap().push_from(epoch, &[0.777; 800]);
-        assert!(queue.lock().unwrap().is_empty());
-    }
     #[test]
     fn queue_evicts_oldest_and_drains_in_order() {
         let mut queue = SampleQueue::new(4);

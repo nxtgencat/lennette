@@ -387,14 +387,7 @@ impl ListenSession {
             return;
         }
         self.paused = on;
-        // Whatever the devices captured up to now is paused audio (on resume) or the last few
-        // milliseconds before the pause: either way it never reaches the engine.
-        if let Some(mic) = &self.mic {
-            let _ = mic.take(usize::MAX);
-        }
-        if let Some(sys) = &self.sys {
-            let _ = sys.take(usize::MAX);
-        }
+        // The device queues are the pause gate's: it empties them when capture stops and starts.
         if on {
             self.pending_audio = None;
             self.assembler.mic_queue.clear();
@@ -403,11 +396,25 @@ impl ListenSession {
                 gate.reset();
             }
         } else {
-            // Re-anchor so the pause is not filled with a burst of silence frames.
-            self.emitted_samples = Self::due_samples(now.duration_since(self.started_at));
-            self.last_mic_delivery = now;
-            self.last_sys_delivery = now;
+            self.reanchor_at(now);
         }
+    }
+
+    /// Whether this session holds back audio for a pause.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// After a pause this session never saw: keep what was captured since the resume, only
+    /// re-anchor the clock so the gap is not filled with a burst of silence frames.
+    pub fn reanchor(&mut self) {
+        self.reanchor_at(Instant::now());
+    }
+
+    fn reanchor_at(&mut self, now: Instant) {
+        self.emitted_samples = Self::due_samples(now.duration_since(self.started_at));
+        self.last_mic_delivery = now;
+        self.last_sys_delivery = now;
     }
 
     fn due_samples(elapsed: Duration) -> usize {
@@ -736,31 +743,6 @@ mod tests {
         assert!(after.len() <= 2 * FRAME * 2, "{} samples", after.len());
         assert!(!after.is_empty());
         let _ = before;
-    }
-
-    #[test]
-    fn audio_queued_in_the_device_just_before_resume_is_dropped() {
-        const PAUSED: f32 = 0.777;
-        let mut session = idle_session(true);
-        session.mic = Some(Microphone::running_for_test());
-        session.set_paused(true);
-        // Captured during the pause, still in the device queue when resume comes.
-        session
-            .mic
-            .as_ref()
-            .unwrap()
-            .queue_for_test(&[PAUSED; 2 * FRAME]);
-        session.set_paused(false);
-        let mut events = session.pump();
-        let later = session.started_at.elapsed() + Duration::from_millis(200);
-        events.extend(session.feed(session.started_at + later, &vec![0.2; 2 * FRAME], &[]));
-        events.extend(session.flush_audio());
-        let audio = audio(&events);
-        assert!(
-            !audio.contains(&PAUSED),
-            "paused device audio leaked after resume"
-        );
-        assert!(audio.contains(&0.2));
     }
 
     #[test]

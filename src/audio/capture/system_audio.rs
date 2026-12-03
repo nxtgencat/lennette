@@ -59,6 +59,11 @@ pub struct SystemAudio {
     moved: Arc<Mutex<Option<String>>>,
     /// Set on every recorder swap, so the session can realign the system channel.
     swapped: Arc<AtomicBool>,
+    /// The recorder program and the device it records now (the follower updates it).
+    program: String,
+    device: Arc<Mutex<String>>,
+    /// Stopped by a recording's pause: not a failure, and the follower must not respawn it.
+    paused: Arc<AtomicBool>,
 }
 
 fn spawn_recorder(
@@ -104,7 +109,6 @@ fn spawn_recorder(
         loop {
             // Checked before the read: a block read while muted overlaps the old recorder's audio.
             let was_live = feeding.load(Ordering::Acquire);
-            let epoch = SampleQueue::epoch(&queue);
             match input.read(&mut frame) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
@@ -114,7 +118,7 @@ fn spawn_recorder(
                         continue;
                     }
                     if let Ok(mut queue) = queue.lock() {
-                        queue.push_from(epoch, &decoded);
+                        queue.push_live(&decoded);
                     }
                 }
             }
@@ -203,6 +207,8 @@ impl SystemAudio {
         let mut audio = Self::launch(program, &device, &name)?;
         let stop = Arc::new(AtomicBool::new(false));
         let recorder = Arc::clone(&audio.recorder);
+        let paused = Arc::clone(&audio.paused);
+        let recorded = Arc::clone(&audio.device);
         let samples = Arc::clone(&audio.samples);
         let moved = Arc::clone(&audio.moved);
         let swapped = Arc::clone(&audio.swapped);
@@ -218,6 +224,9 @@ impl SystemAudio {
                     if thread_stop.load(Ordering::Relaxed) {
                         break 'watch;
                     }
+                }
+                if paused.load(Ordering::SeqCst) {
+                    continue; // stopped on purpose; resume starts the next recorder
                 }
                 let alive = recorder.lock().is_ok_and(|mut recorder| {
                     recorder
@@ -247,6 +256,17 @@ impl SystemAudio {
                             let mut recorder = recorder
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if paused.load(Ordering::SeqCst) {
+                                // A pause came while this one started: it must not record.
+                                drop(recorder);
+                                let mut new = new;
+                                new.stop();
+                                continue;
+                            }
+                            *recorded
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                monitor_id(&target);
                             std::mem::replace(&mut *recorder, new)
                         };
                         let mut old = old;
@@ -294,6 +314,9 @@ impl SystemAudio {
             follow: None,
             moved: Arc::new(Mutex::new(None)),
             swapped: Arc::new(AtomicBool::new(false)),
+            program: program.to_owned(),
+            device: Arc::new(Mutex::new(device.to_owned())),
+            paused: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -302,9 +325,41 @@ impl SystemAudio {
         &self.source
     }
 
-    /// Gate this recorder's queue (kept across recorder swaps) with a recording's pause.
+    /// Let a recording's pause stop this recorder (the process and its pipe) and start a fresh one.
     pub fn attach_pause(&self, gate: &Arc<super::microphone::PauseGate>) {
-        gate.attach(&self.samples);
+        let (recorder, queue, device, paused) = (
+            Arc::downgrade(&self.recorder),
+            Arc::downgrade(&self.samples),
+            Arc::clone(&self.device),
+            Arc::clone(&self.paused),
+        );
+        let program = self.program.clone();
+        gate.attach(
+            &self.samples,
+            Box::new(move |on| {
+                let (Some(recorder), Some(queue)) = (recorder.upgrade(), queue.upgrade()) else {
+                    return Ok(()); // the recorder is gone
+                };
+                let mut current = recorder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if on {
+                    paused.store(true, Ordering::SeqCst);
+                    current.stop();
+                    return Ok(());
+                }
+                let device = device
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let fresh = spawn_recorder(&program, &device, queue, true)
+                    .map_err(|e| format!("Could not reopen the speaker recording: {e}"))?;
+                let mut old = std::mem::replace(&mut *current, fresh);
+                old.stop();
+                paused.store(false, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
     }
 
     /// Remove up to `limit` oldest samples.
@@ -314,6 +369,9 @@ impl SystemAudio {
 
     /// Whether the recorder process is still alive.
     pub fn is_running(&self) -> bool {
+        if self.paused.load(Ordering::SeqCst) {
+            return true; // stopped by a pause, not failed
+        }
         if let Some(follow) = &self.follow {
             return follow
                 .thread
@@ -386,14 +444,10 @@ impl SystemAudio {
             follow: None,
             moved: Arc::new(Mutex::new(None)),
             swapped: Arc::new(AtomicBool::new(false)),
+            program: "true".to_owned(),
+            device: Arc::new(Mutex::new(String::new())),
+            paused: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    /// Queue samples as if the recorder had just delivered them, bypassing any pause gate.
-    pub(crate) fn queue_for_test(&self, samples: &[f32]) {
-        let mut queue = self.samples.lock().unwrap();
-        queue.grow_for_test();
-        queue.push(samples);
     }
 
     /// The queue a producer pushes into, for tests that act as the producer.
@@ -534,6 +588,62 @@ mod tests {
                 probe_sink.lock().unwrap().clone()
             })
         })
+    }
+
+    /// A recorder that writes 0.75 on its first run and 0.25 on every later run, through its
+    /// own pipe and the reader's buffer.
+    fn fake_parec_streaming(name: &str) -> PathBuf {
+        let stem = format!(
+            "fake-parec-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let script = std::env::temp_dir().join(&stem);
+        let count = std::env::temp_dir().join(format!("{stem}-runs"));
+        let block = "$v".repeat(64);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nn=$(cat '{c}' 2>/dev/null || echo 0)\necho $((n + 1)) > '{c}'\nif [ \"$n\" = 0 ]; then v='\\000\\000\\100\\077'; else v='\\000\\000\\200\\076'; fi\nwhile :; do printf \"{block}\"; sleep 0.01; done\n",
+                c = count.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        script
+    }
+
+    #[test]
+    fn a_pause_stops_the_recorder_and_resume_records_afresh() {
+        let script = fake_parec_streaming("pause");
+        let audio = retry_busy(|| SystemAudio::launch(script.to_str().unwrap(), "dev", "dev"));
+        let gate = super::super::microphone::PauseGate::new();
+        audio.attach_pause(&gate);
+        wait_until(|| audio.has_samples());
+        assert!(audio.take(usize::MAX).contains(&0.75));
+        gate.set(true).unwrap();
+        assert!(audio.is_running(), "a paused recorder is not a failure");
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            audio.take(usize::MAX).is_empty(),
+            "audio arrived while paused"
+        );
+        gate.set(false).unwrap();
+        wait_until(|| audio.has_samples());
+        thread::sleep(Duration::from_millis(100));
+        let resumed = audio.take(usize::MAX);
+        // Whatever the first recorder had in its pipe or the reader's buffer is gone with it.
+        assert!(
+            !resumed.contains(&0.75),
+            "audio from before the pause survived the resume"
+        );
+        assert!(resumed.contains(&0.25));
+        drop(audio);
+        let _ = std::fs::remove_file(script);
     }
 
     #[test]
