@@ -439,3 +439,9 @@ known intermittent failure; rerun once.
 - codex r1 F4 The offer and notes.get ignore rolling, regenerate and reopening guards => fixed (plan: `discard_allowed` reuses `check_meeting_delete` for the event, `notes.get` and `session.discard`; tests for overlapping jobs and a reopening recording)
 - codex r1 F5 Title lookup and selection fail for meetings outside session.list's newest 40 => fixed (plan: title fallback text, selection by id with `showMeeting(id)`; harness case with the meeting absent from the list)
 - codex r1 F6 The measurement may name the wrong capture sink; the follow-up options must be in the plan => fixed (plan: step 7 records the configured, default and opened sink and the stream count; the three options are listed in the approved decisions)
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 [blocker] Confirming the export dialog after needs_confirmation sent plain session.delete, which could delete a newly linked candidate's data or a meeting that gained a signal => fixed (0e4939e)
+- codex-diff r1 F2 [blocker] A failed final signal write left signal=0 with ended_at set, protected only in memory until a restart => fixed (0e4939e)
+- codex-diff r1 F3 The calendar tick marked whichever recording existed when its fetch returned => fixed (0e4939e)
+- codex-diff r1 F4 Event::current's ten-minute lookahead counted an upcoming event as a signal => fixed (0e4939e)
+- codex-diff r1 F5 A late discard refusal re-fetched notes for a meeting no longer selected, stalling the selected one => fixed (0e4939e)
