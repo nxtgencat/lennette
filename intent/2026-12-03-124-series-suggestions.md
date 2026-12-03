@@ -77,18 +77,16 @@ uses them:
 
 ## Open questions
 
-1. **Suggest or auto-join?** Once the user has accepted a series for a
-   recurring event, should later occurrences:
-   - join automatically, shown in the UI and reversible; or
-   - ask every time?
-2. **Signals.**
-   - Calendar recurrence only: strong, but no help without `gog` or for
-     ad-hoc repeats.
-   - Or also title plus a similar time slot when there is no calendar.
-3. **Backfill.** On creating a series, offer to add the earlier meetings
-   that match: all of them, the last few, or none?
-4. **Where the suggestion appears.** At meeting start in the overlay, in
-   the "notes ready" moment, or in the Library on a past meeting?
-5. **Modes.** Team meetings only (where carry-over runs), or any
-   non-interview meeting ("last time" would then show a general meeting's
-   previous recap)?
+Decided by the owner on 2026-12-03 (the recommended options):
+
+1. **Auto-join after accepting:** once the user accepts a series for a
+   recurring calendar event, later occurrences join it automatically,
+   shown in the UI and reversible.
+2. **Signal:** calendar recurrence only (`recurringEventId`) for now.
+   Title and time slot are not used, because a wrong match feeds another
+   meeting's items into the prompts.
+3. **Backfill:** when a series is created, offer to add the earlier
+   meetings with the same recurrence id.
+4. **Where:** on the meeting in the Library and at the "notes ready"
+   moment, not at meeting start.
+5. **Modes:** team meetings only. Interviews are never grouped.
