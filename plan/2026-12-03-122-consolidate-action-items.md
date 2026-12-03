@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 122
 spec: spec/2026-12-03-122-consolidate-action-items.md
 coders:
