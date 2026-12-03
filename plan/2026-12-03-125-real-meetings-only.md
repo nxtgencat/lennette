@@ -411,6 +411,9 @@ known intermittent failure; rerun once.
   - Calendar lookups (the 5-minute tick and the shell's `calendar.refresh`) are tagged with the meeting recording when they began (`Inner.lookups`). One that settles applies only to that meeting: 1 when any returned linked event (`calendar::spans`, not the display pick) overlaps that recording's interval through its finish or now. The last one to settle writes the 0 the finish deferred (`meetings::settle_signal_zero`, only while the row is NULL and the meeting ended) and sends `meeting.discardable` if a discard would succeed. A failed write or a daemon exit leaves NULL.
   - Removed: `signal_ticks` and `Recording.upcoming`; `discard_rule` is the stored rule alone.
   - `calendar_refresh` no longer writes `calendar.json` under `cfg(test)`, so tests never touch the user's runtime directory.
+- Diff review r3: the daemon keeps every linked event's span from the latest successful calendar fetch (`Inner.calendar_spans`: idle refresh, `calendar.refresh` or tick), not only the displayed pick. At start an event on at that moment counts, and at finish one that overlapped the recording counts, so an event that starts after a lookup returned, or one hidden behind the next event in the display pick, is not missed. The spans are cleared when the calendar is disabled.
+- Diff review r3: at start, any present `call == "call"` reading counts for the signal, even without a usable `since`; ownership (`for_call`), which drives the automatic stop, keeps its stricter check.
+- Steps 2 and 3 (and the review fixes) also edit `src/daemon/calendar.rs` (`calendar::spans`), which the approved `files:` list does not name.
 
 ## Evidence
 
@@ -446,6 +449,11 @@ known intermittent failure; rerun once.
 - 7: docs/eval/2026-12-voice-assistant-capture.md
 - 7: `pw-dump` sampled 60 s while the assistant spoke → one `Stream/Output/Audio` node (`Nixi`, `WebKitWebProcess`) linked to the default sink, which is the captured sink (`output_device` unset)
 - 7: follow-up issue #141 opened
+- review r3 fixes: `devenv shell -- cargo test --lib -- signal discard lookup event_ call_reading_without` → ok, 26 passed (an event starting after the lookup returned counts at finish; an idle refresh whose display pick is the next event still counts the one on now; a call reading without `since` counts while `for_call` stays false)
+- review r3 fixes: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 644 lib tests passed, no failures in any binary; clippy `-D warnings` and `cargo fmt --check` clean; `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0; `nix develop .#shell -c bash shell/tests/smoke.sh` → exit 0, `smoke ok`
+- review r3 F1 red: `devenv shell -- cargo test --lib an_event_that_starts_after_the_lookup` without keeping the tick's spans → FAILED, `left: Some(0)`
+- review r3 F2 red: `devenv shell -- cargo test --lib an_idle_refresh_keeps` without keeping the refresh's spans → FAILED, `left: None` (no signal at start)
+- review r3 F3 red: `devenv shell -- cargo test --lib a_call_reading_without_a_start` without the call reading at start → FAILED, `left: None`
 
 ## Review triage
 

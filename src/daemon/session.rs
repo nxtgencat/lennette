@@ -486,6 +486,9 @@ struct Inner {
     finishing_meeting: Option<String>,
     /// Calendar lookups in flight, by the meeting that was recording when each began.
     lookups: BTreeMap<String, Lookup>,
+    /// Every linked event from the latest successful calendar fetch (not only the displayed one):
+    /// at start and at finish, one that overlaps the recording is a signal.
+    calendar_spans: Vec<(i64, i64)>,
     deleting_meeting: Option<String>,
     /// Keep only the latest confirmation and its pinned filesystem handles.
     delete_preview: Option<DeletePreview>,
@@ -1590,6 +1593,7 @@ impl Daemon {
                 loading: false,
                 finishing_meeting: None,
                 lookups: BTreeMap::new(),
+                calendar_spans: Vec::new(),
                 deleting_meeting: None,
                 delete_preview: None,
                 artifacts: BTreeMap::new(),
@@ -1742,10 +1746,15 @@ impl Daemon {
             .filter(|_| !cfg!(test));
         let mut event = if enabled {
             let out = super::calendar::fetch(&self.gog_program, now).await;
-            if let Some(lookup) = lookup {
-                let spans = out.as_deref().map(super::calendar::spans);
-                self.settle_lookup(&mut self.inner.lock(), lookup, &spans.unwrap_or_default());
+            let spans = out.as_deref().map(super::calendar::spans);
+            let mut g = self.inner.lock();
+            if let Some(spans) = &spans {
+                g.calendar_spans.clone_from(spans);
             }
+            if let Some(lookup) = lookup {
+                self.settle_lookup(&mut g, lookup, &spans.unwrap_or_default());
+            }
+            drop(g);
             match out {
                 Some(out) => super::calendar::pick(&out, now),
                 None => {
@@ -1783,6 +1792,9 @@ impl Daemon {
             }
         }
         let mut g = self.inner.lock();
+        if !enabled {
+            g.calendar_spans.clear();
+        }
         if g.calendar != event {
             tracing::info!(event = event.is_some(), "calendar event changed");
             g.calendar = event;
@@ -2087,9 +2099,12 @@ impl Daemon {
         };
         let spans = super::calendar::fetch(&self.gog_program, now_ms())
             .await
-            .map(|out| super::calendar::spans(&out))
-            .unwrap_or_default();
-        self.settle_lookup(&mut self.inner.lock(), lookup, &spans);
+            .map(|out| super::calendar::spans(&out));
+        let mut g = self.inner.lock();
+        if let Some(spans) = &spans {
+            g.calendar_spans.clone_from(spans);
+        }
+        self.settle_lookup(&mut g, lookup, &spans.unwrap_or_default());
     }
 
     /// A lookup on behalf of the meeting recording now (and still without a signal).
@@ -4266,9 +4281,15 @@ impl Daemon {
                 call_identity: for_call.then(|| g.call.call_identity.clone()).flatten(),
                 kept: false,
                 handled_since: (for_call && g.call.schema >= 2).then_some(g.call.since),
+                // Any call reading counts here, even without a usable `since`; ownership (for_call)
+                // stays strict because it drives the automatic stop.
                 signal: for_call
+                    || g.call.call == "call"
                     || (g.settings.calendar_enabled
-                        && g.calendar.as_ref().is_some_and(|e| on_at(e, since_ms))),
+                        && (g.calendar.as_ref().is_some_and(|e| on_at(e, since_ms))
+                            || g.calendar_spans
+                                .iter()
+                                .any(|&(start, end)| start <= since_ms && end > since_ms))),
                 pre: None,
             });
             g.sound = SoundClock::default();
@@ -4790,10 +4811,13 @@ impl Daemon {
             let now = now_ms();
             let pending = g.lookups.contains_key(meeting);
             let (signal, deferred) = g.recording.as_ref().map_or((None, false), |r| {
+                let overlaps = |(start, end): (i64, i64)| start < now && end > r.since_ms;
+                // Both are empty unless the calendar is enabled.
                 let held = g
                     .calendar
                     .as_ref()
-                    .is_some_and(|e| e.start < now && e.end > r.since_ms);
+                    .is_some_and(|e| overlaps((e.start, e.end)))
+                    || g.calendar_spans.iter().copied().any(overlaps);
                 if r.signal || held || r.pre == Some(1) {
                     (Some(1), false)
                 } else if r.pre == Some(0) {
@@ -15743,6 +15767,46 @@ cat "$0.json"
         assert_eq!(stored_signal(&d, &a), Some(1));
         assert_eq!(stored_signal(&d, &b), None);
         assert!(!d.inner.lock().recording.as_ref().unwrap().signal);
+    }
+
+    #[tokio::test]
+    async fn an_event_that_starts_after_the_lookup_returned_counts_at_finish() {
+        let (d, gog) = gated_calendar().await;
+        let a = start_meeting(&d, json!({})).await;
+        // The tick returns before the event starts; the meeting stops after it has.
+        write_events(&d, &gog, &[(0.3, 1800.0)]);
+        release(&gog);
+        d.calendar_signal_tick().await;
+        assert_eq!(stored_signal(&d, &a), None);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        finish_and_settle(&d, &a).await;
+        assert_eq!(stored_signal(&d, &a), Some(1));
+    }
+
+    #[tokio::test]
+    async fn an_idle_refresh_keeps_the_event_on_now_when_it_shows_the_next_one() {
+        let (d, gog) = gated_calendar().await;
+        write_events(&d, &gog, &[(-1800.0, 60.0), (300.0, 2100.0)]);
+        release(&gog);
+        d.calendar_refresh(true).await;
+        // The display pick is the next event; the one on now still counts for a short recording.
+        assert!(d.inner.lock().calendar.as_ref().unwrap().start > now_ms());
+        let a = start_meeting(&d, json!({})).await;
+        assert_eq!(stored_signal(&d, &a), Some(1));
+        finish_and_settle(&d, &a).await;
+        assert_eq!(stored_signal(&d, &a), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_call_reading_without_a_start_time_still_counts() {
+        let d = daemon();
+        d.on_call_reading(call_reading(2, "call", 0.0, "native"));
+        let a = start_meeting(&d, json!({})).await;
+        // Not owned, so it never auto-stops; but it is a call, so never discardable.
+        assert!(!d.inner.lock().recording.as_ref().unwrap().for_call);
+        assert_eq!(stored_signal(&d, &a), Some(1));
+        finish_and_settle(&d, &a).await;
+        assert_eq!(stored_signal(&d, &a), Some(1));
     }
 
     #[tokio::test]
