@@ -93,27 +93,67 @@ fn moment(v: &Value) -> Option<i64> {
     parse_time(v.as_str().or_else(|| v["dateTime"].as_str())?)
 }
 
+/// Whether an event carries a call link; only such events name a meeting.
+fn linked(e: &Value) -> bool {
+    let text = [
+        &e["hangoutLink"],
+        &e["location"],
+        &e["description"],
+        &e["conferenceData"],
+    ]
+    .map(|v| v.to_string())
+    .join(" ");
+    LINKS.iter().any(|l| text.contains(l))
+}
+
+/// Start time and recurrence of each linked event, the same events `pick` considers.
+pub fn starts(json: &str) -> Vec<(i64, String)> {
+    let root: Value = serde_json::from_str(json).unwrap_or_default();
+    events(&root)
+        .iter()
+        .filter(|e| linked(e))
+        .filter_map(|e| {
+            Some((
+                moment(&e["start"])?,
+                e["recurringEventId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ))
+        })
+        .collect()
+}
+
+fn events(root: &Value) -> &[Value] {
+    root.as_array()
+        .or_else(|| root["events"].as_array())
+        .or_else(|| root["items"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+pub fn infer(starts: &[(i64, String)], started_at_ms: i64) -> Option<String> {
+    let mut matches = starts
+        .iter()
+        .filter(|(t, _)| t.abs_diff(started_at_ms) <= WINDOW_MS as u64);
+    let (_, id) = matches.next()?;
+    (!id.is_empty() && matches.next().is_none()).then(|| id.clone())
+}
+
+pub fn meeting_start(time: &str) -> Option<i64> {
+    parse_time(&time.replace(' ', "T"))
+}
+
 /// The timed event with a conference link that is on now, else the next one starting within the
 /// window. Back to back, the next one wins once the current one ends within 2 minutes.
 /// All-day events never count.
 pub fn pick(json: &str, now: i64) -> Option<Event> {
     let root: Value = serde_json::from_str(json).ok()?;
-    let list = root
-        .as_array()
-        .or_else(|| root["events"].as_array())
-        .or_else(|| root["items"].as_array())?;
-    let all: Vec<Event> = list
+    let all: Vec<Event> = events(&root)
         .iter()
         .filter_map(|e| {
             let (start, end) = (moment(&e["start"])?, moment(&e["end"])?);
-            let text = [
-                &e["hangoutLink"],
-                &e["location"],
-                &e["description"],
-                &e["conferenceData"],
-            ]
-            .map(|v| v.to_string())
-            .join(" ");
+            let is_linked = linked(e);
             let title = e["summary"].as_str()?.trim();
             let e = Event {
                 title: title.chars().take(120).collect(),
@@ -131,8 +171,7 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
                     .to_string(),
                 ..Default::default()
             };
-            (LINKS.iter().any(|l| text.contains(l)) && !title.is_empty() && e.current(now))
-                .then_some(e)
+            (is_linked && !title.is_empty() && e.current(now)).then_some(e)
         })
         .collect();
     let next = all.iter().filter(|e| e.start > now).min_by_key(|e| e.start);
@@ -156,20 +195,30 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
 
 /// `gog calendar events` stdout for now ± 10 minutes, or None when `gog` is missing, logged out or slow.
 pub async fn fetch(program: &str, now: i64) -> Option<String> {
+    fetch_events(program, now - WINDOW_MS, now + WINDOW_MS, false).await
+}
+
+pub async fn fetch_range(program: &str, from_ms: i64, to_ms: i64) -> Option<String> {
+    fetch_events(program, from_ms, to_ms, true).await
+}
+
+async fn fetch_events(program: &str, from: i64, to: i64, all_pages: bool) -> Option<String> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(["--readonly", "--no-input", "calendar", "events", "--all"]);
+    if all_pages {
+        command.arg("--all-pages");
+    }
     let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::process::Command::new(program)
+        Duration::from_secs(if all_pages { 30 } else { 15 }),
+        command
             .args([
-                "--readonly",
-                "--no-input",
-                "calendar",
-                "events",
-                "--all",
                 "--json",
                 "--results-only",
+                "--from",
+                &format_time(from),
+                "--to",
+                &format_time(to),
             ])
-            .args(["--from", &format_time(now - WINDOW_MS)])
-            .args(["--to", &format_time(now + WINDOW_MS)])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -296,6 +345,33 @@ mod tests {
     use super::*;
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/gog-events.json");
+
+    #[test]
+    fn inference_counts_only_linked_events() {
+        // A recurring copy without a call link starts at the same time; only the linked one counts.
+        let json = json!([
+            {"start": {"dateTime": "2026-10-27T16:00:00+01:00"}, "recurringEventId": "rec-linked",
+             "hangoutLink": "https://meet.google.com/abc-defg-hij"},
+            {"start": {"dateTime": "2026-10-27T16:00:00+01:00"}, "recurringEventId": "rec-copy"}
+        ])
+        .to_string();
+        let at = parse_time("2026-10-27T16:03:00+01:00").unwrap();
+        assert_eq!(infer(&starts(&json), at).as_deref(), Some("rec-linked"));
+    }
+
+    #[test]
+    fn inference_requires_one_recurring_start_in_either_order() {
+        let r = (600_000, "orbit-r".to_string());
+        let single = (0, String::new());
+        assert_eq!(
+            infer(std::slice::from_ref(&r), 0).as_deref(),
+            Some("orbit-r")
+        );
+        assert_eq!(infer(std::slice::from_ref(&r), -1), None);
+        assert_eq!(infer(std::slice::from_ref(&single), 0), None);
+        assert_eq!(infer(&[single.clone(), r.clone()], 0), None);
+        assert_eq!(infer(&[r, single], 0), None);
+    }
 
     #[test]
     fn times_round_trip() {

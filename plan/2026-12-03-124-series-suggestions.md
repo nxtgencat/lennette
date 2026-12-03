@@ -324,6 +324,9 @@ nix develop .#shell -c shell/tests/ci.sh
 - Step 2: there is no `g.series_chosen` flag. `g.series` is set only by `session.new` (the composer) or by restore, and a restore makes the `new: true` reset clear it. So `g.series.is_none()` already means nothing was chosen. Auto-join checks that alone.
 - Step 2: a recurrence is stored only for a meeting that is eligible at start (team mode, no candidate). Other meetings never need one.
 - Step 2: `Event` derives `Default`, so test literals use `..Default::default()`.
+- Step 3 (manager fix in review): `calendar::starts` counts only events with a call link, the same filter `pick` uses. On the owner's calendar, every standup has two recurring events at 10:00 (one without a link), so "exactly one event" over all events would never match. With linked events only, each standup has exactly one. Test `inference_counts_only_linked_events`.
+- Step 3 (manager fix in review): a failed `gog` range lookup is not cached, so the next request retries instead of disabling inference until a restart.
+- Step 3: `added` counts the target meeting plus backfilled ones. Inference honours `calendar_enabled`. The gog program is a daemon field (`gog_program`) so tests can use a fake executable.
 
 ## Evidence
 
@@ -333,6 +336,9 @@ nix develop .#shell -c shell/tests/ci.sh
 - 2 red: `devenv shell -- cargo test --lib a_recurring_event_joins` (kept series not restored on a `new: true` call start) → FAILED: the detected call joined the accepted series instead of the composer's
 - 2: `devenv shell -- cargo test --lib calendar` → 12 passed; `cargo test --lib session::` → 229 passed
 - 2: `devenv shell -- cargo clippy --all-targets -- -D warnings` → clean; `cargo fmt --check` → clean
+- 3 red: `devenv shell -- cargo test --lib series_commands` (series recurrence check disabled) → FAILED: series_commands_accept_rechecks_and_moves_items
+- 3: `devenv shell -- cargo test` → lib 622 passed, all integration targets passed (one earlier run hit the known intermittent `cli::tests::database_daemon_lock_is_exclusive_until_released`; the rerun passed)
+- 3: `devenv shell -- cargo clippy --all-targets -- -D warnings` → clean; `cargo fmt --check` → clean
 
 ## Review triage
 
