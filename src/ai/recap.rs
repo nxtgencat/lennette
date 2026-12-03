@@ -59,7 +59,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    /// Public for examples/glossary_eval.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Action => "action",
             Self::Decision => "decision",
@@ -170,7 +171,8 @@ pub(crate) fn mentions(spoken: &str, needle: &str) -> bool {
 /// A spoken owner or due date, kept only when the slice's words contain it. The user's own
 /// line ("me") may name its speaker as "I", "me" or "you": that owner is "You". The room
 /// label is never an owner.
-fn grounded(value: &Option<String>, spoken: &str, from_me: bool) -> Option<String> {
+/// Public for examples/glossary_eval.
+pub fn grounded(value: &Option<String>, spoken: &str, from_me: bool) -> Option<String> {
     let v = clean(value)?;
     let lower = v.to_lowercase();
     if from_me && matches!(lower.as_str(), "you" | "me" | "i") {
@@ -619,7 +621,8 @@ pub async fn summarise_slice(
     ask(&NotesProvider::unchecked(config), system, user).await
 }
 
-fn team_prompts(
+/// Public for examples/glossary_eval.
+pub fn team_prompts(
     lines: &[LineRecord],
     open: &str,
     language: &str,
@@ -699,14 +702,16 @@ fn unzip(rows: Vec<(i64, LineRecord)>) -> (Vec<i64>, Vec<LineRecord>) {
 }
 
 /// Lines in spoken order for a prompt.
-fn spoken(lines: &[LineRecord]) -> Vec<LineRecord> {
+/// Public for examples/glossary_eval.
+pub fn spoken(lines: &[LineRecord]) -> Vec<LineRecord> {
     let mut lines = lines.to_vec();
     lines.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
     lines
 }
 
 /// How many leading lines form the next slice: up to `CHUNK_CHARS`, at least one.
-fn slice_len(lines: &[LineRecord]) -> usize {
+/// Public for examples/glossary_eval.
+pub fn slice_len(lines: &[LineRecord]) -> usize {
     let mut chars = 0;
     for (i, l) in lines.iter().enumerate() {
         chars += l.text.chars().count() + 12;
