@@ -272,6 +272,7 @@ CREATE TABLE IF NOT EXISTS meeting_items (
 , origin_item TEXT
 , draft INTEGER NOT NULL DEFAULT 1
 , created_at TEXT NOT NULL DEFAULT (datetime('now'))
+, minor INTEGER NOT NULL DEFAULT 0
 , PRIMARY KEY (id)
 , FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
 );

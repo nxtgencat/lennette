@@ -20,6 +20,8 @@ pub struct Item {
     pub due: Option<String>,
     /// "open", "done" or "dropped"; dropped items are left out.
     pub status: String,
+    /// Mentioned-only actions; listed under "Mentioned" after the others.
+    pub minor: bool,
 }
 
 pub struct Line {
@@ -165,6 +167,20 @@ fn shot_names(shots: &[Shot]) -> Vec<String> {
         .collect()
 }
 
+fn item_line(i: &Item) -> String {
+    let mut o = format!("- {}", i.text);
+    if let Some(w) = &i.owner {
+        o += &format!(" (owner: {w})");
+    }
+    if let Some(d) = &i.due {
+        o += &format!(" (due: {d})");
+    }
+    if i.status == "done" {
+        o += " (done)";
+    }
+    o + "\n"
+}
+
 fn render_with_files(e: &Export, names: &[String], documents: &[String]) -> String {
     let mut o = format!(
         "---\ntitle: {}\ndate: {}\nstart: {}\nend: {}\nduration: {}\nmode: {}\n",
@@ -206,18 +222,19 @@ fn render_with_files(e: &Export, names: &[String], documents: &[String]) -> Stri
             continue;
         }
         o += &format!("\n## {head}\n\n");
-        for i in items {
-            o += &format!("- {}", i.text);
-            if let Some(w) = &i.owner {
-                o += &format!(" (owner: {w})");
+        let (main, minor): (Vec<_>, Vec<_>) = if kind == "action" {
+            items.into_iter().partition(|i| !i.minor)
+        } else {
+            (items, Vec::new())
+        };
+        for i in main {
+            o += &item_line(i);
+        }
+        if !minor.is_empty() {
+            o += "\n**Mentioned**\n\n";
+            for i in minor {
+                o += &item_line(i);
             }
-            if let Some(d) = &i.due {
-                o += &format!(" (due: {d})");
-            }
-            if i.status == "done" {
-                o += " (done)";
-            }
-            o += "\n";
         }
     }
     if !e.shots.is_empty() {
@@ -1778,6 +1795,7 @@ mod tests {
                     owner: Some("Bo".into()),
                     due: Some("Friday".into()),
                     status: "done".into(),
+                    minor: false,
                 },
                 Item {
                     kind: "decision".into(),
@@ -1785,6 +1803,7 @@ mod tests {
                     owner: None,
                     due: None,
                     status: "open".into(),
+                    minor: false,
                 },
                 Item {
                     kind: "decision".into(),
@@ -1792,6 +1811,7 @@ mod tests {
                     owner: None,
                     due: None,
                     status: "dropped".into(),
+                    minor: false,
                 },
             ],
             lines: vec![Line {
@@ -2271,6 +2291,40 @@ mod tests {
         assert!(s.contains("- [cv.pdf](documents/cv.pdf)"));
         assert!(s.contains("[01:02:05] Ada: Hello\n"));
         assert!(!s.contains("![["));
+    }
+
+    #[test]
+    fn minor_actions_follow_a_mentioned_line() {
+        let mut e = fixture("Sync");
+        e.items.push(Item {
+            kind: "action".into(),
+            text: "Book room".into(),
+            owner: None,
+            due: None,
+            status: "open".into(),
+            minor: true,
+        });
+        // Non-minor action listed after a minor one in input order: it must still come first.
+        e.items.insert(
+            0,
+            Item {
+                kind: "action".into(),
+                text: "Ship".into(),
+                owner: Some("Cy".into()),
+                due: None,
+                status: "open".into(),
+                minor: false,
+            },
+        );
+        let s = render(&e);
+        let mentioned = s.find("\n**Mentioned**\n\n- Book room").expect("mentioned");
+        let ship = s.find("- Ship (owner: Cy)").expect("ship");
+        let send = s.find("- Send CV").expect("send");
+        assert!(ship < send && send < mentioned);
+        assert!(s.contains("## Action items\n\n- Ship (owner: Cy)\n- Send CV"));
+        assert!(!s.contains("- Book room (") && s.contains("Decisions\n\n- Go\n"));
+        assert_eq!(s.matches("**Mentioned**").count(), 1);
+        assert!(!render(&fixture("Sync")).contains("**Mentioned**"));
     }
 
     #[test]

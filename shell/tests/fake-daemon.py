@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stand-in for the nixarchy-meetingai daemon (stdlib only).
 
-usage: fake-daemon.py SOCKET_PATH LOG_PATH [--auto] [--live] [--live-since=MS_AGO] [--k8s] [--team] [--interviewer] [--first-run] [--error] [--drop] [--stale] [--reask] [--call] [--providers] [--locked] [--export-ask] [--library] [--lines] [--scale=PERCENT] [--size=WxH]
+usage: fake-daemon.py SOCKET_PATH LOG_PATH [--auto] [--live] [--live-since=MS_AGO] [--k8s] [--team] [--team-minor] [--interviewer] [--first-run] [--error] [--drop] [--stale] [--reask] [--call] [--providers] [--locked] [--export-ask] [--library] [--lines] [--scale=PERCENT] [--size=WxH]
 
 --k8s is --live with one scene: Priya asks "Explain k8s and how it is working?", a real claude-sub haiku
 answer (fixtures/k8s-live-answer.md if present, else k8s-answer.md) streams in, then its real suggestions. --scale sets the text_scale setting.
@@ -41,7 +41,8 @@ import time
 sock_path, log_path = sys.argv[1], sys.argv[2]
 auto = "--auto" in sys.argv
 k8s = "--k8s" in sys.argv
-team = "--team" in sys.argv
+team_minor = "--team-minor" in sys.argv   # --team with every action minor: the Actions group holds only "Mentioned (n)"
+team = "--team" in sys.argv or team_minor
 iv = "--interviewer" in sys.argv
 dropped = [False]
 first_run = "--first-run" in sys.argv   # no provider, speech not ready: the Setup card
@@ -148,6 +149,7 @@ LINE_NOTES = {
 LINE_ITEMS = [
     {"id": "li-1", "meeting_id": "1", "series_id": None, "kind": "action", "text": "Pad the migration by two days", "owner": "Sam", "due": "Tuesday", "status": "open", "source_line": 2, "t0": 125.0, "line": "past-item", "origin_item": None, "origin_text": None, "draft": 0, "created_at": "2026-10-30 09:02:00"},
     {"id": "li-2", "meeting_id": "1", "series_id": None, "kind": "decision", "text": "Keep single-region first", "owner": None, "due": None, "status": "open", "source_line": None, "t0": 180.0, "line": None, "origin_item": None, "origin_text": None, "draft": 0, "created_at": "2026-10-30 09:03:00"},
+    {"id": "li-3", "meeting_id": "1", "series_id": None, "kind": "action", "text": "Look at the dashboard colours", "owner": None, "due": None, "status": "open", "source_line": None, "t0": None, "line": None, "origin_item": None, "origin_text": None, "draft": 0, "minor": True, "created_at": "2026-10-30 09:04:00"},
 ]
 LINE_SAVED_SOURCES = [
     {"kind": "line", "id": "past-chunk", "t0": 60.0, "t1": 64.0, "speaker": "Alex", "snippet": "Past chunk moment"},
@@ -399,7 +401,12 @@ if team:
         {"id": "i2", "meeting_id": "m2", "series_id": "s1", "kind": "decision", "text": "Ship next Tuesday if QA signs off", "owner": None, "due": None, "status": "open", "source_line": 2, "t0": 70.0, "origin_item": None, "draft": 1, "created_at": "2026-10-27 10:03:00"},
         {"id": "i3", "meeting_id": "m2", "series_id": "s1", "kind": "question", "text": "Who owns the lag alert?", "owner": None, "due": None, "status": "open", "source_line": 5, "t0": 190.5, "origin_item": None, "draft": 0, "created_at": "2026-10-27 10:04:00"},
         {"id": "i4", "meeting_id": "m2", "series_id": "s1", "kind": "action", "text": "Share the QA checklist", "owner": "Alex", "due": None, "status": "done", "source_line": 4, "t0": 160.0, "origin_item": None, "draft": 0, "created_at": "2026-10-27 10:05:00"},
+        {"id": "i5", "meeting_id": "m2", "series_id": "s1", "kind": "action", "text": "Check the status page sometime", "owner": None, "due": None, "status": "open", "source_line": 6, "t0": 200.0, "origin_item": None, "draft": 0, "minor": True, "created_at": "2026-10-27 10:06:00"},
     ]
+    if team_minor:
+        for i in ITEMS:
+            if i["kind"] == "action":
+                i["minor"] = True
     DATA["items.list"] = ITEMS
     DATA["last_time.get"] = {"meeting": "m1", "title": "Platform sync, 20 Oct", "started_at": "2026-10-20 10:00:00", "recap": "## Recap\nAgreed to **review the Kafka migration** this week.", "items": [{"id": "e1", "kind": "action", "text": "Write the migration runbook", "status": "open"}]}
 LOCK = threading.Lock()

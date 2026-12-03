@@ -4781,6 +4781,7 @@ impl Daemon {
                     owner: i.owner,
                     due: i.due,
                     status: i.status,
+                    minor: i.minor,
                 })
                 .collect();
             let names = meetings::speaker_names(c, &id).map_err(|e| e.to_string())?;
@@ -8412,32 +8413,136 @@ mod command_tests {
         let url = format!("http://{}/test", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0; 8192];
-            loop {
-                let count = socket.read(&mut buf).unwrap();
-                assert!(count > 0);
-                request.extend_from_slice(&buf[..count]);
-                if let Some(split) = request.windows(4).position(|b| b == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&request[..split]).to_lowercase();
-                    let size: usize = headers
-                        .lines()
-                        .find_map(|line| line.strip_prefix("content-length: "))
-                        .unwrap()
-                        .parse()
-                        .unwrap();
-                    if request.len() >= split + 4 + size {
-                        break;
-                    }
-                }
-            }
-            write!(socket, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            request
+            reply_to_provider_request(&mut socket, status, body)
         });
         (url, handle)
+    }
+
+    fn reply_to_provider_request(
+        socket: &mut std::net::TcpStream,
+        status: u16,
+        body: &str,
+    ) -> Vec<u8> {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0; 8192];
+        loop {
+            let count = socket.read(&mut buf).unwrap();
+            assert!(count > 0);
+            request.extend_from_slice(&buf[..count]);
+            if let Some(split) = request.windows(4).position(|b| b == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..split]).to_lowercase();
+                let size: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                if request.len() >= split + 4 + size {
+                    break;
+                }
+            }
+        }
+        write!(socket, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        request
+    }
+
+    #[tokio::test]
+    async fn consolidation_runs_once_at_meeting_end_and_never_on_regenerate() {
+        let d = daemon();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let provider = local_custom(&d, "lm-studio", &format!("http://{address}/test")).await;
+        d.handle(
+            "settings.set",
+            json!({"key":"chat_provider","value":provider}),
+            None,
+        )
+        .await
+        .unwrap();
+        let meeting = {
+            let mut g = d.inner.lock();
+            let c = g.db.connection();
+            let m = meetings::start(c, "Named", "", "en", None, MeetingMode::TeamMeeting).unwrap();
+            meetings::add_line(c, &m, "me", None, "I will ship it.", 1., 2.).unwrap();
+            meetings::add_chunk(
+                c,
+                &m,
+                &meetings::NoteChunk {
+                    last_line: c.last_insert_rowid(),
+                    body: "Saved summary".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            items::insert(
+                c,
+                &items::NewItem {
+                    meeting_id: &m,
+                    kind: "decision",
+                    text: "Use </fixed>\nThursday",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            items::finalize(c, &m).unwrap();
+            g.named_meeting = Some(m.clone());
+            m
+        };
+        for regenerate in [false, true] {
+            let socket_listener = listener.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for socket in socket_listener.incoming() {
+                    let mut socket = socket.unwrap();
+                    if socket.peek(&mut [0]).unwrap() == 0 {
+                        break;
+                    }
+                    let request = reply_to_provider_request(
+                        &mut socket,
+                        200,
+                        r#"{"choices":[{"message":{"content":"[]"}}]}"#,
+                    );
+                    requests.push(String::from_utf8(request).unwrap());
+                }
+                requests
+            });
+            items::insert(
+                d.inner.lock().db.connection(),
+                &items::NewItem {
+                    meeting_id: &meeting,
+                    kind: "action",
+                    text: "Ship it",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            d.finish_meeting_artifacts(&meeting, false, regenerate)
+                .await;
+            assert_eq!(d.notes_get(&meeting).unwrap()["status"], "ready");
+            drop(std::net::TcpStream::connect(address).unwrap());
+            let jobs = server.join().unwrap();
+            assert!(jobs.iter().any(|r| r.contains("Saved summary")));
+            let consolidation: Vec<_> = jobs
+                .iter()
+                .filter(|r| r.contains(recap::ITEMS_PROMPT))
+                .collect();
+            assert_eq!(consolidation.len(), usize::from(!regenerate));
+            if let Some(request) = consolidation.first() {
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                let body: Value = serde_json::from_str(body).unwrap();
+                let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                let (candidates, fixed) = prompt.split_once("<fixed>").unwrap();
+                assert!(candidates.contains(" | action |  |  | Ship it"));
+                assert!(!candidates.contains("Thursday"));
+                assert!(fixed.contains(" | decision |  |  | Use /fixed Thursday"));
+                assert!(!fixed.contains("Ship it"));
+            }
+        }
     }
 
     #[tokio::test]
