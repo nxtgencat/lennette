@@ -349,8 +349,19 @@ struct Recording {
     handled_since: Option<f64>,
     /// A call app or calendar event was seen at some point; it never goes back.
     signal: bool,
-    /// An event the calendar tick saw starting later; it counts at finish if it overlapped.
-    upcoming: Option<(i64, i64)>,
+    /// The stored signal before this recording (a new meeting counts as 0); see `finish_recording`.
+    pre: Option<i64>,
+}
+
+/// Calendar lookups for one meeting. While any is pending its row stays NULL (never discardable);
+/// the last to settle writes the 0 that `finish_recording` deferred, unless one found an overlap.
+#[derive(Default)]
+struct Lookup {
+    pending: u32,
+    /// When the meeting finished; `None` while it records.
+    ended: Option<i64>,
+    zero_allowed: bool,
+    found: bool,
 }
 
 struct Stopping {
@@ -473,8 +484,8 @@ struct Inner {
     meeting_id: Option<String>,
     /// The meeting whose final audio and voice labels are being drained.
     finishing_meeting: Option<String>,
-    /// Meetings with a calendar signal lookup in flight: not offered for discard until it settles.
-    signal_ticks: HashSet<String>,
+    /// Calendar lookups in flight, by the meeting that was recording when each began.
+    lookups: BTreeMap<String, Lookup>,
     deleting_meeting: Option<String>,
     /// Keep only the latest confirmation and its pinned filesystem handles.
     delete_preview: Option<DeletePreview>,
@@ -1578,7 +1589,7 @@ impl Daemon {
                 effective: (String::new(), String::new()),
                 loading: false,
                 finishing_meeting: None,
-                signal_ticks: HashSet::new(),
+                lookups: BTreeMap::new(),
                 deleting_meeting: None,
                 delete_preview: None,
                 artifacts: BTreeMap::new(),
@@ -1713,18 +1724,29 @@ impl Daemon {
     pub async fn calendar_refresh(self: &Arc<Self>, idle_only: bool) {
         let _serial = self.calendar_gate.lock().await;
         let now = now_ms();
-        let enabled = {
+        let (enabled, lookup) = {
             let mut g = self.inner.lock();
             g.settings = Settings::load(&g.db).unwrap_or_default();
             if idle_only && g.recording.is_some() {
                 return;
             }
-            g.settings.calendar_enabled
+            let enabled = g.settings.calendar_enabled;
+            (
+                enabled,
+                enabled.then(|| Self::begin_lookup(&mut g)).flatten(),
+            )
         };
-        let dir =
-            crate::cli::socket_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        // Tests never write into the user's runtime directory.
+        let dir = crate::cli::socket_path()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .filter(|_| !cfg!(test));
         let mut event = if enabled {
-            match super::calendar::fetch(&self.gog_program, now).await {
+            let out = super::calendar::fetch(&self.gog_program, now).await;
+            if let Some(lookup) = lookup {
+                let spans = out.as_deref().map(super::calendar::spans);
+                self.settle_lookup(&mut self.inner.lock(), lookup, &spans.unwrap_or_default());
+            }
+            match out {
                 Some(out) => super::calendar::pick(&out, now),
                 None => {
                     // no gog, or not logged in: keep quiet and keep the event, but never past its end
@@ -1761,9 +1783,6 @@ impl Daemon {
             }
         }
         let mut g = self.inner.lock();
-        if event.as_ref().is_some_and(|e| on_at(e, now)) {
-            self.mark_signal(&mut g);
-        }
         if g.calendar != event {
             tracing::info!(event = event.is_some(), "calendar event changed");
             g.calendar = event;
@@ -2055,37 +2074,61 @@ impl Daemon {
 
     /// The idle-only refresh skips recordings, so this notices an event that starts mid-meeting.
     /// It never replaces the held event: the title and attendees stay as at start.
-    /// The result applies to the meeting that was recording when the lookup began, never a later one.
     pub async fn calendar_signal_tick(self: &Arc<Self>) {
-        let now = now_ms();
-        let meeting = {
+        let lookup = {
             let mut g = self.inner.lock();
-            let Some(meeting) = g.meeting_id.clone().filter(|_| {
-                g.settings.calendar_enabled && g.recording.as_ref().is_some_and(|r| !r.signal)
-            }) else {
+            if !g.settings.calendar_enabled {
+                return;
+            }
+            let Some(lookup) = Self::begin_lookup(&mut g) else {
                 return;
             };
-            g.signal_ticks.insert(meeting.clone());
-            meeting
+            lookup
         };
-        let event = super::calendar::fetch(&self.gog_program, now)
+        let spans = super::calendar::fetch(&self.gog_program, now_ms())
             .await
-            .and_then(|out| super::calendar::pick(&out, now));
-        let mut g = self.inner.lock();
-        g.signal_ticks.remove(&meeting);
-        let Some(e) = event else {
+            .map(|out| super::calendar::spans(&out))
+            .unwrap_or_default();
+        self.settle_lookup(&mut self.inner.lock(), lookup, &spans);
+    }
+
+    /// A lookup on behalf of the meeting recording now (and still without a signal).
+    fn begin_lookup(g: &mut Inner) -> Option<(String, i64)> {
+        let since = g.recording.as_ref().filter(|r| !r.signal)?.since_ms;
+        let meeting = g.meeting_id.clone()?;
+        g.lookups.entry(meeting.clone()).or_default().pending += 1;
+        Some((meeting, since))
+    }
+
+    /// Apply a lookup to its own meeting only: 1 when any returned event overlapped that recording
+    /// (through its finish, or now); the last one to settle writes the 0 the finish deferred.
+    fn settle_lookup(&self, g: &mut Inner, (meeting, since): (String, i64), spans: &[(i64, i64)]) {
+        let Some(l) = g.lookups.get_mut(&meeting) else {
             return;
         };
-        let ours = g.meeting_id.as_deref() == Some(meeting.as_str());
-        if on_at(&e, now) {
-            // On while this meeting was recording: a real overlap, even if it has stopped since.
-            if ours {
-                self.mark_signal(&mut g);
+        l.pending -= 1;
+        let end = l.ended.unwrap_or_else(now_ms);
+        let overlap = spans
+            .iter()
+            .any(|&(start, stop)| start < end && stop > since);
+        l.found |= overlap;
+        let settled = (l.pending == 0).then_some(l.ended.is_some() && l.zero_allowed && !l.found);
+        if overlap {
+            if g.meeting_id.as_deref() == Some(meeting.as_str()) {
+                self.mark_signal(g);
             } else if meetings::raise_signal(g.db.connection(), &meeting).is_err() {
+                // The row stays NULL, which is never discardable.
                 tracing::warn!("could not store the meeting signal");
             }
-        } else if ours && let Some(r) = g.recording.as_mut() {
-            r.upcoming = Some((e.start, e.end));
+        }
+        if let Some(zero) = settled {
+            g.lookups.remove(&meeting);
+            if zero
+                && meetings::settle_signal_zero(g.db.connection(), &meeting).is_ok()
+                && Self::discard_allowed(g, &meeting)
+            {
+                self.emit("meeting.discardable", json!({"meeting": meeting}));
+            }
         }
     }
 
@@ -4226,7 +4269,7 @@ impl Daemon {
                 signal: for_call
                     || (g.settings.calendar_enabled
                         && g.calendar.as_ref().is_some_and(|e| on_at(e, since_ms))),
-                upcoming: None,
+                pre: None,
             });
             g.sound = SoundClock::default();
             g.sound.reset(Instant::now());
@@ -4327,6 +4370,11 @@ impl Daemon {
                     g.consent = consent && g.settings.meeting_mode == MeetingMode::Interviewer;
                 }
             }
+            // Read before `reopen` clears it; an unreadable value counts as unknown.
+            let resume_pre = g
+                .resume_meeting
+                .as_ref()
+                .and_then(|id| meetings::signal(g.db.connection(), id).ok().flatten());
             let outcome = if self.capture && session.is_none() {
                 Err(failure.unwrap_or_else(|| "Could not start audio capture.".into()))
             } else if let Some(id) = g.resume_meeting.clone() {
@@ -4413,17 +4461,17 @@ impl Daemon {
                     Self::adopt_call(g, false);
                     self.update_call_end(g);
                     let resumed = g.resume_meeting.as_deref() == Some(id.as_str());
+                    // The row is NULL (or 1) while recording: only a settled finish writes 0.
                     if let Some(r) = g.recording.as_mut() {
                         r.signal |= r.for_call;
-                        // A resumed meeting's flag only rises; NULL stays NULL without a signal.
-                        let stored = if resumed {
-                            !r.signal || meetings::raise_signal(g.db.connection(), &id).is_ok()
-                        } else {
-                            meetings::set_signal(g.db.connection(), &id, r.signal).is_ok()
-                        };
-                        if !stored {
+                        r.pre = if resumed { resume_pre } else { Some(0) };
+                        if r.signal && meetings::raise_signal(g.db.connection(), &id).is_err() {
                             tracing::warn!("could not store the meeting signal");
                         }
+                    }
+                    if let Some(l) = g.lookups.get_mut(&id) {
+                        l.ended = None;
+                        l.zero_allowed = false;
                     }
                     if let Some(a) = g.autoshots.as_mut() {
                         if a.meeting == id
@@ -4736,17 +4784,32 @@ impl Daemon {
             }
             self.cancel_countdown(&mut g, "finish_recording");
             g.sound = SoundClock::default();
-            // Stored with the end in one statement: if it fails, the meeting stays unfinished and
-            // is never offered for discard. An event held or seen by the tick counts if it overlapped.
+            // Stored with the end in one statement, so a failure leaves NULL (never discardable).
+            // 1 when anything was seen or it was 1 before; 0 only when it was 0 before (or is new)
+            // and no calendar lookup for it is pending; otherwise NULL. See `settle_lookup`.
             let now = now_ms();
-            let signal = g.recording.as_ref().is_some_and(|r| {
-                let overlaps = |(start, end): (i64, i64)| start < now && end > r.since_ms;
-                r.signal
-                    || g.calendar
-                        .as_ref()
-                        .is_some_and(|e| overlaps((e.start, e.end)))
-                    || r.upcoming.is_some_and(overlaps)
+            let pending = g.lookups.contains_key(meeting);
+            let (signal, deferred) = g.recording.as_ref().map_or((None, false), |r| {
+                let held = g
+                    .calendar
+                    .as_ref()
+                    .is_some_and(|e| e.start < now && e.end > r.since_ms);
+                if r.signal || held || r.pre == Some(1) {
+                    (Some(1), false)
+                } else if r.pre == Some(0) {
+                    if pending {
+                        (None, true)
+                    } else {
+                        (Some(0), false)
+                    }
+                } else {
+                    (None, false)
+                }
             });
+            if let Some(l) = g.lookups.get_mut(meeting) {
+                l.ended = Some(now);
+                l.zero_allowed = deferred;
+            }
             let c = g.db.connection();
             let ended = meetings::finish_with_signal(c, meeting, g.last_elapsed as i64, signal)
                 .map_err(|error| error.to_string())
@@ -6054,10 +6117,9 @@ impl Daemon {
         self.delete_session_rows(g, id)
     }
 
-    /// The discard rule holds and no calendar lookup for it is still in flight.
+    /// The stored discard rule (a pending lookup keeps the row NULL, so it is covered too).
     fn discard_rule(g: &Inner, id: &str) -> bool {
-        !g.signal_ticks.contains(id)
-            && meetings::discardable(g.db.connection(), id).unwrap_or(false)
+        meetings::discardable(g.db.connection(), id).unwrap_or(false)
     }
 
     /// Deletion is possible now and the discard rule holds.
@@ -12494,7 +12556,7 @@ cat "$0.json"
             kept: false,
             handled_since: None,
             signal: false,
-            upcoming: None,
+            pre: None,
         });
         d.local_only.store(true, Ordering::Relaxed);
         let err = d.handle("record.tap", tap, None).await.unwrap_err();
@@ -15342,7 +15404,8 @@ cat "$0.json"
     async fn signal_is_set_at_start_and_by_a_call_while_recording() {
         let d = daemon();
         let m = start_meeting(&d, json!({})).await;
-        assert_eq!(stored_signal(&d, &m), Some(0));
+        // Unknown while recording: only a settled finish writes 0.
+        assert_eq!(stored_signal(&d, &m), None);
         d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
         assert_eq!(stored_signal(&d, &m), Some(1));
         d.finish_recording(&m).await;
@@ -15370,15 +15433,23 @@ cat "$0.json"
         d.inner.lock().calendar = Some(held_event(now - 1_000, now + 600_000));
         let m = start_meeting(&d, json!({})).await;
         assert_eq!(stored_signal(&d, &m), Some(1));
+
+        let d = daemon();
+        let m = start_meeting(&d, json!({})).await;
+        finish_and_settle(&d, &m).await;
+        assert_eq!(stored_signal(&d, &m), Some(0));
     }
 
-    #[tokio::test]
-    async fn the_signal_tick_sees_an_event_that_starts_mid_recording() {
+    /// A fake `gog` that answers only once the test writes `<gog>.go`, from `<gog>.json`.
+    async fn gated_calendar() -> (Arc<Daemon>, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let mut d = daemon();
-        let dir = d.db_path.parent().unwrap().to_owned();
-        let gog = dir.join("fake-gog");
-        std::fs::write(&gog, "#!/bin/sh\ncat \"$0.json\" || exit 1\n").unwrap();
+        let gog = d.db_path.parent().unwrap().join("fake-gog");
+        std::fs::write(
+            &gog,
+            "#!/bin/sh\nwhile [ ! -e \"$0.go\" ]; do sleep 0.02; done\ncat \"$0.json\" || exit 1\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&gog, std::fs::Permissions::from_mode(0o700)).unwrap();
         Arc::get_mut(&mut d).unwrap().gog_program = gog.to_str().unwrap().to_owned();
         d.handle(
@@ -15388,27 +15459,56 @@ cat "$0.json"
         )
         .await
         .unwrap();
+        (d, gog)
+    }
+
+    /// Linked events at `(start, end)` offsets from now, in seconds, as `gog` prints them.
+    fn write_events(d: &Daemon, gog: &std::path::Path, spans: &[(f64, f64)]) {
+        let c = d.inner.lock();
+        let at = |offset: f64| -> String {
+            c.db.connection()
+                .query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)",
+                    [format!("{offset:+} seconds")],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let events: Vec<Value> = spans
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, end))| {
+                json!({"id": format!("orbit-{i}"), "summary": format!("Orbit {i}"),
+                    "start": {"dateTime": at(start)}, "end": {"dateTime": at(end)},
+                    "hangoutLink": "https://meet.google.com/abc-defg-hij"})
+            })
+            .collect();
+        std::fs::write(gog.with_extension("json"), json!(events).to_string()).unwrap();
+    }
+
+    fn release(gog: &std::path::Path) {
+        std::fs::write(gog.with_extension("go"), "").unwrap();
+    }
+
+    async fn until_pending(d: &Daemon, m: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !d.inner.lock().lookups.contains_key(m) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_signal_tick_sees_an_event_that_starts_mid_recording() {
+        let (d, gog) = gated_calendar().await;
+        release(&gog);
         let m = start_meeting(&d, json!({})).await;
-        assert_eq!(stored_signal(&d, &m), Some(0));
         // A failed fetch changes nothing.
         d.calendar_signal_tick().await;
-        assert_eq!(stored_signal(&d, &m), Some(0));
-        let (from, to): (String, String) = d
-            .inner
-            .lock()
-            .db
-            .connection()
-            .query_row(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 minute'),
-                        strftime('%Y-%m-%dT%H:%M:%SZ','now','+30 minutes')",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        let events = json!([{"id":"orbit-1","summary":"Orbit sync",
-            "start":{"dateTime":from},"end":{"dateTime":to},
-            "hangoutLink":"https://meet.google.com/abc-defg-hij"}]);
-        std::fs::write(dir.join("fake-gog.json"), events.to_string()).unwrap();
+        assert_eq!(stored_signal(&d, &m), None);
+        write_events(&d, &gog, &[(-60.0, 1800.0)]);
         d.calendar_signal_tick().await;
         assert_eq!(stored_signal(&d, &m), Some(1));
         // The held event (title, attendees) is left as it was at start.
@@ -15421,7 +15521,6 @@ cat "$0.json"
         let m = start_meeting(&d, json!({})).await;
         let since = d.inner.lock().recording.as_ref().unwrap().since_ms;
         d.inner.lock().calendar = Some(held_event(since + 1, now_ms() + 600_000));
-        assert_eq!(stored_signal(&d, &m), Some(0));
         d.finish_recording(&m).await;
         assert_eq!(stored_signal(&d, &m), Some(1));
     }
@@ -15432,6 +15531,7 @@ cat "$0.json"
         let m = start_meeting(&d, json!({})).await;
         finish_and_settle(&d, &m).await;
         assert_eq!(start_meeting(&d, json!({})).await, m);
+        assert_eq!(stored_signal(&d, &m), None);
         finish_and_settle(&d, &m).await;
         assert_eq!(stored_signal(&d, &m), Some(0));
         d.on_call_reading(call_reading(
@@ -15445,6 +15545,7 @@ cat "$0.json"
         finish_and_settle(&d, &m).await;
         d.on_call_reading(CallReading::default());
         assert_eq!(start_meeting(&d, json!({})).await, m);
+        assert_eq!(stored_signal(&d, &m), Some(1));
         finish_and_settle(&d, &m).await;
         assert_eq!(stored_signal(&d, &m), Some(1));
 
@@ -15466,37 +15567,42 @@ cat "$0.json"
     const BLOCK_SIGNAL: &str = "CREATE TRIGGER no_signal BEFORE UPDATE OF signal ON meetings
         BEGIN SELECT RAISE(ABORT, 'disk full'); END";
 
+    fn set_trigger(d: &Daemon, on: bool) {
+        let sql = if on {
+            BLOCK_SIGNAL
+        } else {
+            "DROP TRIGGER no_signal"
+        };
+        d.inner.lock().db.connection().execute_batch(sql).unwrap();
+    }
+
+    async fn refused(d: &Arc<Daemon>, m: &str) -> bool {
+        let refused = d
+            .handle("session.discard", json!({"id": m}), None)
+            .await
+            .is_err_and(|e| e.starts_with("not_discardable:"));
+        refused
+            && meetings::get(d.inner.lock().db.connection(), m)
+                .unwrap()
+                .is_some()
+    }
+
     #[tokio::test]
     async fn a_failed_signal_write_never_leaves_a_discardable_meeting_on_disk() {
         // The write during recording fails; the one stored with the end succeeds.
         let d = daemon();
         let m = start_meeting(&d, json!({})).await;
-        d.inner
-            .lock()
-            .db
-            .connection()
-            .execute_batch(BLOCK_SIGNAL)
-            .unwrap();
+        set_trigger(&d, true);
         d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
-        assert_eq!(stored_signal(&d, &m), Some(0));
-        d.inner
-            .lock()
-            .db
-            .connection()
-            .execute_batch("DROP TRIGGER no_signal")
-            .unwrap();
+        assert_eq!(stored_signal(&d, &m), None);
+        set_trigger(&d, false);
         finish_and_settle(&d, &m).await;
         assert_eq!(stored_signal(&d, &m), Some(1));
 
-        // Both fail: the end is not stored either, so after a restart the meeting is still kept.
+        // Both fail: the end is not stored either; after a restart the meeting is still kept.
         let d = daemon();
         let m = start_meeting(&d, json!({})).await;
-        d.inner
-            .lock()
-            .db
-            .connection()
-            .execute_batch(BLOCK_SIGNAL)
-            .unwrap();
+        set_trigger(&d, true);
         d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
         finish_and_settle(&d, &m).await;
         let root = d.db_path.parent().unwrap().to_owned();
@@ -15510,20 +15616,19 @@ cat "$0.json"
             .unwrap()
             .unwrap();
         assert!(row.ended_at.is_none());
-        let err = again
-            .handle("session.discard", json!({"id": m}), None)
-            .await
-            .unwrap_err();
-        assert!(err.starts_with("not_discardable:"), "{err}");
-        assert!(
-            meetings::get(again.inner.lock().db.connection(), &m)
-                .unwrap()
-                .is_some()
-        );
+        assert!(refused(&again, &m).await);
+
+        // Storage recovers, then the meeting is resumed and stopped with no signal: still unknown.
+        set_trigger(&d, false);
+        d.on_call_reading(CallReading::default());
+        assert_eq!(start_meeting(&d, json!({})).await, m);
+        finish_and_settle(&d, &m).await;
+        assert_eq!(stored_signal(&d, &m), None);
+        assert!(refused(&d, &m).await);
     }
 
     #[tokio::test]
-    async fn an_upcoming_event_is_not_a_signal_until_it_overlaps() {
+    async fn an_upcoming_event_is_not_a_signal() {
         let d = daemon();
         d.handle(
             "settings.set",
@@ -15536,84 +15641,119 @@ cat "$0.json"
         // Within the ten-minute lookahead, but the session ends before it starts.
         d.inner.lock().calendar = Some(held_event(now + 300_000, now + 900_000));
         let m = start_meeting(&d, json!({})).await;
-        assert_eq!(stored_signal(&d, &m), Some(0));
         finish_and_settle(&d, &m).await;
         assert_eq!(stored_signal(&d, &m), Some(0));
-
-        // One the tick saw coming counts at finish once it has started.
-        let d = daemon();
-        let m = start_meeting(&d, json!({})).await;
-        let since = d.inner.lock().recording.as_ref().unwrap().since_ms;
-        d.inner.lock().recording.as_mut().unwrap().upcoming = Some((since + 1, now + 900_000));
-        finish_and_settle(&d, &m).await;
-        assert_eq!(stored_signal(&d, &m), Some(1));
     }
 
     #[tokio::test]
-    async fn a_slow_calendar_tick_settles_on_its_own_meeting() {
-        use std::os::unix::fs::PermissionsExt;
-        let mut d = daemon();
-        let dir = d.db_path.parent().unwrap().to_owned();
-        let gog = dir.join("fake-gog");
-        // Waits until the test lets it answer.
-        std::fs::write(
-            &gog,
-            "#!/bin/sh\nwhile [ ! -e \"$0.go\" ]; do sleep 0.05; done\ncat \"$0.json\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&gog, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Arc::get_mut(&mut d).unwrap().gog_program = gog.to_str().unwrap().to_owned();
-        d.handle(
-            "settings.set",
-            json!({"key":"calendar_enabled","value":true}),
-            None,
-        )
-        .await
-        .unwrap();
-        let (from, to): (String, String) = d
-            .inner
-            .lock()
-            .db
-            .connection()
-            .query_row(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 minute'),
-                        strftime('%Y-%m-%dT%H:%M:%SZ','now','+30 minutes')",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        let events = json!([{"id":"orbit-1","summary":"Orbit sync",
-            "start":{"dateTime":from},"end":{"dateTime":to},
-            "hangoutLink":"https://meet.google.com/abc-defg-hij"}]);
-        std::fs::write(dir.join("fake-gog.json"), events.to_string()).unwrap();
+    async fn a_pending_lookup_settles_on_its_own_meeting() {
+        // An event on during A: A gets 1 after it has stopped; B, started meanwhile, gets nothing.
+        let (d, gog) = gated_calendar().await;
         let mut events = d.subscribe();
         let a = start_meeting(&d, json!({})).await;
         let tick = tokio::spawn({
             let d = d.clone();
             async move { d.calendar_signal_tick().await }
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !d.inner.lock().signal_ticks.contains(&a) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        until_pending(&d, &a).await;
         finish_and_settle(&d, &a).await;
-        // Not offered, and not discardable, while its lookup is in flight.
+        // Unknown while the lookup is pending: not offered, not discardable.
+        assert_eq!(stored_signal(&d, &a), None);
         assert!(!discardable_sent(&mut events, &a));
-        let err = d
-            .handle("session.discard", json!({"id": a}), None)
-            .await
-            .unwrap_err();
-        assert!(err.starts_with("not_discardable:"), "{err}");
+        assert!(refused(&d, &a).await);
         let b = start_meeting(&d, json!({"new": true})).await;
-        assert_ne!(a, b);
-        std::fs::write(dir.join("fake-gog.go"), "").unwrap();
+        write_events(&d, &gog, &[(-60.0, 1800.0)]);
+        release(&gog);
         tick.await.unwrap();
         assert_eq!(stored_signal(&d, &a), Some(1));
-        assert_eq!(stored_signal(&d, &b), Some(0));
+        assert_eq!(stored_signal(&d, &b), None);
         assert!(!d.inner.lock().recording.as_ref().unwrap().signal);
+
+        // Nothing on: the deferred 0 is written once it settles, and then it is offered.
+        let (d, gog) = gated_calendar().await;
+        let mut events = d.subscribe();
+        let a = start_meeting(&d, json!({})).await;
+        let tick = tokio::spawn({
+            let d = d.clone();
+            async move { d.calendar_signal_tick().await }
+        });
+        until_pending(&d, &a).await;
+        finish_and_settle(&d, &a).await;
+        assert_eq!(stored_signal(&d, &a), None);
+        write_events(&d, &gog, &[(3600.0, 7200.0)]);
+        release(&gog);
+        tick.await.unwrap();
+        assert_eq!(stored_signal(&d, &a), Some(0));
+        assert!(discardable_sent(&mut events, &a));
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_after_a_pending_lookup_leaves_the_meeting_unknown() {
+        let (d, gog) = gated_calendar().await;
+        let a = start_meeting(&d, json!({})).await;
+        let tick = tokio::spawn({
+            let d = d.clone();
+            async move { d.calendar_signal_tick().await }
+        });
+        until_pending(&d, &a).await;
+        finish_and_settle(&d, &a).await;
+        set_trigger(&d, true);
+        write_events(&d, &gog, &[(-60.0, 1800.0)]);
+        release(&gog);
+        tick.await.unwrap();
+        assert_eq!(stored_signal(&d, &a), None);
+        assert!(refused(&d, &a).await);
+    }
+
+    #[tokio::test]
+    async fn an_event_that_starts_during_the_lookup_counts() {
+        let (d, gog) = gated_calendar().await;
+        let a = start_meeting(&d, json!({})).await;
+        let tick = tokio::spawn({
+            let d = d.clone();
+            async move { d.calendar_signal_tick().await }
+        });
+        until_pending(&d, &a).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Starts after the lookup began, before A stops.
+        write_events(&d, &gog, &[(0.0, 1800.0)]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        finish_and_settle(&d, &a).await;
+        release(&gog);
+        tick.await.unwrap();
+        assert_eq!(stored_signal(&d, &a), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_shell_calendar_refresh_is_tagged_with_its_meeting() {
+        let (d, gog) = gated_calendar().await;
+        let a = start_meeting(&d, json!({})).await;
+        let refresh = tokio::spawn({
+            let d = d.clone();
+            async move { d.calendar_refresh(false).await }
+        });
+        until_pending(&d, &a).await;
+        finish_and_settle(&d, &a).await;
+        assert_eq!(stored_signal(&d, &a), None);
+        assert!(refused(&d, &a).await);
+        let b = start_meeting(&d, json!({"new": true})).await;
+        write_events(&d, &gog, &[(-60.0, 1800.0)]);
+        release(&gog);
+        refresh.await.unwrap();
+        assert_eq!(stored_signal(&d, &a), Some(1));
+        assert_eq!(stored_signal(&d, &b), None);
+        assert!(!d.inner.lock().recording.as_ref().unwrap().signal);
+    }
+
+    #[tokio::test]
+    async fn an_event_ending_soon_counts_even_when_the_next_one_is_shown() {
+        let (d, gog) = gated_calendar().await;
+        // On now and ending within two minutes, so the picker shows the next one.
+        write_events(&d, &gog, &[(-1800.0, 60.0), (300.0, 2100.0)]);
+        release(&gog);
+        let a = start_meeting(&d, json!({})).await;
+        d.calendar_signal_tick().await;
+        assert_eq!(stored_signal(&d, &a), Some(1));
     }
 
     fn discardable_sent(events: &mut broadcast::Receiver<Value>, m: &str) -> bool {
@@ -15758,15 +15898,6 @@ cat "$0.json"
                 .starts_with("not_discardable:")
         );
         drop(job);
-        d.inner.lock().signal_ticks.insert(m.clone());
-        assert!(
-            discard(d.clone(), m.clone())
-                .await
-                .unwrap_err()
-                .starts_with("not_discardable:")
-        );
-        assert!(exists(&d, &m));
-        d.inner.lock().signal_ticks.remove(&m);
 
         for origin in ["agent", "mcp"] {
             let err = d

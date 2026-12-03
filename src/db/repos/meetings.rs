@@ -200,6 +200,25 @@ pub fn set_signal(c: &Connection, id: &str, on: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn signal(c: &Connection, id: &str) -> Result<Option<i64>> {
+    Ok(
+        c.query_row("SELECT signal FROM meetings WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten(),
+    )
+}
+
+/// The 0 a finish deferred while a calendar lookup was pending, once it found nothing.
+pub fn settle_signal_zero(c: &Connection, id: &str) -> Result<()> {
+    c.execute(
+        "UPDATE meetings SET signal=0 WHERE id=?1 AND signal IS NULL AND ended_at IS NOT NULL",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// Mark a signal; it never goes back to 0.
 pub fn raise_signal(c: &Connection, id: &str) -> Result<()> {
     c.execute("UPDATE meetings SET signal=1 WHERE id=?1", [id])?;
@@ -298,25 +317,32 @@ pub fn search_lines(
     )
 }
 pub fn finish(c: &Connection, meeting_id: &str, duration_seconds: i64) -> Result<()> {
-    finish_with_signal(c, meeting_id, duration_seconds, false)
+    c.execute(
+        "UPDATE meetings SET ended_at=datetime('now'),duration_seconds=?2,capture_interrupted=0 WHERE id=?1",
+        params![meeting_id, duration_seconds],
+    )?;
+    Ok(())
 }
-/// End the meeting and, when `signal`, store it in the same statement: a failure leaves it unfinished.
+/// End the meeting and store its settled signal in the same statement: a failure leaves it
+/// unfinished, with the NULL it had while recording.
 pub fn finish_with_signal(
     c: &Connection,
     meeting_id: &str,
     duration_seconds: i64,
-    signal: bool,
+    signal: Option<i64>,
 ) -> Result<()> {
     c.execute(
         "UPDATE meetings SET ended_at=datetime('now'),duration_seconds=?2,capture_interrupted=0,
-           signal=CASE WHEN ?3 THEN 1 ELSE signal END WHERE id=?1",
+           signal=?3 WHERE id=?1",
         params![meeting_id, duration_seconds, signal],
     )?;
     Ok(())
 }
 pub fn reopen(c: &Connection, id: &str) -> Result<()> {
     c.query_row(
-        "UPDATE meetings SET ended_at=NULL,capture_interrupted=0 WHERE id=?1 RETURNING id",
+        // Unknown again while recording, unless it is already 1: only a settled finish writes 0.
+        "UPDATE meetings SET ended_at=NULL,capture_interrupted=0,
+           signal=CASE WHEN signal=1 THEN 1 END WHERE id=?1 RETURNING id",
         [id],
         |_| Ok(()),
     )

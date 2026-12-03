@@ -404,6 +404,13 @@ known intermittent failure; rerun once.
 - Diff review r1 F4: a calendar event counts only while it is actually on (`on_at`: `start <= now < end`) at start, in `calendar_refresh` and in the tick, never `Event::current`'s ten-minute lookahead. An upcoming event the tick sees is kept in `Recording.upcoming` and counts at finish if it overlapped the recording.
 - Diff review r1 F1: `session.discard` takes `exports: "keep"` (rows go, export files stay) or `exports: "delete"` with the preview token (through `delete_with_export`, which rechecks the discard rule before any file is removed and again before the rows go). The Library's export dialog sends these instead of `session.delete`.
 - Diff review r1 F5: a late discard reply only refreshes or reports when that meeting is still selected.
+- Diff review r2 (replaces the r1 F2–F4 patches): one invariant, **`signal = 0` is written only by a settled finish**; everything else leaves the row NULL (unknown, never discardable) or 1.
+  - Start and resume: the stored value is kept in memory as the pre-value (`Recording.pre`; a new meeting counts as 0), and `meetings::reopen` makes the row NULL again unless it is 1, in the same statement. A new meeting's row is NULL from creation.
+  - 1 is written the moment a call or an overlapping calendar event is seen.
+  - Finish, in the same `UPDATE` as `ended_at` (`finish_with_signal`): 1 if anything was seen (including a held event that overlapped) or the pre-value was 1; 0 only if the pre-value was 0 and no calendar lookup for the meeting is pending; otherwise NULL. A failed finish leaves NULL and no `ended_at`, and a NULL pre-value stays NULL on every later resume.
+  - Calendar lookups (the 5-minute tick and the shell's `calendar.refresh`) are tagged with the meeting recording when they began (`Inner.lookups`). One that settles applies only to that meeting: 1 when any returned linked event (`calendar::spans`, not the display pick) overlaps that recording's interval through its finish or now. The last one to settle writes the 0 the finish deferred (`meetings::settle_signal_zero`, only while the row is NULL and the meeting ended) and sends `meeting.discardable` if a discard would succeed. A failed write or a daemon exit leaves NULL.
+  - Removed: `signal_ticks` and `Recording.upcoming`; `discard_rule` is the stored rule alone.
+  - `calendar_refresh` no longer writes `calendar.json` under `cfg(test)`, so tests never touch the user's runtime directory.
 
 ## Evidence
 
@@ -429,6 +436,13 @@ known intermittent failure; rerun once.
 - review r1 fixes: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0; `nix develop .#shell -c bash shell/tests/smoke.sh` → `discard: offer, Keep, daemon refusal, confirmation path and notes header passed`, `smoke ok` (the harness now confirms the export dialog and checks `session.discard … exports=keep`)
 - review r1 F1 red: `devenv shell -- cargo test --lib a_confirmed_discard_keeps` with the discard checks in `delete_with_export` disabled → FAILED, `unwrap_err() on an Ok value: … "deleted": Bool(true)` (a meeting with a newly linked candidate and its export were deleted)
 - review r1 F2 red: `devenv shell -- cargo test --lib a_failed_signal_write_never` with the old separate signal write and finish → FAILED, `assertion failed: row.ended_at.is_none()` (the meeting ended with `signal=0` on disk)
+- review r2 fixes: `devenv shell -- cargo test --lib -- signal discard lookup event_` → ok, 23 passed (failed finish → restart → resume → stop stays NULL and refused; a pending tick or `calendar.refresh` settles on its own meeting across a stop and a new start; a failed write after a pending lookup leaves NULL; an event starting during the lookup counts; an event ending soon counts while the next one is shown; a deferred 0 is written and offered once the lookup finds nothing)
+- review r2 fixes: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 641 lib tests passed, no failures in any binary; clippy `-D warnings` and `cargo fmt --check` clean; `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0; `nix develop .#shell -c bash shell/tests/smoke.sh` → `discard: … passed`, `smoke ok`
+- review r2 F1 red: `devenv shell -- cargo test --lib a_failed_signal_write_never` with the pre-value always 0 → FAILED, `left: Some(0)` (a resume after a failed finish wrote 0)
+- review r2 F2 red: `devenv shell -- cargo test --lib a_failed_write_after_a_pending_lookup` with pending lookups ignored at finish → FAILED, `left: Some(0)`
+- review r2 F3 red: `devenv shell -- cargo test --lib an_event_that_starts_during_the_lookup` with overlap only while still recording and on at the lookup's start → FAILED, `left: Some(0)`
+- review r2 F4 red: `devenv shell -- cargo test --lib a_shell_calendar_refresh_is_tagged` with `calendar.refresh` untagged → FAILED, `Elapsed(())` (no lookup pending for the meeting)
+- review r2 F5 red: `devenv shell -- cargo test --lib an_event_ending_soon_counts` with the display pick instead of every span → FAILED, `left: None`
 
 ## Review triage
 
