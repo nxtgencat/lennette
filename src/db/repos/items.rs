@@ -33,6 +33,8 @@ pub struct ItemRecord {
     pub origin_text: Option<String>,
     /// Id of the source line.
     pub line: Option<String>,
+    #[serde(default)]
+    pub minor: bool,
 }
 
 /// An item to store; it starts open and as a draft.
@@ -67,7 +69,7 @@ pub enum Scope<'a> {
 const COLUMNS: &str = "id, meeting_id, series_id, kind, text, owner, due, status, source_line, origin_item, draft, created_at,
     (SELECT start_time FROM meeting_lines WHERE meeting_lines.rowid = source_line) AS t0,
     (SELECT o.text FROM meeting_items o WHERE o.id = meeting_items.origin_item) AS origin_text,
-    (SELECT id FROM meeting_lines WHERE rowid = source_line) AS line";
+    (SELECT id FROM meeting_lines WHERE rowid = source_line) AS line, minor";
 
 pub fn series_create(connection: &Connection, name: &str) -> Result<String> {
     let id = Uuid::new_v4().to_string();
@@ -140,6 +142,7 @@ fn item_row(row: &rusqlite::Row) -> rusqlite::Result<ItemRecord> {
         t0: row.get(12)?,
         origin_text: row.get(13)?,
         line: row.get(14)?,
+        minor: row.get(15)?,
     })
 }
 
@@ -220,7 +223,7 @@ pub fn open_for_series(
 ) -> Result<Vec<ItemRecord>> {
     let mut statement = connection.prepare(&format!(
         "SELECT {COLUMNS} FROM meeting_items WHERE series_id = ?1 AND status = 'open' AND draft = 0
-           AND meeting_id IS NOT ?2
+           AND minor = 0 AND meeting_id IS NOT ?2
          ORDER BY created_at, rowid"
     ))?;
     let rows = statement.query_map(params![series_id, current], item_row)?;
@@ -233,7 +236,8 @@ pub fn update(connection: &Connection, id: &str, patch: &ItemPatch) -> Result<bo
         "UPDATE meeting_items SET status = COALESCE(?2, status), text = COALESCE(?3, text),
              owner = CASE WHEN ?4 IS NULL THEN owner ELSE NULLIF(?4, '') END,
              due = CASE WHEN ?5 IS NULL THEN due ELSE NULLIF(?5, '') END,
-             origin_item = CASE WHEN ?6 IS NULL THEN origin_item ELSE NULLIF(?6, '') END
+             origin_item = CASE WHEN ?6 IS NULL THEN origin_item ELSE NULLIF(?6, '') END,
+             draft = 0
          WHERE id = ?1",
         params![
             id,
@@ -245,6 +249,13 @@ pub fn update(connection: &Connection, id: &str, patch: &ItemPatch) -> Result<bo
         ],
     )?;
     Ok(changed > 0)
+}
+
+pub fn set_minor(connection: &Connection, id: &str, minor: bool) -> Result<bool> {
+    Ok(connection.execute(
+        "UPDATE meeting_items SET minor = ?2 WHERE id = ?1",
+        params![id, minor],
+    )? > 0)
 }
 
 /// Make a meeting's draft items final.
@@ -339,6 +350,12 @@ mod tests {
         // The meeting being chunked or resumed never offers its own items.
         assert!(open_for_series(c, &s, Some(&m1)).unwrap().is_empty());
         assert_eq!(open_for_series(c, &s, Some(&m2)).unwrap().len(), 1);
+        assert!(set_minor(c, &id, true).unwrap());
+        assert!(get(c, &id).unwrap().unwrap().minor);
+        assert!(open_for_series(c, &s, Some(&m2)).unwrap().is_empty());
+        assert!(set_minor(c, &id, false).unwrap());
+        assert!(!open_for_series(c, &s, Some(&m2)).unwrap()[0].minor);
+        assert!(!set_minor(c, "nope", true).unwrap());
 
         let patch = ItemPatch {
             owner: Some("Ann".into()),
@@ -410,6 +427,7 @@ mod tests {
             ..ItemPatch::default()
         };
         update(c, &new, &clear).unwrap();
+        assert!(!get(c, &new).unwrap().unwrap().draft);
         assert!(touched(c, &m2).unwrap().is_empty());
     }
 }

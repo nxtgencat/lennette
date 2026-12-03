@@ -329,6 +329,11 @@ None yet.
 
 ## Evidence
 
+- 1: `devenv shell -- cargo test --lib db::` → test result: ok. 71 passed; 0 failed
+- 1: `devenv shell -- cargo test --lib recap::` → test result: ok. 9 passed; 0 failed (reconcile_merges_similar_actions_and_finalizes green)
+- 1: `devenv shell -- cargo clippy --all-targets -- -D warnings` → Finished, no warnings
+- 1 red: `devenv shell -- cargo test --lib existing_meeting_item_gains_minor` with the migration loop entry removed → FAILED: no such column: minor
+
 ## Review triage
 
 - codex r1: 8 findings

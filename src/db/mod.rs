@@ -152,6 +152,7 @@ impl Database {
                 ("messages", "sources", "TEXT"),
                 ("meeting_exports", "write_id", "TEXT"),
                 ("meeting_exports", "ownership", "TEXT"),
+                ("meeting_items", "minor", "INTEGER NOT NULL DEFAULT 0"),
             ] {
                 let present: bool = connection.query_row(
                     "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
@@ -364,6 +365,34 @@ mod tests {
         assert_eq!(documents[0].mime, "");
         drop(db);
         Database::open(&path).unwrap();
+    }
+
+    #[test]
+    fn existing_meeting_item_gains_minor_with_default_zero() {
+        let dir = std::env::temp_dir().join(format!("nm-minor-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("history.db");
+        let db = Database::open(&path).unwrap();
+        let c = db.connection();
+        let meeting = meetings::start(c, "One", "", "en", None, Default::default()).unwrap();
+        c.execute_batch("ALTER TABLE meeting_items DROP COLUMN minor; PRAGMA user_version = 2")
+            .unwrap();
+        c.execute(
+            "INSERT INTO meeting_items (id,meeting_id,kind,text) VALUES ('old',?1,'action','Ship it')",
+            [&meeting],
+        ).unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        let minor: i64 = db
+            .connection()
+            .query_row(
+                "SELECT minor FROM meeting_items WHERE id='old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(minor, 0);
     }
 
     #[test]
