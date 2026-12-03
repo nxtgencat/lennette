@@ -403,6 +403,9 @@ None yet.
 - 1: `devenv shell -- cargo test --test old_data` → ok, 5 passed (the column comes from the additive loop)
 - 1: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 625 lib tests passed; clippy `-D warnings` and `cargo fmt --check` clean
 - 1 red: `devenv shell -- cargo test --lib discardable_rule` with `coalesce(m.signal,0)=0` → FAILED, `assertion failed: !discardable(c, &id).unwrap()` (a NULL meeting read as no signal)
+- 2: `devenv shell -- cargo test --lib signal` → ok, 4 passed (start with a call, a calendar event or neither; a call reading while recording; the tick through a fake `gog`; resume rises only, NULL stays NULL; a failed write retried at finish or put in `unsaved_signal`)
+- 2: `devenv shell -- cargo test --lib a_held_event_that_overlapped_counts_at_finish` → ok
+- 2: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 630 lib tests passed; clippy `-D warnings` and `cargo fmt --check` clean
 
 ## Review triage
 
