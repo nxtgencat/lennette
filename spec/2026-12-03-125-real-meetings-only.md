@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 125
 intent: intent/2026-12-03-125-real-meetings-only.md
 ---
