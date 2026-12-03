@@ -187,6 +187,58 @@ pub fn series_candidates(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// A session shorter than either bound, with no call or calendar event, is offered for discard.
+pub const DISCARD_LINES: i64 = 10;
+pub const DISCARD_SECONDS: i64 = 120;
+
+/// Store whether a call app or calendar event was present (a new meeting).
+pub fn set_signal(c: &Connection, id: &str, on: bool) -> Result<()> {
+    c.execute(
+        "UPDATE meetings SET signal=?2 WHERE id=?1",
+        params![id, on as i64],
+    )?;
+    Ok(())
+}
+
+pub fn signal(c: &Connection, id: &str) -> Result<Option<i64>> {
+    Ok(
+        c.query_row("SELECT signal FROM meetings WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten(),
+    )
+}
+
+/// The 0 a finish deferred while a calendar lookup was pending, once it found nothing.
+pub fn settle_signal_zero(c: &Connection, id: &str) -> Result<()> {
+    c.execute(
+        "UPDATE meetings SET signal=0 WHERE id=?1 AND signal IS NULL AND ended_at IS NOT NULL",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Mark a signal; it never goes back to 0.
+pub fn raise_signal(c: &Connection, id: &str) -> Result<()> {
+    c.execute("UPDATE meetings SET signal=1 WHERE id=?1", [id])?;
+    Ok(())
+}
+
+/// The discard rule. NULL (an old meeting) counts as a signal, so `signal IS 0`.
+pub fn discardable(c: &Connection, id: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meetings m WHERE m.id=?1
+           AND m.signal IS 0 AND m.ended_at IS NOT NULL
+           AND ((SELECT count(*) FROM meeting_lines l WHERE l.meeting_id=m.id)<?2
+                OR m.duration_seconds<?3)
+           AND m.mode NOT IN ('interviewer','interview')
+           AND NOT EXISTS (SELECT 1 FROM candidates WHERE meeting_id=m.id))",
+        params![id, DISCARD_LINES, DISCARD_SECONDS],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn set_attendees(c: &Connection, meeting: &str, names: &[String]) -> Result<()> {
     let json = if names.is_empty() {
         None
@@ -271,9 +323,26 @@ pub fn finish(c: &Connection, meeting_id: &str, duration_seconds: i64) -> Result
     )?;
     Ok(())
 }
+/// End the meeting and store its settled signal in the same statement: a failure leaves it
+/// unfinished, with the NULL it had while recording.
+pub fn finish_with_signal(
+    c: &Connection,
+    meeting_id: &str,
+    duration_seconds: i64,
+    signal: Option<i64>,
+) -> Result<()> {
+    c.execute(
+        "UPDATE meetings SET ended_at=datetime('now'),duration_seconds=?2,capture_interrupted=0,
+           signal=?3 WHERE id=?1",
+        params![meeting_id, duration_seconds, signal],
+    )?;
+    Ok(())
+}
 pub fn reopen(c: &Connection, id: &str) -> Result<()> {
     c.query_row(
-        "UPDATE meetings SET ended_at=NULL,capture_interrupted=0 WHERE id=?1 RETURNING id",
+        // Unknown again while recording, unless it is already 1: only a settled finish writes 0.
+        "UPDATE meetings SET ended_at=NULL,capture_interrupted=0,
+           signal=CASE WHEN signal=1 THEN 1 END WHERE id=?1 RETURNING id",
         [id],
         |_| Ok(()),
     )
@@ -1326,5 +1395,62 @@ mod tests {
             transcript_excerpt(c, &id, 6000, &names).unwrap(),
             "Ada: from ada\nPanel: from panel\nSpeaker 1: from one\n"
         );
+    }
+
+    #[test]
+    fn discardable_rule() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let short = |mode| {
+            let id = start(c, "Orbit", "", "", None, mode).unwrap();
+            finish(c, &id, 30).unwrap();
+            id
+        };
+        let id = short(MeetingMode::General);
+        // NULL (recorded before the signal column) is never discardable.
+        assert!(!discardable(c, &id).unwrap());
+        set_signal(c, &id, false).unwrap();
+        assert!(discardable(c, &id).unwrap());
+        raise_signal(c, &id).unwrap();
+        assert!(!discardable(c, &id).unwrap());
+
+        // Long and many lines: kept. Either short bound alone makes it discardable.
+        let long = short(MeetingMode::TeamMeeting);
+        set_signal(c, &long, false).unwrap();
+        finish(c, &long, DISCARD_SECONDS).unwrap();
+        for i in 0..DISCARD_LINES {
+            add_line(
+                c,
+                &long,
+                "them",
+                None,
+                "Hello there",
+                i as f64,
+                i as f64 + 1.0,
+            )
+            .unwrap();
+        }
+        assert!(!discardable(c, &long).unwrap());
+        finish(c, &long, DISCARD_SECONDS - 1).unwrap();
+        assert!(discardable(c, &long).unwrap());
+
+        // Unfinished meetings are not discardable.
+        let open = start(c, "Open", "", "", None, MeetingMode::General).unwrap();
+        set_signal(c, &open, false).unwrap();
+        assert!(!discardable(c, &open).unwrap());
+
+        for mode in [MeetingMode::Interviewer, MeetingMode::Interview] {
+            let id = short(mode);
+            set_signal(c, &id, false).unwrap();
+            assert!(!discardable(c, &id).unwrap());
+        }
+        let linked = short(MeetingMode::General);
+        set_signal(c, &linked, false).unwrap();
+        c.execute(
+            "INSERT INTO candidates(id,meeting_id) VALUES ('ember',?1)",
+            [&linked],
+        )
+        .unwrap();
+        assert!(!discardable(c, &linked).unwrap());
     }
 }

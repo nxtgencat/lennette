@@ -53,6 +53,7 @@ Item {
     signal notesProcessing(var meeting, bool processing)
     signal meetingError(string meeting, string message)
     signal exportDone(var meeting, string path)
+    signal meetingDiscardable(var meeting)   // a finished session that looks like it was not a meeting; the id only
     signal providersChanged()
     signal lineRequested(string id)   // Transcript scrolls to the row and flashes it
     property bool viewingPast: false  // the rows are a window around a searched line: live lines are counted, not shown
@@ -403,6 +404,7 @@ Item {
         case "export.folder_needed":
             if (!root.exportPromptAnswered && !root.isLocked("export_folder")) root.exportPromptMeeting = String(ev.meeting || "");
             break;
+        case "meeting.discardable": root.meetingDiscardable(ev.meeting); break;
         case "export.done": root.exportDone(ev.meeting, String(ev.path || "")); break;
         case "providers.changed": root.providersChanged(); break;
         case "error":
@@ -516,6 +518,8 @@ Item {
             var runDelete = function(useToken, done) {
                 var args = { id: opts.id };
                 if (useToken && token !== "") args.token = token;
+                // A discard keeps its intent through the dialog, so the daemon rechecks the rule.
+                if (opts.discard) args.exports = useToken && token !== "" ? "delete" : "keep";
                 root.send(opts.deleteCmd, args, function(r) {
                     var deleted = r.ok && (!r.data || r.data.deleted !== false);
                     if (!deleted) {

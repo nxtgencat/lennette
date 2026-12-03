@@ -862,4 +862,51 @@ if observed != expected:
     sys.exit(f"FAIL (delete export): {observed}")
 print("delete export: database-only default and candidate cleanup outcome passed")
 CHECK
+# Discard offer: the notification, the daemon-guarded command and the Library's notes header.
+ln -sf "$here/tests/harness-discard.qml" "$work/cfg/shell.qml"
+export XDG_RUNTIME_DIR="$work/run-discard"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+: > "$work/notify.log"; rm -f "$work/discard.count"
+# the stub answers the discard offers in order: Discard (10), Discard (99), Discard (98), then Keep (97)
+printf '#!/bin/sh\necho "$@" >> "%s/notify.log"\ncase "$*" in *-A\ discard=*) ;; *) exit 0;; esac\necho x >> "%s/discard.count"\ncase $(wc -l < "%s/discard.count") in 1|2|3) echo discard;; *) echo no;; esac\n' "$work" "$work" "$work" > "$work/bin/notify-send"
+python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/discard.log" --discard &
+fake=$!
+sleep 0.5
+timeout 20 quickshell -p "$work/cfg" > "$work/discard.out" 2> "$work/discard.err" || true
+kill "$fake" 2>/dev/null || true
+if grep -aE "$qml_bad" "$work/discard.err" "$work/discard.out"; then exit 1; fi
+python3 - "$work/discard.out" "$work/discard.log" "$work/notify.log" <<'CHECK'
+import json, sys
+line = next((l for l in open(sys.argv[1]) if "DISCARD " in l), "")
+d = json.loads(line.split("DISCARD ", 1)[1]) if line else {}
+log, notify = open(sys.argv[2]).read(), open(sys.argv[3]).read()
+bad = []
+if d.get("summons") != ['{"meeting":"99"}']:
+    bad.append(f"summons: {d.get('summons')!r}")
+for key in ("openedAbsent", "noDiscardWhenFalse", "discardWhenTrue", "confirmOpened"):
+    if d.get(key) is not True:
+        bad.append(f"{key}: want True, got {d.get(key)!r}")
+offers = [l for l in notify.splitlines() if "-A discard=Discard" in l]
+if len(offers) != 4 or any("-A no=Keep" not in l for l in offers):
+    bad.append(f"offers need discard=Discard and no=Keep: {offers}")
+if "Short test call looks like it wasn't a meeting." not in offers[0] or any("This session looks like it wasn't a meeting." not in l for l in offers[1:]):
+    bad.append(f"offer titles: {offers}")
+if "payload session.discard id=10" not in log or "payload session.discard id=99" not in log or "payload session.discard id=98" not in log:
+    bad.append("the three Discard answers must each send session.discard")
+if "payload session.discard id=97" in log:
+    bad.append("Keep must send nothing")
+if "session.delete.preview" not in log:
+    bad.append("needs_confirmation from the Library must reach the delete preview")
+if any(l.strip() == "session.delete" for l in log.splitlines()):
+    bad.append("a discard must never send session.delete")
+if "payload session.discard id=3 exports=keep token=" not in log:
+    bad.append("confirming the export dialog must send session.discard with exports=keep")
+if "payload notes.get meeting=99" not in log:
+    bad.append("the summon must open meeting 99's notes")
+if bad:
+    for b in bad:
+        print("FAIL (discard):", b, file=sys.stderr)
+    sys.exit(1)
+print("discard: offer, Keep, daemon refusal, confirmation path and notes header passed")
+CHECK
 echo "smoke ok"

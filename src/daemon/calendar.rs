@@ -152,6 +152,18 @@ pub fn meeting_start(time: &str) -> Option<i64> {
 /// The timed event with a conference link that is on now, else the next one starting within the
 /// window. Back to back, the next one wins once the current one ends within 2 minutes.
 /// All-day events never count.
+/// Every linked event's span, whatever `pick` shows: a signal is any of them overlapping a recording.
+pub fn spans(json: &str) -> Vec<(i64, i64)> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    events(&root)
+        .iter()
+        .filter(|e| linked(e))
+        .filter_map(|e| Some((moment(&e["start"])?, moment(&e["end"])?)))
+        .collect()
+}
+
 pub fn pick(json: &str, now: i64) -> Option<Event> {
     let root: Value = serde_json::from_str(json).ok()?;
     // Every linked event on now, titled or not: any of them overlapping the pick makes it ambiguous.
