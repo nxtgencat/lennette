@@ -68,26 +68,14 @@ use crate::{
 /// capitalised words, acronyms and words with digits, first-seen order, <= 200 chars.
 fn glossary(personal: &str, meeting: &str) -> String {
     let mut out = String::new();
-    let mut seen = std::collections::HashSet::new();
-    for raw in personal
-        .split_whitespace()
-        .chain(meeting.split_whitespace())
-    {
-        let word = raw.trim_matches(|c: char| !c.is_alphanumeric());
-        // shortcut: sentence-initial words count as terms too; harmless as a hint.
-        let term = word.chars().count() >= 2
-            && word.chars().all(char::is_alphanumeric)
-            && (word.starts_with(char::is_uppercase) || word.chars().any(|c| c.is_ascii_digit()));
-        if !term || !seen.insert(word.to_lowercase()) {
-            continue;
-        }
+    for word in crate::ai::glossary::terms(personal, meeting) {
         if out.len() + word.len() + 1 > 200 {
             break;
         }
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(word);
+        out.push_str(&word);
     }
     out
 }

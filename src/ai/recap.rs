@@ -137,7 +137,7 @@ fn plain(text: &str) -> String {
 }
 
 /// Whether `needle` occurs in `spoken` as whole words.
-fn mentions(spoken: &str, needle: &str) -> bool {
+pub(crate) fn mentions(spoken: &str, needle: &str) -> bool {
     spoken.match_indices(needle).any(|(i, _)| {
         let before = spoken[..i].chars().next_back();
         let after = spoken[i + needle.len()..].chars().next();
@@ -161,7 +161,7 @@ fn grounded(value: &Option<String>, spoken: &str, from_me: bool) -> Option<Strin
 }
 
 /// Spoken owner or due date; blank means nobody said one.
-fn clean(v: &Option<String>) -> Option<&str> {
+pub(crate) fn clean(v: &Option<String>) -> Option<&str> {
     v.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
