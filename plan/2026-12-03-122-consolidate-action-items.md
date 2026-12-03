@@ -12,7 +12,7 @@ coders:
 tiers:
   1: "heavy — schema migration on the user's encrypted database"
   2: "light — one-file refactor, existing reconcile tests cover it"
-  3: "standard — new local logic that deletes merged items, guarded by new regression tests"
+  3: "heavy — deletes merged items and races with user edits (concurrency), guarded by new regression tests"
   4: "light — two files, about 30 lines, existing export tests"
   5: "standard — two QML files plus a fixture, checked by the headless shell suite"
   6: "standard — new example binary; the result is a measurement, not production code"
@@ -26,7 +26,7 @@ files:
   - src/db/repos/items.rs
   - src/ai/recap.rs
   - src/core/export.rs
-  - src/daemon/session.rs       # export Item mapping at ~4778 only
+  - src/daemon/session.rs       # export Item mapping at ~4778 and the meeting-end vs Regenerate test
   - shell/ItemsPanel.qml
   - shell/Library.qml
   - shell/tests/fake-daemon.py
@@ -75,21 +75,36 @@ followed without opening the intent or spec.
   - set `due_date` only when the item's own due phrase resolves against the meeting date.
 - **Reply format:** JSON only,
   `[{"keep": id, "merge": [ids], "minor": bool, "due_date": "YYYY-MM-DD"|null}]`.
-  - Parse it like `parse_team_chunk`: take the last fenced or bare JSON list.
-- **Applying the reply:** one transaction.
-  - Ignore any `keep` or `merge` id that is not a candidate, and any id
-    already used in this reply.
+  - Parse with a new `parse_consolidation(text) -> Result<Vec<Group>, String>`.
+  - It accepts a fenced block (tagged or bare) or a plain unfenced
+    `[...]`. `parse_team_chunk` does not handle the unfenced case.
+  - A parse failure is an `Err`, kept distinct from a valid `[]`.
+- **Applying the reply:** one transaction, checked group by group.
+  - Inside the transaction, re-read the candidates. A group applies only
+    if every id in it was **sent** to the model **and** is still a
+    candidate.
+  - Skip the whole group, and keep applying the others, when:
+    - an id is unknown, fixed, no longer eligible or used twice;
+    - the merge direction is not same-kind, or action into decision;
+    - the merge would join two different non-empty owners or two different
+      non-empty due phrases (compared trimmed and case-insensitively).
   - Merge each `merge` id into `keep` with the shared `merge_into` from
     step 2 (union of status, owner, due and origin; earliest `source_line`
-    wins), then delete it.
-  - Set `minor = 1` when asked.
-  - When `due_date` parses as `YYYY-MM-DD`, set
-    `due = "YYYY-MM-DD (<original due>)"`, or just the date when `due` was
-    empty. The model never changes `text`.
-- **Failure is a no-op.** A provider error, an unparseable reply or a
-  database error inside the transaction rolls back: log
+    wins; `minor` only if both are minor), then delete it.
+  - Set `minor = 1` only on actions; ignore it on decisions and questions.
+  - Set `due = "YYYY-MM-DD (<original due>)"` only when the item has a
+    non-empty spoken `due` and `due_date` parses as `YYYY-MM-DD`. The model
+    never changes `text`.
+- **Failure is a no-op for the pass.** A provider error, an unparseable
+  reply or a database error rolls the transaction back. Log
   `tracing::warn!` and carry on. Notes, `reconcile` and `finalize` then run
-  exactly as today.
+  as today.
+- **Protection boundary.**
+  - These rules govern the new pass.
+  - Existing `reconcile` behaviour stays, including merging an edited
+    near-duplicate (`src/ai/recap.rs:1105`).
+  - When `reconcile` merges, it uses the same `merge_into`, so the result
+    is minor only if both items were minor.
 - **User edits are protected.** `items::update` also sets `draft = 0`, so
   edited or ticked items are never candidates.
 - **Storage.** `meeting_items.minor INTEGER NOT NULL DEFAULT 0`, additive,
@@ -97,7 +112,9 @@ followed without opening the intent or spec.
   - `ItemRecord.minor: bool` reaches `items.list`, MCP and `ctl --agent` through serde.
   - `open_for_series` skips minor items.
 - **Display.**
-  - Items panel and Library: minor actions sit in a collapsed "Mentioned (n)" row under Actions.
+  - Items panel and Library: minor actions sit in a collapsed "Mentioned (n)"
+    row under Actions, in both views.
+  - The Actions group stays visible when all of its actions are minor.
   - Export: minor actions are listed under a "Mentioned" sub-list below Action items.
 
 ## Steps
@@ -130,40 +147,75 @@ followed without opening the intent or spec.
    - Move the union merge inside `reconcile` into
      `fn merge_into(connection, keep: &ItemRecord, gone: &ItemRecord) -> db::Result<ItemRecord>`.
      It updates `keep` and deletes `gone`.
-   - Add the earliest-`source_line` rule. Today `keep` keeps its own; take
-     `min` of the two when both are set, and pass `source_line` through
-     `ItemPatch` if it has the field. If it does not, add the field to
-     `ItemPatch` and `update()`.
+   - Add the earliest-`source_line` rule. Take the `min` of the two when
+     both are set. `ItemPatch` (`src/db/repos/items.rs:53`) has no
+     `source_line`, so add it there and to `update()`.
+   - Add the `minor` rule: the merged item is minor only if both were.
+     Add `minor` to `ItemPatch` as well.
    - `reconcile` calls `merge_into`; its "earlier item survives unless only
      the later continues a task" rule is unchanged.
-   - Verify: `cargo test -p nixarchy-meetingai recap::` → the existing
-     `reconcile_*` tests (~1106-1233) pass unchanged.
+   - Verify: `cargo test -p nixarchy-meetingai recap::`. The existing
+     `reconcile_*` tests (~1105-1233) pass unchanged, and two new tests pass:
+     - `reconcile` keeps the earliest `source_line` when the later item
+       survives;
+     - a minor and a non-minor duplicate merge into a non-minor item.
    - Traps: do not change `DUPLICATE_SIMILARITY` or the survivor rule.
 
 3. **Consolidation** (`src/ai/recap.rs`).
-   - Add `const CONSOLIDATE_PROMPT`.
-   - Add `fn consolidate_prompts(meeting_date, candidates, fixed) -> (String, String)`.
-   - Add `fn parse_consolidation(text) -> Vec<Group>`, where `Group` is a
-     serde struct `{keep, merge, minor, due_date}` with defaults.
-   - Add `fn apply_consolidation(connection, meeting, groups) -> db::Result<()>`
-     in one transaction (`unchecked_transaction` is acceptable on a shared
-     `&Connection`).
+   - Add `const ITEMS_PROMPT`.
+   - Add `pub fn item_consolidation_prompts(meeting_date, candidates, fixed) -> (String, String)`.
+     Do not reuse the name `consolidate_prompts`; it already builds the
+     notes prompt at line 389.
+   - Add `pub fn parse_consolidation(text) -> Result<Vec<Group>, String>`,
+     where `Group` is a serde struct `{keep, merge, minor, due_date}` with
+     defaults.
+   - Add `pub fn apply_consolidation(connection, meeting, sent: &[String], groups) -> db::Result<Applied>`.
+     - It runs in one transaction; `unchecked_transaction` is acceptable on
+       a shared `&Connection`.
+     - It re-reads the candidates inside the transaction and applies the
+       per-group rules from the decisions above.
+     - `Applied` returns the merge mapping (`gone -> keep`) and the
+       skipped groups, so the eval can trace every original item.
    - Add `async fn consolidate_items(path, id, provider) -> Result<(), String>`.
+     It snapshots the candidates, sends them, then calls
+     `apply_consolidation` with the ids it sent.
+   - The three helpers are `pub` so the example in step 6 can call them.
    - Call it from `notes()` when `team && reconcile_items`, before the
      `db(...)` closure that runs `reconcile`. On `Err`, log
      `tracing::warn!(%error, "kept the items unconsolidated")` and continue.
    - Meeting date comes from `meetings::get(...).started_at` (first 10 chars).
-   - Unit tests:
-     - parse: valid; prose around JSON; garbage → empty;
-     - unknown, fixed or reused ids are ignored;
-     - a merge unions owner and due and keeps the earliest `source_line`;
-     - `due_date` formatting, both with and without an original phrase;
-     - a user-edited (`draft = 0`) or linked (`origin_item`) item is untouched;
-     - a database error rolls back with nothing half-applied;
-     - a provider failure leaves the items byte-identical.
+   - Unit tests, all on synthetic replies using real candidate ids:
+     - **Parsing:** a fenced block; a plain unfenced array; prose around the
+       JSON; garbage returns `Err`, not `Ok([])`.
+     - **Skipped groups:** a mixed reply where one group has an unknown id,
+       a fixed id or a reused id. That group is skipped and the valid groups
+       apply.
+     - **Edited while the model answers:** an item edited (`items::update`)
+       between snapshot and apply makes its group skip.
+     - **Merge direction:** a decision into a question is skipped; an action
+       into a decision applies.
+     - **Conflicting values:** different owners skip the group; different
+       due phrases skip it too.
+     - **Merge result:** owner and due are unioned and the earliest
+       `source_line` is kept.
+     - **Dates:** a date is applied only with a spoken due phrase; with
+       none, `due` is unchanged.
+     - **Minor:** set on actions only; ignored on decisions and questions.
+     - **Fixed items:** edited (`draft = 0`) and linked (`origin_item`)
+       items are untouched.
+     - **Failures:** a database error rolls back with nothing half-applied;
+       a provider failure leaves the items byte-identical.
+   - Daemon test in `src/daemon/session.rs` `command_tests`:
+     - Extend `provider_server` (~8407) to serve N requests and count them,
+       or add a sibling helper.
+     - Set up a team meeting with a transcript and a saved chunk.
+     - Meeting end sends exactly one item-consolidation request, which can
+       be recognised by `ITEMS_PROMPT` in the request body. Regenerate
+       sends zero.
+     - The existing `regenerate_without_transcript_keeps_title_and_duplicate_items`
+       (~12336) is not enough, because it never reaches the call site.
    - Verify: `cargo test -p nixarchy-meetingai recap::` and
-     `cargo test -p nixarchy-meetingai session::` → pass. The
-     Regenerate-never-merges test (~12340-12376) stays green.
+     `cargo test -p nixarchy-meetingai session::` → pass.
    - Traps:
      - never hold the `db(...)` closure across the model call;
      - interview and local-only rules come from the provider already chosen
@@ -182,17 +234,33 @@ followed without opening the intent or spec.
 
 5. **UI** (`shell/ItemsPanel.qml` ~109-135, `shell/Library.qml` ~855-865,
    `shell/tests/fake-daemon.py` team fixture ~403).
-   - **ItemsPanel:** filter `!i.minor` in `grp.rows`. Under the action
-     group, add a "Mentioned (n)" toggle row: `UiText` plus a `MouseArea`
-     with focus and Enter/Space handling, and an `Accessible` name. It
-     expands a Repeater over the minor actions, using the same row delegate
-     (factor it into a `Component` if it is duplicated).
-   - **Library:** order non-minor first. Show minor rows with
-     `opacity: root.theme.dim` and the suffix " · mentioned".
-   - **Fixture:** add one minor action to `ITEMS` in the team scenario.
-   - Verify: `bash shell/tests/lint.sh`, then
-     `SCENARIO=team SCALE=100 bash shell/tests/live-shots.sh "$out"` inside
-     `nix develop .#shell`. The crop shows "Mentioned (1)" collapsed.
+   - **ItemsPanel:**
+     - Add `minorRows` (minor actions) beside `grp.rows` (non-minor), and
+       make the group visible when `rows.length + minorRows.length > 0`,
+       so it still shows when every action is minor.
+     - Under the action group, add a "Mentioned (n)" toggle row: `UiText`
+       plus a `MouseArea`, with focus, Enter/Space handling and an
+       `Accessible` name.
+     - The toggle expands a Repeater over `minorRows` that uses the same row
+       delegate; factor it into a `Component` if it is duplicated.
+     - Decisions and questions are never minor, so their groups are unchanged.
+   - **Library:**
+     - Show non-minor items as today.
+     - Add the same collapsed "Mentioned (n)" toggle with its Repeater of
+       minor actions. This follows the approved spec; it is not always-visible
+       dimmed rows.
+   - **Fixtures** (`shell/tests/fake-daemon.py`):
+     - add one minor action to `ITEMS` in the team scenario;
+     - add a variant where every action is minor;
+     - add one minor action to the Library's items data.
+   - Verify:
+     - Inside `nix develop .#shell`, run `bash shell/tests/lint.sh`, then
+       `SCENARIO=team SCALE=100 bash shell/tests/live-shots.sh "$out"`.
+     - The Items crop shows "Mentioned (1)" collapsed.
+     - Add a step to the team scenario that activates the toggle with the
+       keyboard and checks that the minor row appears, using the same
+       mechanism `keys.sh` uses.
+     - Check the all-minor variant and the Library view the same way.
    - Traps:
      - never start Quickshell directly; use the `shell/tests` scripts,
        which run headless;
@@ -201,20 +269,35 @@ followed without opening the intent or spec.
      - honour `reduceMotion` if the expansion animates.
 
 6. **Eval** (`examples/items_eval.rs`, `docs/eval/2026-12-items-consolidation.md`).
-   - The example reads an `items.list` JSON file and `--date YYYY-MM-DD`.
-   - It loads the provider config the same way `examples/accuracy_replay.rs`
-     or the daemon does; read those before writing anything new.
-   - It inserts the items into an in-memory `Database`, runs
-     `consolidate_items`'s prompt, parse and apply, and prints before/after
-     counts per kind: owned, minor, and the owned actions whose owner no
-     longer appears on any non-minor action.
-   - The manager runs it on `4c8c888f`, `0ee5644e`, `51f331ba` and
-     `c523082b`. Dumps go to the scratchpad only, never the repo, and are
-     made with `nixarchy-meetingai ctl --agent items.list`.
-   - Write the counts, without item text, to the eval doc.
+   - No provider code goes in the example. It has two modes, so the
+     manager drives the model:
+     - `--prompt <items.json> --date YYYY-MM-DD` prints the prompt.
+     - `--apply <items.json> --date … --reply <file>` applies the reply and
+       prints the report.
+   - **Reconstruction.**
+     - Insert the dumped items into an in-memory `Database`, keeping their
+       ids, kinds, owners, dues, `origin_item` and `source_line`.
+     - Set `draft = 1` on every open item without `origin_item`. Stored
+       items are already finalized, so this assumes the user edited none.
+     - Print the eligible count, and label the output "reconstruction".
+   - **Report** (uses `Applied`'s mapping):
+     - counts per kind before and after: total, owned, minor;
+     - skipped groups;
+     - for every original owned action, its survivor (itself or its
+       merge target) and whether that survivor is a non-minor action with
+       the same owner.
+   - **Manager run, for each of `4c8c888f`, `0ee5644e`, `51f331ba` and `c523082b`:**
+     ```bash
+     nixarchy-meetingai ctl --agent items.list "$(jq -nc --arg m <id> '{meeting:$m}')" | jq .data > "$scratch/<id>.json"
+     ```
+     Then run `--prompt`, pipe the prompt to the user's notes provider CLI
+     (`claude -p`, subscription login), and run `--apply` on the reply.
+     Dumps and replies stay in the scratchpad, never in the repo.
+   - Write only counts and pass/fail, with no item text, to the eval doc.
    - Verify:
      - ≤ 15 non-minor actions per standup;
-     - zero owned actions lose their owner;
+     - zero owned actions whose survivor is not a non-minor action with the
+       same owner;
      - if either target fails, stop and report before merging.
    - Traps:
      - meeting content must never be committed;
@@ -247,3 +330,13 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 8 findings
+- codex r1 F1 [blocker] Conflicting owners are lost on merge, and the eval checks owners globally, not per item => fixed (conflict-skip rule plus per-item survivor mapping in steps 3 and 6; spec amended)
+- codex r1 F2 [blocker] The historical dumps are already finalized, so the replay rule, the meeting argument, the provider input and helper visibility are all undefined => fixed (step 6 reconstruction, `pub` helpers, manager-driven prompt/reply)
+- codex r1 F3 [blocker] A user can edit an item while the model is answering; the invalid-id rule conflicted with the spec => fixed (sent-and-still-eligible check inside the transaction, per-group skip; spec amended)
+- codex r1 F4 [blocker] `reconcile` can undo the protections, and `minor` has no merge rule => fixed (protection boundary defined in the spec; `merge_into` makes the result minor only if both were)
+- codex r1 F5 Library rows contradicted the spec, and an all-minor Actions group would disappear => fixed (step 5: collapsed group in both views, visibility rule, actions only)
+- codex r1 F6 Model-chosen merge directions and dates were not enforced => fixed (direction rule, date only with a spoken phrase, synthetic-reply tests)
+- codex r1 F7 The helper name clashed with `consolidate_prompts`, and the parser could not read an unfenced array => fixed (`item_consolidation_prompts`, own parser returning `Err`)
+- codex r1 F8 The cited Regenerate test never reaches the new call site => fixed (daemon test counting provider requests at meeting end vs Regenerate)

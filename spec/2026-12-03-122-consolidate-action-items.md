@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 122
 intent: intent/2026-12-03-122-consolidate-action-items.md
 ---
@@ -73,19 +73,41 @@ changed.
 The prompt asks for about 10 non-minor actions at most, and for no
 invented owners or dates.
 
-**Applying the reply.** Done in Rust, in one transaction. Every id is
-validated against the candidate set, and unknown or fixed ids are ignored.
-- **Merge:** reuse the union logic already in `reconcile`, extracted into
-  a shared `merge_into(keep, gone)`. The earliest `source_line` wins,
-  status/owner/due/origin are unioned, then the merged-away item is deleted.
-- **Minor:** set the new `minor` flag.
-- **Due date:** when `due_date` parses as a date, store `due` as
-  `"YYYY-MM-DD (original phrase)"`. It sorts as a date and keeps the
-  spoken words. The model never rewrites item text.
+**Applying the reply.** Done in Rust, in one transaction, checked group by
+group (revised after the plan review).
 
-**Failure is a no-op.** If the provider errors, the reply does not parse,
-or an id is invalid, items stay as they were. A warning is logged and the
-notes still generate. Then `reconcile` and `finalize` run exactly as today.
+**When a group is skipped.** The whole group is skipped and the other
+groups still apply when any of these holds:
+- an id was not sent to the model as a candidate;
+- an id is no longer a candidate when the write transaction runs. The user
+  may have edited it while the model was answering;
+- an id is used twice;
+- the merge direction is not allowed. Only same kind, or an action folded
+  into a decision, is allowed;
+- the merge joins two different non-empty owners, or two different
+  non-empty due phrases. Ownership is never discarded.
+
+**What a group that passes does:**
+- **Merge:** reuse the union logic already in `reconcile`, extracted into a
+  shared `merge_into(keep, gone)`. The earliest `source_line` wins,
+  status/owner/due/origin are unioned, then the merged-away item is deleted.
+- **Minor:** only actions can be minor; the flag is ignored on decisions
+  and questions.
+- **Due date:** only when the item already has a spoken due phrase.
+  `due` becomes `"YYYY-MM-DD (original phrase)"`. It sorts as a date and
+  keeps the spoken words. The model never rewrites item text.
+
+**Failure is a no-op for the whole pass.** If the provider errors or the
+reply does not parse, items stay as they were. A warning is logged and the
+notes still generate. Then `reconcile` and `finalize` run as today.
+
+**Protection boundary.**
+- The protections above apply to this new pass.
+- The existing `reconcile` keeps its current behaviour, including merging
+  an edited near-identical duplicate (test at `src/ai/recap.rs:1105`);
+  changing that is out of scope.
+- When `reconcile` merges two items, the result is minor only if both
+  were minor, so it can never hide a real action.
 
 ### 2. User edits are protected
 
@@ -169,11 +191,16 @@ prints counts before and after.
 - **Database test:** migration adds `minor` to an old database;
   `items::update` clears `draft`; `open_for_series` skips minor items.
 - **Eval:** `items_eval` on the four standups (`4c8c888f`, `0ee5644e`,
-  `51f331ba`, `c523082b`) with the configured provider. Targets:
+  `51f331ba`, `c523082b`). Targets:
   - ≤ 15 non-minor actions each;
-  - every action that had an owner before is still a non-minor action,
-    or merged into one that carries that owner;
-  - the result is recorded in `docs/eval/`.
+  - every action that had an owner before maps to a surviving non-minor
+    action with that same owner. This is checked per original item, through
+    the merge mapping.
+  - The result is recorded in `docs/eval/`.
+
+  This is a reconstruction. The stored items are already finalized, so the
+  eval treats every open, unlinked item as a candidate, as if the user had
+  edited nothing, and reports how many were eligible.
 - **Shell:** a headless check through `headless.sh` that the Items panel
   renders the "Mentioned (n)" row; QML lint as the repo already does.
 - `cargo test`, `cargo clippy`, `nix build` green.
