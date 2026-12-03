@@ -3,14 +3,14 @@ status: draft
 issue: 127
 spec: spec/2026-12-03-127-desktop-polish.md
 coders:
-  2: claude    # independent: Rust-only export frontmatter (export.rs plus export_meeting), disjoint from the QML and Nix steps; a worker runs it while the manager does steps 3–6
+  2: claude    # independent and heavy: Rust-only export frontmatter (export.rs plus export_meeting), disjoint from the QML and Nix steps; a worker runs it while the manager does steps 3–6
 tiers:
-  1: "standard — the event flag that decides whether a local-only interview's summary can be copied; privacy invariant with a daemon test"
-  2: "standard — new frontmatter fields and quoting, export.rs plus export_meeting, with render and export tests"
+  1: "heavy — the event flags and the notes.summary command decide whether a local-only interview's notes reach the clipboard; red run required"
+  2: "heavy — decides whether attendee names of an interview reach an export file; red run required"
   3: "standard — one copy helper and three button sites in QML, checked by a headless harness"
-  4: "standard — two-action notification, overlay payload and Library selection by id, with a fake-daemon scenario"
-  5: "light — one IdleInhibitor in BarWidget.qml, checked by the harness"
-  6: "light — two opt-in HM options and their Lua lines, a flake check and the regenerated README options"
+  4: "heavy — the notification path that copies meeting notes to the clipboard, with privacy rechecked at click time; red run required"
+  5: "standard — an IdleInhibitor on its own mapped 1×1 surface while recording, checked by the harness"
+  6: "standard — two independent opt-in HM options and their Lua lines, a new flake check covering four combinations, and the regenerated README options"
 reviewers:
   - codex      # plan reviewer (manager is Claude): read-only second-opinion on this draft
   - codex-diff # diff reviewer: Claude (manager and worker) implements every step; a fresh Codex review gets only the plan, the diff and the contract
@@ -22,9 +22,9 @@ files:
   - shell/NowCard.qml
   - shell/Transcript.qml
   - shell/Library.qml
+  - src/daemon/protocol.rs
   - shell/Service.qml
   - shell/Overlay.qml
-  - shell/BarWidget.qml
   - shell/tests/fake-daemon.py
   - shell/tests/smoke.sh
   - shell/tests/harness-desktop.qml   # new: copy, notes-ready and idle-inhibit checks
@@ -60,13 +60,18 @@ followed without opening the intent or spec.
     no notification.
   - **Open** brings up the overlay at that meeting's notes through a new
     `Overlay.showMeeting(id)`.
-  - **Copy summary** fetches `notes.get` and copies its text.
+  - **Copy summary** is offered only when the event says `local === false`
+    (a missing flag means no Copy). The click sends a new
+    `notes.summary {meeting}` command. The daemon rechecks the meeting's
+    privacy at that moment and refuses a local-only meeting. Agents and
+    MCP cannot call it.
   - A local-only interview gets the notification without Copy summary.
-  - The title comes from `session.list` (the spec's first option); the
-    event gets no title.
-- **Idle inhibit:** a Quickshell `IdleInhibitor` on the bar widget's
-  window, `enabled` while recording. Always on, no option. Fallback if the
-  bar has no window: the overlay window.
+  - The title comes from `session.list` when the meeting is among its 40
+    newest, otherwise the text "Notes ready" alone. The event gets no
+    title.
+- **Idle inhibit:** a Quickshell `IdleInhibitor`, `enabled` while
+  recording. Always on, no option. It is bound to a mapped surface (see
+  gap 3).
 - **Layer rules:** `hl.layer_rule` lines for namespace
   `nixarchy-meetingai` in the generated `meetingai-binds.lua`, behind two
   HM options that default to off: `layerRules.noAnimation`
@@ -75,8 +80,10 @@ followed without opening the intent or spec.
 - **Export frontmatter:** three additive keys, quoted with the existing
   `q`:
   - `attendees:` the stored attendees as `"[[Name]]"`, omitted for
-    interviews (a linked candidate or mode `interviewer`), which keep the
-    `candidate` field;
+    interviews, using the predicate the repository already uses for
+    privacy (`src/db/repos/meetings.rs:422`): mode `interview` or
+    `interviewer`, or a linked candidate. Interviews keep the `candidate`
+    field;
   - `series:` `"[[‹series name›]]"` when the meeting is in a series;
   - `tags:` `meetingai`, the mode with `_` as `-`, and a series slug when
     there is a series.
@@ -98,25 +105,50 @@ These need the owner's eye at plan approval:
    takes one action plus "Not now". The notifier gains a list of action
    ids, so Open and Copy summary can both be offered. Existing offers keep
    their single action.
+3. **Which surface the inhibitor uses.** An inhibitor only works on a
+   mapped surface. The bar can be hidden or absent, and the overlay is
+   mapped only while open. Rather than detecting whether the bar is
+   visible, the inhibitor always uses the spec's named fallback: a 1×1
+   transparent layer surface owned by `Service.qml`, mapped only while
+   recording, with an empty input region. It works the same whether the
+   bar is shown, hidden or missing. The smaller alternative, the bar
+   window only, fails when the bar is hidden.
+4. **Opening a meeting by id.** #125's plan adds the same
+   `Overlay.open({"meeting": id})` payload and `Overlay.showMeeting(id)`.
+   They select by id, whether or not the meeting is in the loaded list.
+   Whichever lands first defines them, and the other reuses them after
+   the rebase.
 
 ## Steps
 
-1. **`notes.updated` final and local flags.**
+1. **`notes.updated` final and local flags, and `notes.summary`.**
    Files: `src/daemon/session.rs`: `NotesJob` (line 621), its `Drop`
-   (lines 648–668, the emit at 662–666), and the `NotesArtifact` record
-   (line 616) that holds `local`.
+   (lines 648–668, the emit at 662–666), the `NotesArtifact` record
+   (line 616) that holds `local`, `meeting_privacy` (line 2113), the
+   dispatch near `"notes.get"` (line 7967) and the agent and MCP gates
+   (lines 7427–7500). `src/daemon/protocol.rs` (`MeetingArg`).
    Deps: none.
    - In `Drop`, take the artifact from `g.artifacts.remove(&self.meeting)`
      before emitting. For `NotesJobKind::Finalize`, emit
      `{"meeting", "status", "final": true, "local": artifact.local.unwrap_or(true)}`.
      Regenerate keeps today's payload, with no `final` and no `local`.
+   - `notes.summary {meeting}` returns `{text}`, the same text as
+     `notes.get`. It refuses, with `local_only: …`, when `meeting_privacy`
+     now says local-only or cannot decide (`None`). It is not added to the
+     agent or MCP allowlists, so both refuse it.
    - Tests, with invented text:
      - a finished meeting emits one `notes.updated` with `final: true`
        and `local: false`;
      - Regenerate emits it without `final`;
-     - a local-only interview's final event has `local: true`.
+     - a local-only interview's final event has `local: true`;
+     - `notes.summary` returns the text for an ordinary meeting;
+     - it refuses after `candidate.local_only {on: true}` is set once the
+       meeting has stopped;
+     - it refuses for an agent and for MCP.
 
      Use `d.subscribe()`, as the tests at about line 8219 do.
+   - Red run: the `notes.summary` refusal test, with the privacy recheck
+     removed, must fail.
    - Verify: `devenv shell -- cargo test --lib session::`.
    - Traps:
      - The `Drop` runs under `inner.lock()`, so don't call anything there
@@ -144,8 +176,10 @@ These need the owner's eye at plan approval:
      Each value goes through `q`, and a key is left out when its value is
      empty.
    - `export_meeting` fills them inside the snapshot transaction:
-     - `meetings::attendees(c, &id)`, left empty when `candidate.is_some()`
-       or `mode == "interviewer"`;
+     - `meetings::attendees(c, &id)`, left empty when
+       `matches!(mode, "interview" | "interviewer") || candidate.is_some()`.
+       This is the predicate of `meetings::recent_corrections`
+       (`meetings.rs:422`).
      - `items::meeting_series(c, &id)` then `items::series_get` for the
        name;
      - tags: `["meetingai", mode.replace('_', "-"), slug(series)]`, where
@@ -157,9 +191,16 @@ These need the owner's eye at plan approval:
      - a name with a quote or `]` stays valid YAML (through `q`);
      - the tags and the slug;
      - an interview fixture has no `attendees` but keeps `candidate`.
-     - An `export_meeting` test checks that the attendees and series
-       stored for a team meeting appear in `notes.md`. Use
-       `exported_pair` near line 15897 as the model.
+     - End to end, through `export_meeting` with stored attendees, read
+       `notes.md` for four cases (use `exported_pair` near line 15897 as
+       the model):
+       - a team meeting in a series shows `attendees`, `series` and
+         `tags`;
+       - `interview` mode with no candidate has no attendee name;
+       - `interviewer` mode has none;
+       - a `general` meeting with a linked candidate has none.
+   - Red run: the `interview` mode case, with only the candidate check,
+     must fail.
    - Verify:
      ```bash
      devenv shell -- cargo test --lib export
@@ -179,12 +220,15 @@ These need the owner's eye at plan approval:
    - `Client.copy(text)` sets `Quickshell.clipboardText = text`, so there
      is one place to read it back in tests.
    - **NowCard:** `IconButton { objectName: "copyAnswer" }` under the
-     answer, visible when `now.body !== ""` and not answering. It copies
-     `daemon.stripCites(now.body, …)`, the Markdown without the cite
-     markers and without `themedLinks`.
+     answer, visible as soon as `now.body !== ""`, while streaming too.
+     It copies `daemon.stripCites(now.body, …)`, the Markdown without the
+     cite markers and without `themedLinks`.
    - **Transcript:** `IconButton { objectName: "copyLine"; text: "Copy" }`
-     in `acts`, before Correct. It copies `row.body` and closes the row
-     actions as the others do.
+     in `acts`, before Correct. It copies `row.body`. A shortened row
+     (`row.shortened`, whose body is a preview plus a notice) instead
+     fetches `transcript.get {around: lineId, limit: 1}` and copies that
+     line's saved `text`. Copy does not close the row actions, so
+     "Copied" stays visible. They close after the 1.5 s feedback.
    - **Library:** `IconButton { objectName: "copyNotes"; text: "Copy notes" }`
      in the notes header, visible when `notesPhase === "ready"`. It copies
      `root.notes`.
@@ -192,8 +236,12 @@ These need the owner's eye at plan approval:
      using a `Timer` in the button's scope. No shared state.
    - New `shell/tests/harness-desktop.qml`, loaded by `smoke.sh`. For each
      button, click it, check `Quickshell.clipboardText` (or a spy on
-     `Client.copy` if the headless compositor gives no clipboard) and the
-     "Copied" text, then check that it reverts.
+     `Client.copy` if the headless compositor gives no clipboard), check
+     that the "Copied" text is visible, then check that it reverts.
+     Further cases:
+     - a shortened line copies the full saved text from the fake
+       `transcript.get`;
+     - a streaming answer with text shows Copy.
    - Verify:
      ```bash
      nix develop .#shell -c bash shell/tests/lint.sh
@@ -211,43 +259,66 @@ These need the owner's eye at plan approval:
    at line 120, `showLibrary` at 129); `shell/Library.qml` (`select` at
    line 154, `load` at 406); `shell/tests/fake-daemon.py`;
    `shell/tests/smoke.sh`; `harness-desktop.qml`.
-   Deps: 1 (event contract), 3 (`Client.copy`).
-   - **Client:** a new `signal notesReady(var meeting, bool local)`,
+   Deps: 1 (event and `notes.summary` contract), 3 (`Client.copy`).
+   - **Client:** a new `signal notesReady(var meeting, var local)`,
      emitted when `notes.updated` has `final === true` and
      `status === "ready"`. It is emitted besides the existing
-     `notesUpdated`.
+     `notesUpdated`. `local` is passed as received, which may be
+     undefined.
    - **Service:**
-     - `onNotesReady`: `session.list`, find the title by id (fall back to
-       "your meeting"), then notify "Notes ready: ‹title›".
+     - `onNotesReady`: `session.list`, find the title by id, then notify
+       "Notes ready: ‹title›". A meeting outside the newest 40 gets
+       "Notes ready" alone.
      - Actions: `open=Open`, plus `copy=Copy summary` only when
-       `!local`.
+       `local === false`.
      - The notifier gets an `actions` list. Its stdout handler calls
        `root.act` when the printed id is in the list. The single-action
        callers are unchanged.
      - `act("open", …)`: `root.shell.summon("nixarchy.meetingai",
        JSON.stringify({ meeting: id }))`.
-     - `act("copy", …)`: `notes.get {meeting}`, then `client.copy(text)`
-       when ok.
+     - `act("copy", …)`: `notes.summary {meeting}`, then
+       `client.copy(text)` only when ok. On a refusal the clipboard is
+       untouched and a plain notification says the notes stay private.
    - **Overlay:** `open(payloadJson)` parses the payload (a bad payload is
-     ignored). With `meeting`, it calls the new
-     `showMeeting(id) { showLibrary("restore"); lib.selectById(id); }`.
-   - **Library:** `selectById(id)` selects the row in `root.sessions`.
-     When the row is missing, it remembers the id, and `load()`'s reply
-     selects it once.
+     ignored). With `meeting`, it calls
+     `showMeeting(id) { showLibrary("restore"); lib.selectById(id); }`,
+     shared with #125 (gap 4).
+   - **Library:** `selectById(id)` selects by id without needing the
+     list. It calls `select(row)` with the row from `root.sessions` when
+     present, else `select({id, kind: "meeting", title: ""})`. The header
+     title falls back to "this meeting". It works the same when the
+     Library is already open on `restore`. `select` already fetches the
+     notes by id.
    - **Fake daemon:**
      - `--notes-ready` casts `notes.updated` with `final: true`,
        `status: "ready"`, `local: false`;
      - `--notes-ready-local` casts the same with `local: true`;
      - a non-final cast and a `failed` cast as negatives.
 
-     A fake `notify-send` on `PATH` (as the existing offer checks do)
-     records the argv.
-   - `smoke.sh` checks:
-     - the notification command has Open and Copy summary and the title;
-     - the local case has no Copy;
+     - `notes.summary`, with a switch that makes it refuse;
+     - a meeting absent from `session.list`.
+   - **The `notify-send` stub** (`shell/tests/smoke.sh:8–11`) is
+     rewritten:
+     - it writes each argument on its own NUL-separated record, so
+       argument boundaries survive;
+     - it prints an action id chosen through an environment file (empty
+       means dismissed), so the notifier's routing is exercised.
+   - `smoke.sh` checks, with distinct invented title and recap fixtures:
+     - the exact argv: `-A open=Open -A copy=Copy summary -A no=Not now`,
+       and the body is exactly "Notes ready: ‹title›", with the recap text
+       nowhere in it;
+     - a `local: true` event and a missing `local` give no Copy;
      - non-final and failed casts send nothing;
-     - Open selects the meeting in the Library;
-     - Copy puts the notes text on the clipboard.
+     - an out-of-list meeting gives the bare "Notes ready";
+     - choosing Open selects the meeting, both when it is outside the 40
+       and when the Library is already open;
+     - choosing Copy puts the recap on the clipboard;
+     - Copy with `notes.summary` refusing (local-only switched on after
+       the notification) leaves the earlier clipboard value;
+     - dismissing does nothing;
+     - the existing `take` offer still routes to `start`.
+   - Red run: Copy with the refusing `notes.summary`, with the `r.ok`
+     check removed, must fail.
    - Verify: lint and smoke, as in step 3.
    - Traps:
      - Check whether `summon` passes its payload to `Overlay.open`
@@ -257,16 +328,26 @@ These need the owner's eye at plan approval:
      - Interviews never get a Copy action.
 
 5. **Idle inhibit.**
-   File: `shell/BarWidget.qml` (imports at lines 4–8).
-   Deps: none.
-   - `import Quickshell.Wayland`;
-     `IdleInhibitor { objectName: "idleInhibit"; window: root.QsWindow.window; enabled: client.recording }`.
-   - If `QsWindow.window` is null in the bar, which is plugin-hosted, fall
-     back to the overlay's `PanelWindow` in `Overlay.qml` (namespace at
-     line 281), and record it under Deviations.
-   - `harness-desktop.qml` checks that `enabled` follows the fake daemon's
-     recording state.
+   File: `shell/Service.qml` (imports at lines 1–4).
+   Deps: 3 (`harness-desktop.qml`).
+   - `import Quickshell.Wayland`. A `PanelWindow` with `objectName:
+     "inhibitSurface"`, configured as follows:
+     - 1×1, transparent;
+     - `visible: client.recording`;
+     - `WlrLayershell.layer: WlrLayer.Background`;
+     - `WlrLayershell.namespace: "nixarchy-meetingai-inhibit"`, so
+       step 6's rules never match it;
+     - `exclusionMode: ExclusionMode.Ignore`;
+     - `mask: Region {}`, so it takes no input.
+
+     Add `IdleInhibitor { objectName: "idleInhibit"; window: inhibitSurface; enabled: client.recording }`.
+   - `harness-desktop.qml` checks, with the bar and the overlay both
+     hidden:
+     - while recording, the surface is visible (mapped) and the inhibitor
+       is enabled on it;
+     - after stop, both are off.
    - Verify: lint and smoke.
+   - Trap: no BarWidget change. The bar may be absent.
 
 6. **Layer rules.**
    Files: `nix/hm-module.nix` (options near `keybindings` at line 334;
@@ -280,9 +361,12 @@ These need the owner's eye at plan approval:
      and/or
      `hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, blur = true })`.
      Use the same form as Omarchy's `default/hypr/apps/omarchy-shell.lua`.
-   - `flake.nix`: a check `hm-layer-rules` asserting that `minimal`'s
-     `hypr/meetingai-binds.lua` has no `layer_rule`, and that an
-     evaluation with both options on has both rules.
+   - `flake.nix`: a check `hm-layer-rules` that evaluates four
+     combinations and asserts the rules in `hypr/meetingai-binds.lua`:
+     - both off: no `layer_rule`;
+     - only `noAnimation`: the `no_anim` rule and no `blur`;
+     - only `blur`: the `blur` rule and no `no_anim`;
+     - both on: both rules.
    - Regenerate the README options:
      `nix build .#docs`, then paste between the markers. The
      `docs-match` check enforces this.
@@ -299,7 +383,7 @@ These need the owner's eye at plan approval:
 - The merge order is 125 → 126 → 127. Before each step that touches a
   shared file, rebase on `main` if an earlier PR has merged.
 - Resolve conflicts by keeping both sides. The notifier change in step 4
-  must keep #125's discard offer working.
+  must keep #125's discard offer (with its `no=Keep` button) working.
 
 ## Post-merge
 
@@ -339,3 +423,12 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 7 findings
+- codex r1 F1 [blocker] Step 2 leaks attendees for an `interview`-mode meeting without a candidate => fixed (plan: the `meetings.rs:422` predicate, end-to-end `export_meeting` tests per case, red run)
+- codex r1 F2 [blocker] Copy summary trusts finalize-time privacy and can copy after a switch to local-only => fixed (plan: Copy only when `local === false`; `notes.summary` rechecks privacy at click time, refused for agents and MCP; missing-flag and switch tests keep the clipboard)
+- codex r1 F3 The inhibitor can be enabled with no mapped surface when the bar and overlay are hidden => fixed (plan: always a 1×1 transparent surface mapped while recording; step 5 depends on 3; test with both hidden)
+- codex r1 F4 Open fails for meetings outside session.list's 40 or when the Library is already open => fixed (plan: `selectById` selects by id without the list, shared `Overlay.showMeeting(id)` with #125; tests for both cases)
+- codex r1 F5 Copy feedback hidden, shortened lines copied as preview, answer Copy waits for streaming => fixed (plan: row actions stay open for the feedback; shortened rows fetch the saved line through `transcript.get around`; answer Copy shows once it has text)
+- codex r1 F6 The notify-send stub flattens argv and returns no action, so routing and title-only content are untested => fixed (plan: NUL-separated argv, chosen action returned; exact text with distinct title and recap fixtures; Open, Copy, dismissal and take→start)
+- codex r1 F7 Tiers understate the privacy steps and step 6 => fixed (plan: steps 1, 2 and 4 heavy with red runs; step 6 standard with four option combinations)
