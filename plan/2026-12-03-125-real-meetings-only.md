@@ -3,14 +3,14 @@ status: draft
 issue: 125
 spec: spec/2026-12-03-125-real-meetings-only.md
 coders:
-  5: claude    # independent: the shell works against the fake daemon with the event and field names fixed below, so it runs while the manager does steps 1-4 (Sonnet worker)
+  5: claude    # independent: the shell works against the fake daemon with the event, field and command names fixed below, so it runs while the manager does steps 1-4 (Sonnet worker)
 tiers:
   1: "heavy — additive migration on the user's encrypted database"
-  2: "standard — a sticky flag set in three daemon paths, with daemon tests"
-  3: "heavy — the rule gates a one-click delete; a wrong rule offers a real meeting for deletion"
+  2: "standard — a sticky flag set in four daemon paths and reconciled at finish, with daemon tests"
+  3: "heavy — a daemon-guarded one-click delete; a wrong rule or a race deletes a real meeting"
   4: "light — one extra condition on the title gate, one test, one file"
-  5: "standard — new notification and Library row that send delete commands, checked by the headless suite"
-  6: "light — one documentation line in the agent skill"
+  5: "standard — new notification and Library row; the daemon owns the delete invariant, checked by the headless suite"
+  6: "light — one documentation sentence in the agent skill"
   7: "light — read-only measurement and a doc note, no code; needs the owner"
 reviewers:
   - codex      # plan reviewer (manager is Claude): read-only second-opinion on this draft
@@ -19,7 +19,9 @@ files:
   - plan/2026-12-03-125-real-meetings-only.md
   - src/db/mod.rs
   - src/db/repos/meetings.rs
+  - src/daemon/mod.rs
   - src/daemon/session.rs
+  - src/daemon/protocol.rs
   - shell/Client.qml
   - shell/Service.qml
   - shell/Overlay.qml
@@ -45,29 +47,35 @@ followed without opening the intent or spec.
   - `0`: neither was;
   - `NULL`: unknown (every meeting recorded before this change). Unknown
     counts as present, so old meetings are never offered for discard.
-- **Sticky flag.** `Recording` gains `signal: bool`, set at start, in
-  `on_call_reading` on a `call == "call"` reading, and in
-  `calendar_refresh` when an event is current. A resumed meeting can only
-  go from 0 to 1, never back, and a NULL meeting stays NULL unless a
-  signal arrives.
-- **Discard rule** (one function, used by the event and by `notes.get`).
-  A meeting is discardable when all of these hold:
-  - `signal = 0`;
+    SQL tests it as `signal IS 0`, never `signal = 0`, so NULL can never
+    read as "no signal".
+- **Sticky flag.** `Recording` gains `signal: bool`, set at start when
+  `owns_call` holds (the existing `for_call`) or a calendar event is
+  current, during recording on a `call == "call"` reading and when a
+  calendar event becomes current. A resumed meeting can only go from 0 to
+  1, never back, and a NULL meeting stays NULL unless a signal arrives.
+- **Discard rule** (one function, used by the event, `notes.get` and the
+  discard command). A meeting is discardable when all of these hold:
+  - `signal IS 0`;
   - fewer than 10 lines **or** under 120 seconds;
   - not an interview: no linked candidate, and mode not `interviewer`;
-  - not being recorded.
+  - **pending the owner's confirmation:** mode not `interview` either
+    (the user being interviewed). Recommended: exclude it, as an
+    interview is a real meeting even without a call app. The plan
+    implements the exclusion; if the owner declines, it is one line in
+    the SQL and one test;
+  - not being recorded, and no deletion guard holds (step 3).
 - **Event.** `meeting.discardable {meeting}`: the id only, no title and
   no text.
 - **Notification** (`shell/Service.qml`, the existing `offer()`):
   "‹title› looks like it wasn't a meeting." with **Discard** and
   **Keep**. Ignoring it or Keep keeps the session.
-- **Discard reuses the delete paths.** `session.delete.preview`; no
-  tracked export → `session.delete {id}`; a tracked export → open the
-  overlay at that meeting's notes, where the Library's existing
-  confirmation (`deleteSession`) handles the export.
+- **Discard reuses the delete paths**, behind a daemon guard (planning
+  decision below): no tracked export → the meeting is deleted; a tracked
+  export → the overlay opens at that meeting's notes, where the Library's
+  existing confirmation (`deleteSession`) handles the export.
 - **Notes view.** `notes.get` gains `discardable: bool`; the Library
-  notes header then shows "Not a meeting?" with **Discard** (the existing
-  `deleteSession`).
+  notes header then shows "Not a meeting?" with **Discard**.
 - **Title.** No AI title below 3 spoken lines; the session keeps
   "Session · HH:MM" and the provider is not called.
 - **Line order.** No code change. `spoken()` already sorts by
@@ -75,37 +83,86 @@ followed without opening the intent or spec.
   paging. The agent skill documents that rows come in arrival order and
   `t0` orders them in time.
 - **Voice assistant.** Read-only `pw-dump` measurement into
-  `docs/eval/2026-12-voice-assistant-capture.md`, plus a follow-up
-  issue. No capture code changes.
+  `docs/eval/2026-12-voice-assistant-capture.md`, plus a follow-up issue
+  that picks one of three fixes:
+  1. route the assistant to its own sink, so the captured monitor never
+     carries it;
+  2. record per node with `pw-record` and leave the assistant's node out;
+  3. drop "them" lines while the assistant reports that it is speaking.
 
-## Planning decisions (from reading the code)
+  No capture code changes in this task.
 
-- **When the event is sent.** Not at the moment of stop: right after
-  stop the Finalize notes job holds `g.artifacts[meeting]`, and
-  `check_meeting_delete` (`src/daemon/session.rs:5959`) refuses a delete
-  with "The meeting's notes are still processing". A Discard clicked in
-  the first seconds would fail. The event is emitted from
+## Planning decisions (from reading the code and the review)
+
+- **`session.discard {id}`, a new daemon command** (codex r1 F1). The
+  shell never chains preview and delete for a discard. The daemon checks,
+  in one critical section under the same locks as `session_delete`
+  (`src/daemon/session.rs:5934`: `inner` plus `exporting.try_lock`):
+  - `check_meeting_delete` (`:5959`): not recording, not finishing, no
+    Finalize/Regenerate job (`g.artifacts`), no rolling job
+    (`g.rolling`), not already deleting, not the meeting a recording is
+    reopening;
+  - the meeting is not in `g.unsaved_signal` (below);
+  - `meetings::discardable` (which includes: no candidate);
+  - `exports::tracked` is `None`.
+
+  If all hold, `delete_session_rows`. A tracked export gives the error
+  `needs_confirmation: This meeting has an exported file.`; any other
+  failed condition gives `not_discardable: …`. It never routes to
+  candidate deletion. It is not on the agent allowlist
+  (`src/daemon/session.rs:7432`) and MCP never sends it, so agents and
+  MCP are refused. Ordinary manual deletion (`session.delete`,
+  `session.delete.preview`) is unchanged.
+- **One guard function, `discard_allowed(g, id) -> bool`**: the first
+  three bullets above. The offer, `notes.get`'s `discardable` and
+  `session.discard` all use it, so the offer only appears when a discard
+  would succeed at that moment (codex r1 F4).
+- **When the event is sent.** Not at the moment of stop: right after stop
+  the Finalize job holds `g.artifacts[meeting]`, and deletion is refused
+  with "notes are still processing". The event is emitted from
   `NotesJob::drop` (`:648`) for a `Finalize` job, right after
-  `g.artifacts.remove`, when the delete would succeed. This is still the
-  end-of-meeting flow; the spec's "at stop" is met as "when the stop has
-  finished saving".
-- **When the flag is written.** At start (for a new meeting `0` or `1`,
-  for a resumed one only `1`) and again whenever it turns true during
-  recording, not only in `finish_recording`. A crash mid-meeting then
-  keeps the signal. `finish_recording` needs no change.
-- **Title of the notification.** The daemon state has no session title
-  (the spec's "already shown in the bar" is not true). Service looks the
-  title up with `session.list`, which already returns meeting titles.
-- **Recheck before deleting.** A notification can be acted on late (the
-  meeting may have been resumed and grown). Discard first asks
-  `notes.get` and deletes only if `discardable` is still true.
-- **Open at a meeting.** `Overlay.open(payloadJson)` (`shell/Overlay.qml:120`)
-  ignores its payload today. It learns `{"meeting": id}` and a new
-  `showMeeting(id)` selects that meeting in the Library. #127 plans the
-  same `Overlay.showMeeting(id)`; it reuses this one after the rebase.
+  `g.artifacts.remove`, only if `discard_allowed` holds. If a rolling job
+  is still running then, no notification is sent; the Library row covers
+  it. This is the end of the stop flow.
+- **When the flag is written** (codex r1 F3). At start (a new meeting
+  `0` or `1`; a resumed one only `1`), whenever it turns true during
+  recording, and again in `finish_recording` (`:4618`, before
+  `meetings::finish`) when it is true, so a failed early write is
+  retried. If the final write fails, the meeting id goes into
+  `g.unsaved_signal: HashSet<String>` (in memory) and `discard_allowed`
+  is false for it, so no offer is made and `session.discard` refuses.
+- **A calendar event that starts mid-recording** (codex r1 F2). The
+  periodic refresh (`src/daemon/mod.rs:86`) calls
+  `calendar_refresh(true)`, which returns while recording; the shell's
+  refresh only runs on call changes. So:
+  - a new `calendar_signal_tick()` runs in the same 5-minute loop. While
+    recording, with `calendar_enabled` and the flag still false, it
+    fetches with the existing `calendar::fetch(&self.gog_program, now)`
+    and `pick`, and if an event is current calls `mark_signal`. It never
+    replaces `g.calendar` (the title and attendees stay as at start). A
+    fetch failure does nothing;
+  - `finish_recording` also sets the flag when the held `g.calendar`
+    event overlaps the recording span (`start < now && end > since_ms`);
+  - `calendar_refresh` itself, when it does run during recording (the
+    `calendar.refresh` command at `:7626` passes `false`), calls
+    `mark_signal` for a current event.
+- **Start uses `for_call`** (spec: `owns_call`), not the call string.
+  A call already on but not owned is caught by the next `on_call_reading`
+  and by `adopt_call`.
+- **Title of the notification** (codex r1 F5). The daemon state has no
+  session title, and `session.list` returns only the newest 40 meetings.
+  Service uses the title from `session.list` when the meeting is in it,
+  and otherwise "This session looks like it wasn't a meeting." No
+  meeting content is added to any event.
+- **Open at a meeting by id** (codex r1 F5). `Overlay.open(payloadJson)`
+  (`shell/Overlay.qml:120`) ignores its payload today. It learns
+  `{"meeting": id}` and a new `showMeeting(id)`: the Library opens at
+  its meetings tab and selects the meeting by id, whether or not it is in
+  the loaded list (`Library.select({id, kind: "meeting"})`; the header
+  title falls back to "this meeting"). #127 plans the same
+  `Overlay.showMeeting(id)`; it reuses this one after the rebase.
 - **Line count.** The title gate uses `MeetingRecord.line_count` from the
-  `meetings::get` call that `write_meeting_artifacts` already makes (a
-  `COUNT(*)` subquery), so no extra query.
+  `meetings::get` call that `write_meeting_artifacts` already makes.
 
 ## Parallel work
 
@@ -125,67 +182,100 @@ conflicts there.
      `CREATE TABLE`: `tests/old_data.rs` compares fresh and migrated
      schemas.
    - `meetings::set_signal(c, id, on: bool)`:
-     `UPDATE meetings SET signal=?2 WHERE id=?1` for a new meeting.
-   - `meetings::raise_signal(c, id)`:
+     `UPDATE meetings SET signal=?2 WHERE id=?1`, for a new meeting.
+   - `meetings::raise_signal(c, id) -> Result<()>`:
      `UPDATE meetings SET signal=1 WHERE id=?1`.
-   - `meetings::discardable(c, id) -> bool`, one query:
-     `signal = 0 AND ended_at IS NOT NULL AND (line count < 10 OR duration_seconds < 120) AND mode <> 'interviewer' AND NOT EXISTS (SELECT 1 FROM candidates WHERE meeting_id = m.id)`.
-     NULL signal gives false. Constants `DISCARD_LINES = 10`,
-     `DISCARD_SECONDS = 120`.
+   - `meetings::discardable(c, id) -> bool`, one `EXISTS` query:
+     `signal IS 0 AND ended_at IS NOT NULL AND (line count < 10 OR duration_seconds < 120) AND mode NOT IN ('interviewer','interview') AND NOT EXISTS (SELECT 1 FROM candidates WHERE meeting_id = m.id)`.
+     Constants `DISCARD_LINES = 10`, `DISCARD_SECONDS = 120`.
    - Tests (invented text): each condition alone flips the result;
-     NULL is not discardable; interviewer mode and a linked candidate are
-     excluded; an unfinished meeting is not discardable; an old database
-     gains the column (`tests/old_data.rs` still passes).
+     NULL is not discardable; `interviewer`, `interview` and a linked
+     candidate are excluded; an unfinished meeting is not discardable; an
+     old database gains the column (`tests/old_data.rs` still passes).
    - Verify: `devenv shell -- cargo test --lib db::` and
      `devenv shell -- cargo test --test old_data`.
-   - Heavy: record a red run (for example, the NULL test with
-     `coalesce(signal,0)`).
+   - Heavy: record a red run (the NULL test with `signal = 0` inside
+     `coalesce(…, 0)`, or with `coalesce(signal, 0) = 0`).
    Traps: mode strings are `team_meeting`, `interviewer`, `general`,
-   `interview`; the spec excludes only `interviewer` plus a candidate.
+   `interview`.
 
 2. **Track the signal while recording.**
-   Files: `src/daemon/session.rs`: `Recording` (`:339`), the start block
-   (`Recording` built at `:4133`; meeting created or reopened at
-   `:4250`–`:4310`), `on_call_reading` (`:1964`), `calendar_refresh`
-   (`:1691`, the `g.calendar = event` at the end).
+   Files: `src/daemon/session.rs`: `Recording` (`:339`), `Inner`
+   (`unsaved_signal`), the start block (`Recording` built at `:4133`;
+   meeting created or reopened at `:4250`–`:4310`), `on_call_reading`
+   (`:1964`), `calendar_refresh` (`:1691`), `finish_recording`
+   (`:4618`), a new `calendar_signal_tick`; `src/daemon/mod.rs` (the
+   5-minute loop at `:84`).
    Deps: 1.
    - `Recording.signal: bool`, initialised at `:4133` to
-     `g.call.call == "call" || (g.settings.calendar_enabled && g.calendar.as_ref().is_some_and(|e| e.current(now)))`.
+     `for_call || (g.settings.calendar_enabled && g.calendar.as_ref().is_some_and(|e| e.current(since_ms)))`.
    - After the meeting id is known: `set_signal` for a new meeting,
      `raise_signal` for a reopened one when the flag is true.
-   - A helper `mark_signal(&self, g: &mut Inner)`: if recording and the
-     flag is false, set it and `raise_signal(g.meeting_id)` (a `warn!`
-     without the id on error). Called in `on_call_reading` after
-     `g.call = reading` when `g.call.call == "call"`, and in
-     `calendar_refresh` when the new event is current.
-   - Tests: start with a call present → 1; start with a current calendar
-     event → 1; start with neither → 0; a call reading during recording →
-     1; a calendar refresh during recording → 1; resume of a 0 meeting
-     with no signal stays 0; resume with a call → 1; an old NULL meeting
-     resumed without a signal stays NULL.
+   - `mark_signal(&self, g: &mut Inner)`: if recording and the flag is
+     false, set it and `raise_signal(g.meeting_id)` (a `warn!` without the
+     id on error). Called in `on_call_reading` after `g.call = reading`
+     when `g.call.call == "call"`; in `calendar_refresh` when the new
+     event is current; and by `calendar_signal_tick`.
+   - `calendar_signal_tick(self: &Arc<Self>)`: as in the planning
+     decision; the loop in `src/daemon/mod.rs` calls it after
+     `calendar_refresh(true)`.
+   - `finish_recording`: before `meetings::finish`, set the flag if the
+     held event overlapped `[since_ms, now]`; if the flag is true,
+     `raise_signal`; on error insert the id into `g.unsaved_signal`
+     (removed when the meeting is deleted).
+   - Tests:
+     - start with an owned call → 1; with a current calendar event → 1;
+       with neither → 0;
+     - a call reading during recording → 1;
+     - `calendar_signal_tick` with a fake `gog_program` whose event
+       becomes current mid-recording → 1 (the real entry point, not
+       `calendar_refresh(false)`); a fetch failure leaves 0 and does not
+       change `g.calendar`;
+     - a held event starting after `since_ms` and before stop → 1 at
+       finish;
+     - resume of a 0 meeting with no signal stays 0; resume with a call
+       → 1; a stored 1 resumed without a signal stays 1; an old NULL
+       meeting resumed without a signal stays NULL;
+     - a failed `raise_signal` during recording (a test hook makes the
+       write fail) followed by stop: the final write stores 1; if the
+       final write fails too, the id is in `unsaved_signal`.
    - Verify: `devenv shell -- cargo test --lib session::`.
    Traps: use `{"new": true}` on a second `record.start` in tests (notes
-   still processing otherwise); `calendar_refresh` with `idle_only`
-   returns early while recording, which is fine.
+   still processing otherwise).
 
-3. **Offer: the event and `notes.get`.**
+3. **Offer: the guard, the event, `notes.get` and `session.discard`.**
    Files: `src/daemon/session.rs`: `NotesJob::drop` (`:648`),
-   `notes_get` (`:7084`, reply at `:7142`).
+   `notes_get` (`:7084`, reply at `:7142`), `check_meeting_delete`
+   (`:5959`), `session_delete` (`:5934`, as the model), the dispatch near
+   `"session.delete"` (`:7757`); `src/daemon/protocol.rs` (reuse
+   `IdArg`).
    Deps: 1, 2.
+   - `discard_allowed(g, id)` as in the planning decisions.
    - In `drop`, for `NotesJobKind::Finalize` only, after
-     `g.artifacts.remove`: if `g.meeting_id` is not this meeting and
-     `meetings::discardable` holds, emit
+     `g.artifacts.remove`: if `discard_allowed`, emit
      `meeting.discardable {"meeting": id}`.
-   - `notes.get` adds
-     `"discardable": meetings::discardable(..) && g.meeting_id != meeting`.
-   - Tests: the event after a short, signal-less meeting's Finalize; none
-     for a meeting with a call, a long one, an interviewer one, an old
-     NULL one, or after Regenerate; `notes.get` true and false; the
-     event's payload has only `meeting`; a `session.delete` right after
-     the event succeeds.
+   - `notes.get` adds `"discardable": discard_allowed(..)`.
+   - `session.discard {id}`: one critical section under `inner` and
+     `exporting.try_lock`, as in the planning decisions; errors
+     `needs_confirmation: …` and `not_discardable: …`.
+   - Tests:
+     - the event after a short, signal-less meeting's Finalize; none for
+       a meeting with a signal, a long one, an interviewer or interview
+       one, an old NULL one, after Regenerate, or while a rolling job for
+       it is still registered;
+     - `notes.get` false while a Regenerate or rolling job runs, while a
+       recording is reopening it, and true otherwise;
+     - `session.discard` deletes a discardable meeting; refuses with
+       `needs_confirmation` when a tracked export appeared after the
+       offer (the meeting and the export row are kept); refuses with
+       `not_discardable` when the meeting gained a signal or a candidate
+       after the offer, and while a job runs; refuses an id in
+       `unsaved_signal`; is refused for `origin: agent`;
+     - `session.delete` keeps its behaviour.
    - Verify: `devenv shell -- cargo test --lib session::`.
-   - Heavy: record a red run (for example, the event emitted for a
-     Regenerate job).
+   - Heavy: red run with the export check removed from
+     `session.discard` → the "export appeared after the offer" test
+     fails (the meeting is deleted).
 
 4. **No AI title for near-empty sessions.**
    Files: `src/daemon/session.rs`, `write_meeting_artifacts` (`:4960`;
@@ -204,69 +294,82 @@ conflicts there.
    (`select` at `:154`, `deleteSession` at `:230`, notes header near
    `:758`), `shell/tests/fake-daemon.py`, `shell/tests/smoke.sh`, new
    `shell/tests/harness-discard.qml`.
-   Deps: none (the event and field names are fixed in this plan).
+   Deps: none (the event, field, command and error names are fixed in
+   this plan).
    - Client: `signal meetingDiscardable(var meeting)` and
      `case "meeting.discardable"`.
    - Service:
-     - on the signal, `session.list`, find the meeting's title, then
-       `offer(title + " looks like it wasn't a meeting.", "discard", "Discard", 0, meeting)`;
-       for `discard` the second button is `no=Keep` instead of
-       `no=Not now`.
-     - `act("discard")`: `notes.get {meeting}`; stop unless
-       `discardable` is true; `session.delete.preview`; with no `path`,
-       `session.delete {id}`; with a path, summon the overlay with
-       `{"meeting": id}`. Errors show as a plain notification.
+     - on the signal, `session.list`; the title from the matching row,
+       or the fallback text; then
+       `offer(text, "discard", "Discard", 0, meeting)`; for `discard` the
+       second button is `no=Keep` instead of `no=Not now`;
+     - `act("discard")`: `session.discard {id}`. An error starting
+       `needs_confirmation:` summons the overlay with `{"meeting": id}`;
+       `not_discardable:` does nothing more (the meeting is kept); any
+       other error shows as a plain notification.
    - Overlay: `open(payloadJson)` parses `meeting` and calls
-     `showMeeting(id)`, which opens the Library at its meetings tab and
-     selects that meeting once the list has loaded.
+     `showMeeting(id)`.
    - Library: `notesDiscardable` from the `notes.get` reply; the notes
-     header shows "Not a meeting?" and **Discard** (calls
-     `deleteSession(selectedSession)`) when true.
-   - Fake daemon: a mode that emits `meeting.discardable` and answers
-     `notes.get` with `discardable` (true, or false for the recheck
-     case), `session.list` with a title, and `session.delete.preview`
-     with and without a `path`.
-   - Harness checks: the notify log has `-A discard=Discard` and
-     `-A no=Keep` with the title; Discard sends `notes.get`, then
-     `session.delete.preview`, then `session.delete`; with a path it
-     opens the overlay at the meeting instead and sends no delete; a
-     stale offer (`discardable` false) sends no delete; Keep sends
-     nothing; the Library shows Discard only when `discardable` is true.
+     header shows "Not a meeting?" and **Discard** when true. Discard
+     sends `session.discard`; on `needs_confirmation` it runs the existing
+     `deleteSession` (with the selected row, or `{id, kind: "meeting",
+     title: "this meeting"}`).
+   - Fake daemon: a mode that emits `meeting.discardable`; answers
+     `session.list` with and without the meeting; `notes.get` with
+     `discardable`; and `session.discard` with ok, `needs_confirmation`
+     or `not_discardable`.
+   - Harness checks:
+     - the notify log has `-A discard=Discard` and `-A no=Keep`, with the
+       title, and with the fallback text when the meeting is not in
+       `session.list`;
+     - Discard sends only `session.discard` (never `session.delete`);
+     - `needs_confirmation` opens the overlay with that meeting selected,
+       also when it is absent from `session.list`;
+     - `not_discardable` sends nothing more; Keep sends nothing;
+     - the Library shows Discard only when `discardable` is true, and
+       its `needs_confirmation` path opens the existing confirmation.
    - Verify: `nix develop .#shell -c bash shell/tests/lint.sh` and
      `nix develop .#shell -c bash shell/tests/smoke.sh`.
-   Traps: headless only (`shell/tests/headless.sh` through smoke.sh);
-   never start quickshell directly; no `/tmp/nm.*` wildcards; invented
-   titles only.
+   Traps: headless only (smoke.sh runs `headless.sh`); never start
+   quickshell directly; no `/tmp/nm.*` wildcards; invented titles only.
 
 6. **Agent skill note.**
    Files: `skills/meetingai/SKILL.md` (the `transcript.get` lines at
-   `:29`–`:34`).
+   `:28`–`:34`).
    Deps: none.
-   - One sentence: rows come in arrival order (the cursor is the last
-     row's `line`); sort by `t0` for time order.
-   - Verify: `git diff --check`.
+   - One sentence: rows come in arrival order; the cursor is the last
+     row's `line`; sort by `t0` for time order.
+   - Verify: `grep -n 'arrival order' skills/meetingai/SKILL.md` shows
+     the sentence, naming `line` as the cursor and `t0` for time order.
 
 7. **Voice assistant measurement (manager, needs the owner).**
    Files: `docs/eval/2026-12-voice-assistant-capture.md`.
    Deps: none.
+   - The effective capture sink first: `SystemAudio::start`
+     (`src/audio/capture/system_audio.rs:165`) uses the configured
+     `output_device` when set, otherwise the default sink
+     (`pactl get-default-sink`) with a fallback to the best monitor
+     (`:186`). Record the setting's value, the default sink, and the
+     monitor `parec` actually opened (from `pw-dump` or the daemon log).
    - The owner makes the assistant speak; the manager runs `pw-dump`
      meanwhile and records, for the assistant's stream only: node name,
-     `application.name`, media class and the sink it plays to, and
-     whether it is the default sink (whose monitor `parec` records,
-     `src/audio/capture/system_audio.rs:64`). Read-only; no audio is
-     recorded.
-   - The note lists the three fix options from the spec and which one
-     the measurement supports. Open a follow-up issue for the fix.
-   - Verify: the note exists and names no meeting content; the issue is
-     linked in the note.
+     `application.name`, media class, the sink it plays to, whether that
+     is the captured sink, and how many streams the assistant opens.
+     Read-only; no audio is recorded.
+   - The note says which of the three follow-up options (in the approved
+     decisions) the measurement supports. Open the follow-up issue and
+     link it in the note.
+   - Verify: the note exists, names no meeting content, and links the
+     issue.
    Traps: no real names or quotes; no artificial load on p620.
 
 ## Post-merge
 
 1. The owner rebuilds Home Manager.
 2. Live check: record a 30-second session with no call and no calendar
-   event; after it stops, the notification offers Discard; Keep leaves
-   it; the Library shows "Not a meeting?" on it; Discard removes it.
+   event; after its notes finish, the notification offers Discard; Keep
+   leaves it; the Library shows "Not a meeting?" on it; Discard removes
+   it.
 
 ## Tests
 
@@ -297,3 +400,11 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 6 findings
+- codex r1 F1 [blocker] A stale Discard chains notes.get, preview and delete, so an export or candidate that appears in between is deleted without confirmation => fixed (plan: `session.discard` rechecks the rule, exports and guards in one critical section; step 3 race tests and red run)
+- codex r1 F2 A calendar event starting mid-recording is never observed (the periodic refresh skips recordings); start must use owns_call => fixed (plan: `calendar_signal_tick` in the 5-minute loop, an overlap check at finish, `for_call` at start; tests through the real entry point)
+- codex r1 F3 A failed signal write leaves a real meeting at 0 => fixed (plan: the flag is written again at finish; a failed final write puts the id in `unsaved_signal`, which blocks the offer and the discard)
+- codex r1 F4 The offer and notes.get ignore rolling, regenerate and reopening guards => fixed (plan: `discard_allowed` reuses `check_meeting_delete` for the event, `notes.get` and `session.discard`; tests for overlapping jobs and a reopening recording)
+- codex r1 F5 Title lookup and selection fail for meetings outside session.list's newest 40 => fixed (plan: title fallback text, selection by id with `showMeeting(id)`; harness case with the meeting absent from the list)
+- codex r1 F6 The measurement may name the wrong capture sink; the follow-up options must be in the plan => fixed (plan: step 7 records the configured, default and opened sink and the stream count; the three options are listed in the approved decisions)
