@@ -104,6 +104,7 @@ fn spawn_recorder(
         loop {
             // Checked before the read: a block read while muted overlaps the old recorder's audio.
             let was_live = feeding.load(Ordering::Acquire);
+            let epoch = SampleQueue::epoch(&queue);
             match input.read(&mut frame) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
@@ -113,7 +114,7 @@ fn spawn_recorder(
                         continue;
                     }
                     if let Ok(mut queue) = queue.lock() {
-                        queue.push(&decoded);
+                        queue.push_from(epoch, &decoded);
                     }
                 }
             }
@@ -301,6 +302,11 @@ impl SystemAudio {
         &self.source
     }
 
+    /// Gate this recorder's queue (kept across recorder swaps) with a recording's pause.
+    pub fn attach_pause(&self, gate: &Arc<super::microphone::PauseGate>) {
+        gate.attach(&self.samples);
+    }
+
     /// Remove up to `limit` oldest samples.
     pub fn take(&self, limit: usize) -> Vec<f32> {
         SampleQueue::take_from(&self.samples, limit)
@@ -383,13 +389,16 @@ impl SystemAudio {
         }
     }
 
-    /// Queue samples as if the recorder had just delivered them.
+    /// Queue samples as if the recorder had just delivered them, bypassing any pause gate.
     pub(crate) fn queue_for_test(&self, samples: &[f32]) {
         let mut queue = self.samples.lock().unwrap();
-        if queue.is_empty() {
-            *queue = SampleQueue::new(1 << 16);
-        }
+        queue.grow_for_test();
         queue.push(samples);
+    }
+
+    /// The queue a producer pushes into, for tests that act as the producer.
+    pub(crate) fn queue_handle_for_test(&self) -> Arc<Mutex<SampleQueue>> {
+        Arc::clone(&self.samples)
     }
 
     pub(crate) fn moved_for_test(name: &str) -> Self {

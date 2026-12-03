@@ -1,9 +1,10 @@
 //! Opens a microphone through Pulse or CPAL and stores short 16 kHz mono chunks.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -29,11 +30,88 @@ pub enum AudioError {
     NotRunning,
 }
 
+/// After a resume, blocks for this long are still dropped: a pipe or callback buffer can hold
+/// audio captured just before the resume.
+const RESUME_SETTLE: Duration = Duration::from_millis(100);
+
+/// A recording's pause, shared with every capture producer. A block enters a queue only when it
+/// was read wholly outside a pause: producers note `generation()` before reading and push with
+/// `push_from`, under the queue lock. Pausing clears every queue before it returns.
+#[derive(Default)]
+pub struct PauseGate {
+    paused: AtomicBool,
+    generation: AtomicU64,
+    resumed: Mutex<Option<Instant>>,
+    queues: Mutex<Vec<Weak<Mutex<SampleQueue>>>>,
+}
+
+impl std::fmt::Debug for PauseGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PauseGate")
+            .field("paused", &self.paused())
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PauseGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Pause or resume. Returns only after every attached queue has been emptied.
+    pub fn set(&self, on: bool) {
+        self.paused.store(on, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        *self.resumed.lock().unwrap_or_else(PoisonError::into_inner) = (!on).then(Instant::now);
+        let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        for queue in queues.iter().filter_map(Weak::upgrade) {
+            queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .data
+                .clear();
+        }
+    }
+
+    /// Gate a producer's queue: from now on only `push_from` blocks read outside a pause enter it.
+    pub(crate) fn attach(self: &Arc<Self>, queue: &Arc<Mutex<SampleQueue>>) {
+        self.queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(queue));
+        let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.gate = Some(Arc::clone(self));
+        if self.paused() {
+            queue.data.clear();
+        }
+    }
+
+    fn admits(&self, generation: u64) -> bool {
+        !self.paused()
+            && self.generation() == generation
+            && self
+                .resumed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none_or(|at| at.elapsed() >= RESUME_SETTLE)
+    }
+}
+
 /// Bounded FIFO of mono samples; the oldest ones are evicted when it is full.
 pub(crate) struct SampleQueue {
     data: VecDeque<f32>,
     capacity: usize,
     dropped: u64,
+    gate: Option<Arc<PauseGate>>,
 }
 
 impl SampleQueue {
@@ -42,7 +120,30 @@ impl SampleQueue {
             data: VecDeque::with_capacity(capacity),
             capacity,
             dropped: 0,
+            gate: None,
         }
+    }
+
+    /// The pause generation a producer notes before reading a block (0 when ungated).
+    pub(crate) fn epoch(queue: &Mutex<Self>) -> u64 {
+        queue
+            .lock()
+            .ok()
+            .and_then(|q| q.gate.as_ref().map(|g| g.generation()))
+            .unwrap_or(0)
+    }
+
+    /// Push a block read since `epoch`, unless a pause covered any part of it.
+    pub(crate) fn push_from(&mut self, epoch: u64, samples: &[f32]) {
+        if self.gate.as_ref().is_some_and(|g| !g.admits(epoch)) {
+            return;
+        }
+        self.push(samples);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grow_for_test(&mut self) {
+        self.capacity = self.capacity.max(1 << 16);
     }
 
     /// Append `samples`, evicting just enough of the oldest data to stay in bounds.
@@ -210,6 +311,14 @@ impl Microphone {
         }
     }
 
+    /// Gate this microphone's queue with a recording's pause.
+    pub fn attach_pause(&self, gate: &Arc<PauseGate>) {
+        match &self.capture {
+            Capture::Pulse(handle) => handle.attach_pause(gate),
+            Capture::Cpal { samples, .. } => gate.attach(samples),
+        }
+    }
+
     /// Whether an explicit CPAL choice bypassed the virtual echo filter.
     pub fn echo_cancel_bypassed(&self) -> bool {
         self.bypassed
@@ -290,6 +399,14 @@ impl Microphone {
         match &self.capture {
             Capture::Pulse(handle) => handle.queue_for_test(samples),
             Capture::Cpal { samples: queue, .. } => queue.lock().unwrap().push(samples),
+        }
+    }
+
+    /// The queue the capture producer pushes into.
+    pub(crate) fn queue_handle_for_test(&self) -> Arc<Mutex<SampleQueue>> {
+        match &self.capture {
+            Capture::Pulse(handle) => handle.queue_handle_for_test(),
+            Capture::Cpal { samples, .. } => Arc::clone(samples),
         }
     }
 }
@@ -373,6 +490,7 @@ fn open_cpal(
             stream_config,
             format,
             move |data, _| {
+                let epoch = SampleQueue::epoch(&samples);
                 let mixed = match data.sample_format() {
                     F32 => data
                         .as_slice::<f32>()
@@ -398,7 +516,7 @@ fn open_cpal(
                 }
                 resampler.process_into(&frames, &mut output);
                 if let Ok(mut queue) = samples.lock() {
-                    queue.push(&output);
+                    queue.push_from(epoch, &output);
                 }
             },
             move |error| match error.kind() {
@@ -504,6 +622,45 @@ fn pulse_source_names() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_read_across_a_pause_and_resume_never_enters_the_queue() {
+        let gate = PauseGate::new();
+        let queue = Arc::new(Mutex::new(SampleQueue::new(1 << 16)));
+        gate.attach(&queue);
+        // The producer starts reading a block, then the pause begins and ends.
+        let epoch = SampleQueue::epoch(&queue);
+        gate.set(true);
+        gate.set(false);
+        thread::sleep(RESUME_SETTLE + Duration::from_millis(20));
+        queue.lock().unwrap().push_from(epoch, &[0.777; 800]);
+        assert!(
+            queue.lock().unwrap().is_empty(),
+            "a block spanning the pause entered"
+        );
+        // A block read wholly after the resume enters.
+        let epoch = SampleQueue::epoch(&queue);
+        queue.lock().unwrap().push_from(epoch, &[0.2; 800]);
+        assert!(!queue.lock().unwrap().is_empty());
+        // Pausing empties the queue, and nothing read while paused enters.
+        gate.set(true);
+        assert!(queue.lock().unwrap().is_empty());
+        let epoch = SampleQueue::epoch(&queue);
+        queue.lock().unwrap().push_from(epoch, &[0.777; 800]);
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_block_read_just_before_a_resume_is_held_back_while_it_settles() {
+        let gate = PauseGate::new();
+        let queue = Arc::new(Mutex::new(SampleQueue::new(1 << 16)));
+        gate.attach(&queue);
+        gate.set(true);
+        gate.set(false);
+        let epoch = SampleQueue::epoch(&queue);
+        queue.lock().unwrap().push_from(epoch, &[0.777; 800]);
+        assert!(queue.lock().unwrap().is_empty());
+    }
     #[test]
     fn queue_evicts_oldest_and_drains_in_order() {
         let mut queue = SampleQueue::new(4);

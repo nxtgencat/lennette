@@ -5,6 +5,7 @@
 //! the optional [`EchoGate`].
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -12,7 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::ai::providers::ProviderConfig;
 use crate::audio::echo_gate::{EchoGate, FRAME};
-use crate::audio::microphone::{AudioError, Microphone};
+use crate::audio::microphone::{AudioError, Microphone, PauseGate};
 use crate::audio::system_audio::{SystemAudio, SystemAudioError};
 use crate::audio::{SAMPLE_RATE, rms};
 use crate::speech::transcription::{self, TranscriptLine};
@@ -61,6 +62,8 @@ pub struct SessionConfig {
     pub speech: Option<ProviderConfig>,
     /// Suppress system audio leaking into an un-cancelled microphone.
     pub echo_gate: bool,
+    /// The recording's pause, applied by the capture producers themselves.
+    pub pause: Option<Arc<PauseGate>>,
 }
 
 /// Pairs mono 16 kHz queues from microphone and system audio into stereo frames.
@@ -240,6 +243,7 @@ pub struct ListenSession {
     last_gap_notice: Option<Instant>,
     gap_frames: u64,
     paused: bool,
+    pause_gate: Option<Arc<PauseGate>>,
 }
 
 impl ListenSession {
@@ -285,6 +289,14 @@ impl ListenSession {
             None
         };
 
+        if let Some(gate) = &config.pause {
+            if let Some(mic_handle) = &mic {
+                mic_handle.attach_pause(gate);
+            }
+            if let Some(sys_handle) = &sys {
+                sys_handle.attach_pause(gate);
+            }
+        }
         if let Some(ref mic_handle) = mic {
             let _ = mic_handle.take(usize::MAX);
         }
@@ -308,6 +320,7 @@ impl ListenSession {
             last_gap_notice: None,
             gap_frames: 0,
             paused: false,
+            pause_gate: config.pause.clone(),
         };
         (session, events)
     }
@@ -339,6 +352,9 @@ impl ListenSession {
 
         match SystemAudio::start(self.output_device.as_deref()) {
             Ok(sys_handle) => {
+                if let Some(gate) = &self.pause_gate {
+                    sys_handle.attach_pause(gate);
+                }
                 let _ = sys_handle.take(usize::MAX);
                 let sys_name = sys_handle.source().to_owned();
                 self.sys = Some(sys_handle);
@@ -635,7 +651,27 @@ impl ListenSession {
             last_gap_notice: None,
             gap_frames: 0,
             paused: false,
+            pause_gate: None,
         }
+    }
+
+    /// A session with a fake microphone whose producer queue is returned, gated by `pause`.
+    pub(crate) fn with_test_mic(
+        pause: Option<&Arc<PauseGate>>,
+    ) -> (
+        Self,
+        Arc<std::sync::Mutex<crate::audio::microphone::SampleQueue>>,
+    ) {
+        let mut session = Self::for_test(false);
+        let mic = Microphone::running_for_test();
+        if let Some(gate) = pause {
+            mic.attach_pause(gate);
+        }
+        session.pause_gate = pause.cloned();
+        let queue = mic.queue_handle_for_test();
+        queue.lock().unwrap().grow_for_test();
+        session.mic = Some(mic);
+        (session, queue)
     }
 
     /// Feed microphone samples as if they arrived `ms` after the start.
