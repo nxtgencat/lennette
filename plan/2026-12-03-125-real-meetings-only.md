@@ -459,3 +459,9 @@ known intermittent failure; rerun once.
 - codex-diff r1 F3 The calendar tick marked whichever recording existed when its fetch returned => fixed (0e4939e)
 - codex-diff r1 F4 Event::current's ten-minute lookahead counted an upcoming event as a signal => fixed (0e4939e)
 - codex-diff r1 F5 A late discard refusal re-fetched notes for a meeting no longer selected, stalling the selected one => fixed (0e4939e)
+- codex-diff r2: 5 findings
+- codex-diff r2 F1 [blocker] After a failed finish the row kept signal=0, so a later resume and stop with no signal made a real meeting discardable => fixed (7cab0f5)
+- codex-diff r2 F2 [blocker] A finish wrote 0 while a calendar lookup was pending; a failed later raise, or a daemon exit, left the meeting discardable on disk => fixed (7cab0f5)
+- codex-diff r2 F3 An event starting while the lookup ran, after which the meeting stopped, was missed => fixed (7cab0f5)
+- codex-diff r2 F4 The shell-triggered calendar.refresh applied its result to whichever recording existed when it returned => fixed (7cab0f5)
+- codex-diff r2 F5 The display pick hid an event in progress when the next one was shown => fixed (7cab0f5)
