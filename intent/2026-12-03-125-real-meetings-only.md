@@ -84,29 +84,16 @@ carry noise:
 
 ## Open questions
 
-1. **What counts as short?** I suggest fewer than 10 spoken lines or
-   under 2 minutes, with no call app and no calendar event during the
-   session.
-2. **Where to offer discard.**
-   - a desktop notification at stop ("Not a meeting? Discard / Keep");
-   - a mark in the Library;
-   - or both?
+Decided by the owner on 2026-12-03 (the recommended options):
 
-   I recommend the notification, plus a "Discard" button on that
-   meeting's notes. Ignoring the notification keeps the session.
-3. **Private audio.** Fold it into the same discard offer (no call, no
-   calendar, short)? Or also add a "private" heuristic, such as a
-   language different from the meeting language? I recommend only the
-   discard offer for now. Language detection belongs to #87 and #78.
-4. **The voice assistant.** Which approach should be investigated first?
-   - exclude its PipeWire stream from the monitor we record, by app name;
-   - or drop "them" lines that arrive while the assistant is speaking
-     (its own state file or event);
-   - or a user-configured list of app names to ignore?
-
-   I recommend measuring first. It's possible that the assistant's audio
-   reaches the default sink under a stable app name, in which case
-   excluding it is the clean fix. This needs a short read-only check on
-   p620 (`pw-dump`) while the assistant speaks.
-5. **Title floor.** Is 3 spoken lines the minimum for an AI title? It
-   matches `meetings::untitled`'s existing 2-line floor plus one.
+1. **Short:** fewer than 10 spoken lines or under 2 minutes, with no call
+   app and no calendar event during the session.
+2. **Where:** a desktop notification at stop (Discard / Keep), plus a
+   Discard button on that meeting's notes. Ignoring the notification
+   keeps the session.
+3. **Private audio:** only the discard offer; no language heuristic (that
+   is #87/#78).
+4. **Voice assistant:** measure first with a read-only `pw-dump` check of
+   whether its playback has a stable app name. Prefer excluding that
+   stream from capture.
+5. **Title floor:** 3 spoken lines.
