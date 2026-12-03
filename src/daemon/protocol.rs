@@ -195,6 +195,12 @@ pub struct MeetingArg {
     pub meeting: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CatchUp {
+    pub minutes: Option<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RecordPause {
     pub on: bool,

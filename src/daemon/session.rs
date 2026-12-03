@@ -144,8 +144,9 @@ const MANAGED_SETTINGS: [&str; 13] = [
     "meeting_context",
 ];
 /// Settings the shell shows as numbers rather than strings.
-const NUMERIC_SETTINGS: [&str; 7] = [
+const NUMERIC_SETTINGS: [&str; 8] = [
     "inactivity_stop_minutes",
+    "catch_up_minutes",
     "capture_delay_seconds",
     "text_scale",
     "overlay_x",
@@ -946,16 +947,36 @@ fn plan_chain(
 /// an ollama cloud model. An empty `base_url` means the provider's default, which is loopback.
 fn stays_local(config: &ProviderConfig) -> bool {
     let loopback = (config.base_url.is_empty() && config.id != "openai-compatible-stt")
-        || reqwest::Url::parse(&config.base_url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .is_some_and(|h| {
-                h.eq_ignore_ascii_case("localhost")
-                    || h.trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            });
+        || loopback_url(&config.base_url);
     loopback && config.id != "ollama-cloud" && !config.model.to_lowercase().ends_with("-cloud")
+}
+
+fn loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+/// Whether any provider in a chat chain, fallbacks included, sends text off this machine.
+fn chat_leaves(chain: &[ProviderConfig]) -> bool {
+    chain.iter().any(|c| !local_notes_provider(c))
+}
+
+/// Whether a recording's speech engine sends audio off this machine. `stays_local` alone is not
+/// enough: a streaming custom engine sends to its `stream_url`.
+fn speech_leaves(config: &ProviderConfig) -> bool {
+    let stream_local = config
+        .custom
+        .as_ref()
+        .filter(|c| c.streaming)
+        .is_none_or(|c| loopback_url(&c.stream_url));
+    !(local_speech(&config.id) && stays_local(config) && stream_local)
 }
 
 fn local_notes_provider(config: &ProviderConfig) -> bool {
@@ -1669,6 +1690,7 @@ impl Daemon {
             "handoff_pending": g.handoff.as_ref().is_some_and(|h| (g.recording.is_some() || g.finishing_meeting.is_some()) && h.at.elapsed() < Duration::from_secs(120)),
             "since": g.recording.as_ref().map_or(0, |r| r.since_ms),
             "paused": Self::paused(g),
+            "cloud": self.cloud(g),
             "paused_ms": g.recording.as_ref().map_or(0, |r| r.paused.as_millis() as u64),
             "paused_at": g.recording.as_ref().and_then(|r| r.paused_at).map_or(0, |p| p.1),
             "for_call": g.recording.as_ref().is_some_and(|r| r.for_call && !r.stop.load(Ordering::Relaxed)),
@@ -1844,6 +1866,105 @@ impl Daemon {
             (true, "call") => (mic.min(system) >= limit * 3).then_some("inactivity_call"),
             _ => None,
         }
+    }
+
+    /// While recording: true when any chat provider that may be used, fallbacks included, or the
+    /// recording's speech engine leaves this machine. An empty chain is not cloud.
+    fn cloud(&self, g: &Inner) -> bool {
+        let Some(r) = g.recording.as_ref().filter(|_| Self::recording_live(g)) else {
+            return false;
+        };
+        let local = self.local_now(g);
+        let chat = [false, true]
+            .into_iter()
+            .any(|live| chat_leaves(&self.chain(&g.settings, live, local)));
+        chat || r.speech.as_ref().is_some_and(speech_leaves)
+    }
+
+    /// The current recording's latest line by start time, for the key commands.
+    fn last_line(g: &Inner, empty: &str) -> Result<String, String> {
+        let meeting = g
+            .meeting_id
+            .as_deref()
+            .filter(|_| Self::recording_live(g))
+            .ok_or_else(|| empty.to_owned())?;
+        g.db.connection()
+            .query_row(
+                "SELECT id FROM meeting_lines WHERE meeting_id=?1 ORDER BY start_time DESC, rowid DESC LIMIT 1",
+                [meeting],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| empty.to_owned())
+    }
+
+    async fn catch_up(self: &Arc<Self>, minutes: Option<u32>) -> Result<Value, String> {
+        const EMPTY: &str = "Nothing to catch up on yet";
+        let (minutes, quoted) = {
+            let g = self.inner.lock();
+            Self::last_line(&g, EMPTY)?;
+            let minutes = minutes.unwrap_or(g.settings.catch_up_minutes).clamp(1, 60);
+            let meeting = g.meeting_id.clone().unwrap();
+            let now = g.meeting_offset + g.recording.as_ref().unwrap().active().as_secs_f64();
+            let c = g.db.connection();
+            let mut q = c
+                .prepare(
+                    "SELECT who, text FROM meeting_lines WHERE meeting_id=?1 AND start_time>=?2 ORDER BY start_time, rowid",
+                )
+                .map_err(|e| e.to_string())?;
+            let lines = q
+                .query_map(
+                    rusqlite::params![meeting, now - f64::from(minutes) * 60.0],
+                    |r| {
+                        Ok(format!(
+                            "> {}: {}",
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?
+                        ))
+                    },
+                )
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            if lines.is_empty() {
+                return Err(EMPTY.into());
+            }
+            (minutes, lines.join("\n"))
+        };
+        let text = format!(
+            "Catch me up on the last {minutes} minutes: what was discussed, decided and asked of me?\n\n{quoted}"
+        );
+        self.chat_send(
+            protocol::ChatSend {
+                text,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+    }
+
+    async fn ask_recent(self: &Arc<Self>) -> Result<Value, String> {
+        let line = Self::last_line(&self.inner.lock(), "Nothing has been said yet")?;
+        self.chat_send(
+            protocol::ChatSend {
+                text: "What does this mean, and what should I say?".into(),
+                line: Some(line),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+    }
+
+    fn bookmark_now(&self) -> Result<Value, String> {
+        let line = Self::last_line(&self.inner.lock(), "Nothing has been said yet")?;
+        self.bookmark_set(protocol::BookmarkSet {
+            line: line.clone(),
+            on: true,
+        })?;
+        Ok(json!({"line": line}))
     }
 
     fn record_pause(&self, on: bool) -> Result<Value, String> {
@@ -7972,6 +8093,12 @@ impl Daemon {
                 Ok(self.state_value(&g))
             }
             "chat.send" => self.chat_send(parse(args)?, agent).await,
+            "chat.catch_up" => {
+                self.catch_up(parse::<protocol::CatchUp>(args)?.minutes)
+                    .await
+            }
+            "chat.ask_recent" => self.ask_recent().await,
+            "bookmark.now" => self.bookmark_now(),
             "chat.cancel" => {
                 let mut g = self.inner.lock();
                 self.send_epoch.fetch_add(1, Ordering::Relaxed);
@@ -15494,6 +15621,158 @@ cat "$0.json"
         assert!((49.0..52.0).contains(&at), "{at}");
         let _ = meeting;
         d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[test]
+    fn cloud_covers_every_chat_fallback_and_the_actual_speech_destination() {
+        use crate::ai::catalog::custom::CustomProvider;
+        let ollama = ProviderConfig::new("ollama", "", "llama3");
+        let cli = ProviderConfig::new("claude-sub", "", "");
+        let remote = ProviderConfig::new("openai", "", "gpt");
+        assert!(!chat_leaves(&[]), "an empty chain is not cloud");
+        assert!(!chat_leaves(std::slice::from_ref(&ollama)));
+        assert!(chat_leaves(&[cli]), "a subscription CLI leaves the machine");
+        assert!(chat_leaves(&[ollama, remote]), "a remote fallback counts");
+        assert!(!speech_leaves(&ProviderConfig::new(
+            "parakeet-local",
+            "",
+            ""
+        )));
+        assert!(speech_leaves(&ProviderConfig::new(
+            "deepgram-stt",
+            "",
+            "nova-3"
+        )));
+        let stream = |url: &str| {
+            let mut c = ProviderConfig::new("custom-speech", "", "m");
+            c.custom = Some(CustomProvider {
+                streaming: true,
+                stream_url: url.into(),
+                ..CustomProvider::default()
+            });
+            c
+        };
+        assert!(!speech_leaves(&stream("ws://127.0.0.1:9000/listen")));
+        assert!(speech_leaves(&stream("wss://speech.example.com/listen")));
+    }
+
+    #[tokio::test]
+    async fn cloud_is_off_when_idle_and_for_a_local_only_interview() {
+        let d = daemon();
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], false);
+        let recording = |speech: &str| Recording {
+            started: Instant::now(),
+            since_ms: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+            speech: Some(ProviderConfig::new(speech, "", "")),
+            local: false,
+            for_call: false,
+            call_class: String::new(),
+            call_identity: None,
+            kept: false,
+            handled_since: None,
+            paused_at: None,
+            paused: Duration::ZERO,
+        };
+        {
+            let mut g = d.inner.lock();
+            g.meeting_id = Some("interview".into());
+            g.recording = Some(recording("parakeet-local"));
+        }
+        // Local-only filters both chains to local providers; its speech is local.
+        d.local_only.store(true, Ordering::Relaxed);
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], false);
+        // The recording's actual speech engine decides, whatever the chat chain.
+        d.inner.lock().recording = Some(recording("deepgram-stt"));
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], true);
+    }
+
+    #[tokio::test]
+    async fn key_commands_need_a_line_and_refuse_agents() {
+        let d = daemon();
+        for (cmd, text) in [
+            ("chat.catch_up", "Nothing to catch up on yet"),
+            ("chat.ask_recent", "Nothing has been said yet"),
+            ("bookmark.now", "Nothing has been said yet"),
+        ] {
+            assert_eq!(d.handle(cmd, json!({}), None).await.unwrap_err(), text);
+            for origin in ["agent", "mcp"] {
+                assert_eq!(
+                    d.handle(cmd, json!({}), Some(origin)).await.unwrap_err(),
+                    "not allowed for agents"
+                );
+            }
+        }
+        d.handle("record.start", json!({}), None).await.unwrap();
+        assert_eq!(
+            d.handle("bookmark.now", json!({}), None).await.unwrap_err(),
+            "Nothing has been said yet"
+        );
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bookmark_now_and_ask_recent_use_the_latest_line_by_start_time() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.handle_live_event(spoken("the later remark", 20.0, true));
+        // Arrives last but was said earlier.
+        d.handle_live_event(spoken("an earlier remark", 5.0, true));
+        let latest: String = {
+            let g = d.inner.lock();
+            g.db.connection()
+                .query_row(
+                    "SELECT id FROM meeting_lines WHERE text='the later remark'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let reply = d.handle("bookmark.now", json!({}), None).await.unwrap();
+        assert_eq!(reply["line"], latest.as_str());
+        let request = image_test_provider(&d, "What does this mean, and what should I say?").await;
+        d.handle("chat.ask_recent", json!({}), None).await.unwrap();
+        let sent = sent_request(request).await;
+        assert!(sent.contains("the later remark"), "{sent}");
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catch_up_quotes_only_the_window_by_start_time() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.inner.lock().recording.as_mut().unwrap().started -= Duration::from_secs(600);
+        d.handle_live_event(spoken("an old remark", 100.0, true));
+        d.handle_live_event(spoken("a recent remark", 500.0, true));
+        let request = image_test_provider(&d, "Catch me up on the last 3 minutes").await;
+        d.handle("chat.catch_up", json!({"minutes": 3}), None)
+            .await
+            .unwrap();
+        let sent = sent_request(request).await;
+        assert!(
+            sent.contains("what was discussed, decided and asked of me?"),
+            "{sent}"
+        );
+        // The question quotes only the window; the old line is in the usual meeting context only.
+        assert!(sent.contains("> them: a recent remark"), "{sent}");
+        assert!(!sent.contains("> them: an old remark"), "{sent}");
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catch_up_minutes_is_a_numeric_setting_from_1_to_60() {
+        let d = daemon();
+        assert_eq!(d.inner.lock().settings.catch_up_minutes, 5);
+        d.handle(
+            "settings.set",
+            json!({"key": "catch_up_minutes", "value": 90}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(d.inner.lock().settings.catch_up_minutes, 60);
+        let settings = d.handle("settings.get", json!({}), None).await.unwrap();
+        assert!(settings["catch_up_minutes"].is_number(), "{settings}");
     }
 
     #[tokio::test]
