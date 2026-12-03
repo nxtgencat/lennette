@@ -139,6 +139,22 @@ pub struct QuestionReorder {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct SeriesAccept {
+    pub meeting: String,
+    pub name: Option<String>,
+    pub series: Option<String>,
+    pub backfill: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetSeries {
+    pub meeting: String,
+    // Leaving a series requires an explicit null.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub series: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SeriesArg {
     pub series: String,
 }

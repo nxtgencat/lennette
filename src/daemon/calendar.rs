@@ -15,7 +15,7 @@ const LINKS: [&str; 4] = [
 /// How far either side of now the lookup reaches.
 const WINDOW_MS: i64 = 10 * 60_000;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
     pub title: String,
     pub start: i64,
@@ -24,6 +24,10 @@ pub struct Event {
     pub event_id: String,
     /// Names for the glossary; never logged and not written to `calendar.json`.
     pub attendees: Vec<String>,
+    /// `recurringEventId`: shared by every occurrence of a recurring invite; empty for one-offs.
+    pub recurring_id: String,
+    /// Another linked event with a different id overlaps this one, so its recurrence is not trusted.
+    pub ambiguous: bool,
 }
 
 impl Event {
@@ -89,27 +93,82 @@ fn moment(v: &Value) -> Option<i64> {
     parse_time(v.as_str().or_else(|| v["dateTime"].as_str())?)
 }
 
+/// Whether an event carries a call link; only such events name a meeting.
+fn linked(e: &Value) -> bool {
+    let text = [
+        &e["hangoutLink"],
+        &e["location"],
+        &e["description"],
+        &e["conferenceData"],
+    ]
+    .map(|v| v.to_string())
+    .join(" ");
+    LINKS.iter().any(|l| text.contains(l))
+}
+
+/// Start time and recurrence of each linked event, the same events `pick` considers.
+/// `None` when the output is not an event list, so a bad answer is never taken for "no events".
+pub fn starts(json: &str) -> Option<Vec<(i64, String)>> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    if !(root.is_array() || root["events"].is_array() || root["items"].is_array()) {
+        return None;
+    }
+    let list = events(&root)
+        .iter()
+        .filter(|e| linked(e))
+        .filter_map(|e| {
+            Some((
+                moment(&e["start"])?,
+                e["recurringEventId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ))
+        })
+        .collect();
+    Some(list)
+}
+
+fn events(root: &Value) -> &[Value] {
+    root.as_array()
+        .or_else(|| root["events"].as_array())
+        .or_else(|| root["items"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+pub fn infer(starts: &[(i64, String)], started_at_ms: i64) -> Option<String> {
+    let mut matches = starts
+        .iter()
+        .filter(|(t, _)| t.abs_diff(started_at_ms) <= WINDOW_MS as u64);
+    let (_, id) = matches.next()?;
+    (!id.is_empty() && matches.next().is_none()).then(|| id.clone())
+}
+
+pub fn meeting_start(time: &str) -> Option<i64> {
+    parse_time(&time.replace(' ', "T"))
+}
+
 /// The timed event with a conference link that is on now, else the next one starting within the
 /// window. Back to back, the next one wins once the current one ends within 2 minutes.
 /// All-day events never count.
 pub fn pick(json: &str, now: i64) -> Option<Event> {
     let root: Value = serde_json::from_str(json).ok()?;
-    let list = root
-        .as_array()
-        .or_else(|| root["events"].as_array())
-        .or_else(|| root["items"].as_array())?;
-    let all: Vec<Event> = list
+    // Every linked event on now, titled or not: any of them overlapping the pick makes it ambiguous.
+    let linked_now: Vec<(i64, i64, &str)> = events(&root)
+        .iter()
+        .filter(|e| linked(e))
+        .filter_map(|e| {
+            let (start, end) = (moment(&e["start"])?, moment(&e["end"])?);
+            (end > now && start <= now + WINDOW_MS)
+                .then(|| (start, end, e["id"].as_str().unwrap_or_default()))
+        })
+        .collect();
+    let all: Vec<Event> = events(&root)
         .iter()
         .filter_map(|e| {
             let (start, end) = (moment(&e["start"])?, moment(&e["end"])?);
-            let text = [
-                &e["hangoutLink"],
-                &e["location"],
-                &e["description"],
-                &e["conferenceData"],
-            ]
-            .map(|v| v.to_string())
-            .join(" ");
+            let is_linked = linked(e);
             let title = e["summary"].as_str()?.trim();
             let e = Event {
                 title: title.chars().take(120).collect(),
@@ -121,10 +180,13 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
                     .unwrap_or_default()
                     .to_string(),
                 event_id: e["id"].as_str().unwrap_or_default().to_string(),
-                attendees: Vec::new(),
+                recurring_id: e["recurringEventId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                ..Default::default()
             };
-            (LINKS.iter().any(|l| text.contains(l)) && !title.is_empty() && e.current(now))
-                .then_some(e)
+            (is_linked && !title.is_empty() && e.current(now)).then_some(e)
         })
         .collect();
     let next = all.iter().filter(|e| e.start > now).min_by_key(|e| e.start);
@@ -132,30 +194,44 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
         .iter()
         .filter(|e| e.start <= now)
         .max_by_key(|e| e.start);
-    match (cur, next) {
+    let mut picked = match (cur, next) {
         (Some(c), Some(n)) if c.end - now <= 2 * 60_000 => Some(n),
         (Some(c), _) => Some(c),
         (None, n) => n,
     }
-    .cloned()
+    .cloned()?;
+    picked.ambiguous = linked_now.iter().any(|&(start, end, id)| {
+        start < picked.end && picked.start < end && (id != picked.event_id || start != picked.start)
+    });
+    Some(picked)
 }
 
 /// `gog calendar events` stdout for now ± 10 minutes, or None when `gog` is missing, logged out or slow.
 pub async fn fetch(program: &str, now: i64) -> Option<String> {
+    fetch_events(program, now - WINDOW_MS, now + WINDOW_MS, true).await
+}
+
+pub async fn fetch_range(program: &str, from_ms: i64, to_ms: i64) -> Option<String> {
+    fetch_events(program, from_ms, to_ms, true).await
+}
+
+async fn fetch_events(program: &str, from: i64, to: i64, all_pages: bool) -> Option<String> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(["--readonly", "--no-input", "calendar", "events", "--all"]);
+    if all_pages {
+        command.arg("--all-pages");
+    }
     let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::process::Command::new(program)
+        Duration::from_secs(if all_pages { 30 } else { 15 }),
+        command
             .args([
-                "--readonly",
-                "--no-input",
-                "calendar",
-                "events",
-                "--all",
                 "--json",
                 "--results-only",
+                "--from",
+                &format_time(from),
+                "--to",
+                &format_time(to),
             ])
-            .args(["--from", &format_time(now - WINDOW_MS)])
-            .args(["--to", &format_time(now + WINDOW_MS)])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -284,6 +360,57 @@ mod tests {
     const FIXTURE: &str = include_str!("../../tests/fixtures/gog-events.json");
 
     #[test]
+    fn an_untitled_overlapping_call_still_makes_the_pick_ambiguous() {
+        let json = json!([
+            {"id": "a", "summary": "Daily standup", "recurringEventId": "rec-a",
+             "start": {"dateTime": "2026-10-27T16:00:00+01:00"}, "end": {"dateTime": "2026-10-27T16:15:00+01:00"},
+             "hangoutLink": "https://meet.google.com/abc-defg-hij"},
+            {"id": "b", "start": {"dateTime": "2026-10-27T16:05:00+01:00"}, "end": {"dateTime": "2026-10-27T16:30:00+01:00"},
+             "hangoutLink": "https://meet.google.com/klm-nopq-rst"}
+        ])
+        .to_string();
+        let e = pick(&json, parse_time("2026-10-27T16:06:00+01:00").unwrap()).unwrap();
+        assert_eq!((e.recurring_id.as_str(), e.ambiguous), ("rec-a", true));
+    }
+
+    #[test]
+    fn output_that_is_not_an_event_list_is_none() {
+        assert_eq!(starts("not json"), None);
+        assert_eq!(starts(r#"{"error":"auth"}"#), None);
+        assert_eq!(starts("[]"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn inference_counts_only_linked_events() {
+        // A recurring copy without a call link starts at the same time; only the linked one counts.
+        let json = json!([
+            {"start": {"dateTime": "2026-10-27T16:00:00+01:00"}, "recurringEventId": "rec-linked",
+             "hangoutLink": "https://meet.google.com/abc-defg-hij"},
+            {"start": {"dateTime": "2026-10-27T16:00:00+01:00"}, "recurringEventId": "rec-copy"}
+        ])
+        .to_string();
+        let at = parse_time("2026-10-27T16:03:00+01:00").unwrap();
+        assert_eq!(
+            infer(&starts(&json).unwrap(), at).as_deref(),
+            Some("rec-linked")
+        );
+    }
+
+    #[test]
+    fn inference_requires_one_recurring_start_in_either_order() {
+        let r = (600_000, "orbit-r".to_string());
+        let single = (0, String::new());
+        assert_eq!(
+            infer(std::slice::from_ref(&r), 0).as_deref(),
+            Some("orbit-r")
+        );
+        assert_eq!(infer(std::slice::from_ref(&r), -1), None);
+        assert_eq!(infer(std::slice::from_ref(&single), 0), None);
+        assert_eq!(infer(&[single.clone(), r.clone()], 0), None);
+        assert_eq!(infer(&[r, single], 0), None);
+    }
+
+    #[test]
     fn times_round_trip() {
         let t = parse_time("2026-10-27T10:00:00+01:00").unwrap();
         assert_eq!(format_time(t), "2026-10-27T09:00:00Z");
@@ -312,6 +439,27 @@ mod tests {
         assert_eq!(pick(&list, 10 * m).unwrap().title, "First");
         assert_eq!(pick(&list, 29 * m).unwrap().title, "Second");
         assert_eq!(pick(&list, -5 * m).unwrap().title, "First");
+    }
+
+    #[test]
+    fn pick_keeps_the_recurrence_and_flags_an_overlap() {
+        let at = |t: &str| parse_time(&format!("2026-10-27T{t}:00+01:00")).unwrap();
+        let standup = pick(FIXTURE, at("16:05")).unwrap();
+        assert_eq!(
+            (standup.recurring_id.as_str(), standup.ambiguous),
+            ("rec-standup", false)
+        );
+        // Another linked call overlaps the review, so its recurrence is not trusted.
+        let review = pick(FIXTURE, at("17:05")).unwrap();
+        assert_eq!(
+            (review.recurring_id.as_str(), review.ambiguous),
+            ("rec-review", true)
+        );
+        let one_off = pick(FIXTURE, at("10:05")).unwrap();
+        assert_eq!(
+            (one_off.recurring_id.as_str(), one_off.ambiguous),
+            ("", false)
+        );
     }
 
     #[test]
@@ -365,6 +513,7 @@ mod tests {
             calendar_id: "c".into(),
             event_id: id.into(),
             attendees: who.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
         };
         let held = ev("a", &["Kiran Rao"]);
         let mut same = ev("a", &[]);

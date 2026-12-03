@@ -28,6 +28,29 @@
       "start": {"dateTime": "2026-10-27T14:00:00+01:00"},
       "end": {"dateTime": "2026-10-27T15:00:00+01:00"},
       "hangoutLink": "https://meet.google.com/xyz-abcd-efg"
+    },
+    {
+      "id": "e5_20261027",
+      "recurringEventId": "rec-standup",
+      "summary": "Daily standup",
+      "start": {"dateTime": "2026-10-27T16:00:00+01:00"},
+      "end": {"dateTime": "2026-10-27T16:15:00+01:00"},
+      "hangoutLink": "https://meet.google.com/abc-defg-hij"
+    },
+    {
+      "id": "f6_20261027",
+      "recurringEventId": "rec-review",
+      "summary": "Weekly review",
+      "start": {"dateTime": "2026-10-27T17:00:00+01:00"},
+      "end": {"dateTime": "2026-10-27T17:30:00+01:00"},
+      "hangoutLink": "https://meet.google.com/abc-defg-hij"
+    },
+    {
+      "id": "g7",
+      "summary": "Overlapping call",
+      "start": {"dateTime": "2026-10-27T17:10:00+01:00"},
+      "end": {"dateTime": "2026-10-27T17:40:00+01:00"},
+      "description": "https://teams.microsoft.com/l/meetup-join/x"
     }
   ]
 }

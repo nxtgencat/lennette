@@ -23,6 +23,7 @@ use tokio::{
 };
 
 use super::{
+    calendar,
     callstate::CallReading,
     protocol::{self, event, parse},
 };
@@ -516,6 +517,7 @@ struct Inner {
     shown_earlier: HashSet<String>,
     /// The calendar event on now (a conference link), when `calendar_enabled`.
     calendar: Option<super::calendar::Event>,
+    series_starts: Option<Arc<Vec<(i64, String)>>>,
     /// A meeting with an explicit or calendar title that the notes preserve.
     named_meeting: Option<String>,
 }
@@ -579,6 +581,7 @@ pub struct Daemon {
     exporting: Arc<tokio::sync::Mutex<()>>,
     /// Serialises calendar lookups so an older `gog` result never overwrites a newer one.
     calendar_gate: tokio::sync::Mutex<()>,
+    gog_program: String,
     voice: VoiceCheck,
     enrolling: AtomicBool,
     inner: Mutex<Inner>,
@@ -698,6 +701,45 @@ impl Levels {
 
 fn json_of<T: serde::Serialize>(result: crate::db::Result<T>) -> Result<Value, String> {
     result.map(|v| json!(v)).map_err(|e| e.to_string())
+}
+
+fn series_summary(s: items::SeriesRecord) -> Value {
+    json!({"id":s.id,"name":s.name})
+}
+
+fn series_name(c: &rusqlite::Connection, title: &str) -> db::Result<String> {
+    let names: HashSet<_> = items::series_list(c)?.into_iter().map(|s| s.name).collect();
+    let title = title.trim();
+    let mut name = title.to_owned();
+    for n in 2.. {
+        if !names.contains(&name) {
+            break;
+        }
+        name = format!("{title} {n}");
+    }
+    Ok(name)
+}
+
+/// The stored recurrence; "" means it was checked at start and found ambiguous, so it is never
+/// inferred later. Only a meeting never checked (NULL) is matched against the calendar.
+fn recurrence_for(g: &Inner, stored: Option<String>, time: &str) -> Option<String> {
+    match stored {
+        Some(r) => (!r.is_empty()).then_some(r),
+        None if g.settings.calendar_enabled => {
+            calendar::infer(g.series_starts.as_ref()?, calendar::meeting_start(time)?)
+        }
+        None => None,
+    }
+}
+
+fn earlier_candidates(
+    c: &rusqlite::Connection,
+    before: &str,
+) -> db::Result<Vec<(String, String, Option<String>)>> {
+    let since: String = c.query_row("SELECT datetime('now','-90 days')", [], |r| r.get(0))?;
+    let mut rows = meetings::series_candidates(c, &since)?;
+    rows.retain(|(_, t, _)| t.as_str() < before);
+    Ok(rows)
 }
 
 fn now_ms() -> i64 {
@@ -1478,6 +1520,7 @@ impl Daemon {
             notes: tokio::sync::Mutex::new(()),
             exporting: Arc::new(tokio::sync::Mutex::new(())),
             calendar_gate: tokio::sync::Mutex::new(()),
+            gog_program: "gog".into(),
             voice: {
                 let v = VoiceCheck::default();
                 if let Some(path) = std::env::var_os("MEETINGAI_SPEAKER_MODEL").map(PathBuf::from) {
@@ -1551,6 +1594,7 @@ impl Daemon {
                 last_earlier: None,
                 shown_earlier: HashSet::new(),
                 calendar: None,
+                series_starts: None,
                 named_meeting: None,
             }),
         }))
@@ -1658,7 +1702,7 @@ impl Daemon {
         let dir =
             crate::cli::socket_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let mut event = if enabled {
-            match super::calendar::fetch("gog", now).await {
+            match super::calendar::fetch(&self.gog_program, now).await {
                 Some(out) => super::calendar::pick(&out, now),
                 None => {
                     // no gog, or not logged in: keep quiet and keep the event, but never past its end
@@ -1681,7 +1725,8 @@ impl Daemon {
             let held = self.inner.lock().calendar.clone();
             if super::calendar::carry(held.as_ref(), next)
                 && let Some(raw) =
-                    super::calendar::fetch_raw("gog", &next.calendar_id, &next.event_id).await
+                    super::calendar::fetch_raw(&self.gog_program, &next.calendar_id, &next.event_id)
+                        .await
             {
                 next.attendees = super::calendar::attendees(&raw);
             }
@@ -4178,18 +4223,21 @@ impl Daemon {
             if new {
                 // A call starts a fresh meeting; only manual Play resumes the previous one.
                 // An interview set up but not yet recorded keeps its candidate; a finished one doesn't.
+                // The composer's series for this pending session survives too.
                 let keep = g.resume_meeting.is_none().then(|| {
                     (
                         g.candidate.take(),
                         std::mem::take(&mut g.consent),
                         self.local_only.load(Ordering::Relaxed),
                         g.meeting_language.clone(),
+                        g.series.take(),
                     )
                 });
                 self.reset_session_keeping_capture(g, agent);
                 self.emit("session.reset", json!({}));
-                if let Some((candidate, consent, local_only, language)) = keep {
+                if let Some((candidate, consent, local_only, language, series)) = keep {
                     g.candidate = candidate;
+                    g.series = series;
                     g.consent = consent;
                     self.local_only.store(local_only, Ordering::Relaxed);
                     g.meeting_language = language;
@@ -4211,6 +4259,29 @@ impl Daemon {
                 let current = g.calendar.as_ref().filter(|e| e.current(now));
                 let cal = current.map(|e| e.title.clone());
                 let attendees = current.map(|e| e.attendees.clone()).unwrap_or_default();
+                // Only a team meeting on one unambiguous recurring event gets a recurrence.
+                // "" records that the event was ambiguous, so the meeting is never inferred later.
+                let stamp = current
+                    .filter(|_| {
+                        g.settings.calendar_enabled
+                            && g.settings.meeting_mode == MeetingMode::TeamMeeting
+                            && g.candidate.is_none()
+                    })
+                    .and_then(|e| {
+                        if e.ambiguous {
+                            Some(String::new())
+                        } else {
+                            (!e.recurring_id.is_empty()).then(|| e.recurring_id.clone())
+                        }
+                    });
+                let recurrence = stamp.clone().filter(|r| !r.is_empty());
+                // Auto-join the series the user accepted for this event, unless one was chosen.
+                if g.series.is_none()
+                    && let Some(rec) = &recurrence
+                    && let Ok(Some(series)) = items::series_by_recurrence(g.db.connection(), rec)
+                {
+                    g.series = Some(series.id);
+                }
                 let call_window_name =
                     reason == "call" || (origin == "shell" && g.call.call == "call");
                 let named = cal.is_some() || (!call_window_name && !given.is_empty());
@@ -4234,6 +4305,11 @@ impl Daemon {
                         && meetings::set_attendees(g.db.connection(), id, &attendees).is_err()
                     {
                         tracing::warn!("could not store the meeting attendees");
+                    }
+                    if let Some(rec) = &stamp
+                        && meetings::set_recurrence(g.db.connection(), id, rec).is_err()
+                    {
+                        tracing::warn!("could not store the meeting recurrence");
                     }
                 }
                 started
@@ -5409,6 +5485,179 @@ impl Daemon {
             Ok(None) => Err("Unknown series.".into()),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    async fn load_series_starts(
+        &self,
+        meeting: &str,
+        earlier: bool,
+        writing: bool,
+    ) -> db::Result<()> {
+        {
+            let g = self.inner.lock();
+            if writing && g.recording.is_some() {
+                return Err(db::DbError::Storage("Recording in progress."));
+            }
+            let c = g.db.connection();
+            if !g.settings.calendar_enabled
+                || g.series_starts.is_some()
+                || !meetings::eligible_for_series(c, meeting)?
+                || items::meeting_series(c, meeting)?.is_some()
+            {
+                return Ok(());
+            }
+            if meetings::recurrence(c, meeting)?.is_some_and(|r| !r.is_empty()) {
+                if !earlier {
+                    return Ok(());
+                }
+                let row =
+                    meetings::get(c, meeting)?.ok_or(db::DbError::Storage("No such meeting."))?;
+                if !earlier_candidates(c, &row.started_at)?
+                    .iter()
+                    .any(|(_, _, r)| r.as_deref().unwrap_or_default().is_empty())
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let _gate = self.calendar_gate.lock().await;
+        {
+            let g = self.inner.lock();
+            if g.series_starts.is_some() || !g.settings.calendar_enabled {
+                return Ok(());
+            }
+        }
+        let now = now_ms();
+        // A failed lookup is not cached, so the next request tries again.
+        if let Some(out) =
+            calendar::fetch_range(&self.gog_program, now - 90 * 86_400_000, now).await
+        {
+            // Output that does not parse is not cached either.
+            if let Some(starts) = calendar::starts(&out) {
+                self.inner.lock().series_starts = Some(Arc::new(starts));
+            }
+        }
+        Ok(())
+    }
+
+    fn series_suggest(&self, meeting: &str) -> db::Result<Value> {
+        let g = self.inner.lock();
+        let c = g.db.connection();
+        let row = meetings::get(c, meeting)?.ok_or(db::DbError::Storage("No such meeting."))?;
+        let series = items::meeting_series(c, meeting)?
+            .map(|id| items::series_get(c, &id))
+            .transpose()?
+            .flatten();
+        let mut response = json!({"series":series.map(series_summary),"suggestion":null});
+        if response["series"].is_null()
+            && meetings::eligible_for_series(c, meeting)?
+            && let Some(r) = recurrence_for(&g, meetings::recurrence(c, meeting)?, &row.started_at)
+        {
+            let earlier = earlier_candidates(c, &row.started_at)?
+                .into_iter()
+                .filter(|(_, t, stored)| recurrence_for(&g, stored.clone(), t).as_ref() == Some(&r))
+                .count();
+            response["suggestion"] = json!({"existing":items::series_by_recurrence(c,&r)?.map(series_summary),
+                "name":series_name(c,&row.title)?, "earlier":earlier});
+        }
+        Ok(response)
+    }
+
+    fn move_series(
+        &self,
+        meeting: &str,
+        series: Option<&str>,
+        accept: Option<&protocol::SeriesAccept>,
+    ) -> db::Result<Value> {
+        let mut g = self.inner.lock();
+        if g.recording.is_some() {
+            return Err(db::DbError::Storage("Recording in progress."));
+        }
+        let tx = g.db.connection().unchecked_transaction()?;
+        if !meetings::eligible_for_series(&tx, meeting)? {
+            return Err(db::DbError::Storage("Meeting is ineligible."));
+        }
+        let busy = |m: &str| -> db::Result<bool> {
+            Ok(g.finishing_meeting.as_deref() == Some(m)
+                || g.rolling.contains_key(m)
+                || meetings::recap(&tx, m)?.is_some_and(|r| r.status == "pending"))
+        };
+        if busy(meeting)? {
+            return Err(db::DbError::Storage("Meeting is busy."));
+        }
+        let stopped =
+            |m: &str| [g.meeting_id.as_deref(), g.resume_meeting.as_deref()].contains(&Some(m));
+        let mut reload = stopped(meeting).then_some(meeting.to_owned());
+        let mut added = 1;
+        let destination = if let Some(a) = accept {
+            if items::meeting_series(&tx, meeting)?.is_some() {
+                return Err(db::DbError::Storage("Meeting already has a series."));
+            }
+            let row =
+                meetings::get(&tx, meeting)?.ok_or(db::DbError::Storage("No such meeting."))?;
+            let stored = meetings::recurrence(&tx, meeting)?;
+            let recurrence = recurrence_for(&g, stored.clone(), &row.started_at)
+                .ok_or(db::DbError::Storage("No recurrence for this meeting."))?;
+            let id = if let Some(id) = series {
+                if items::series_recurrence(&tx, id)?.as_ref() != Some(&recurrence) {
+                    return Err(db::DbError::Storage("Series recurrence does not match."));
+                }
+                id.to_owned()
+            } else if let Some(existing) = items::series_by_recurrence(&tx, &recurrence)? {
+                existing.id
+            } else {
+                let name = match &a.name {
+                    Some(n) => n.trim().to_owned(),
+                    None => series_name(&tx, &row.title)?,
+                };
+                if name.is_empty() {
+                    return Err(db::DbError::Storage("Give the series a name."));
+                }
+                items::series_create_for(&tx, &name, Some(&recurrence)).map_err(|e| match &e {
+                    db::DbError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                        if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                    {
+                        db::DbError::Storage("That name is taken.")
+                    }
+                    _ => e,
+                })?
+            };
+            if stored.as_ref() != Some(&recurrence) {
+                meetings::set_recurrence(&tx, meeting, &recurrence)?;
+            }
+            if a.backfill {
+                for (m, t, r) in earlier_candidates(&tx, &row.started_at)? {
+                    if recurrence_for(&g, r.clone(), &t).as_ref() != Some(&recurrence) || busy(&m)?
+                    {
+                        continue;
+                    }
+                    if r.as_ref() != Some(&recurrence) {
+                        meetings::set_recurrence(&tx, &m, &recurrence)?;
+                    }
+                    items::assign_series(&tx, &m, Some(&id))?;
+                    if stopped(&m) {
+                        reload = Some(m);
+                    }
+                    added += 1;
+                }
+            }
+            Some(id)
+        } else {
+            if let Some(id) = series
+                && items::series_get(&tx, id)?.is_none()
+            {
+                return Err(db::DbError::Storage("Unknown series."));
+            }
+            series.map(str::to_owned)
+        };
+        items::assign_series(&tx, meeting, destination.as_deref())?;
+        let reloaded = reload.map(|m| items::meeting_series(&tx, &m)).transpose()?;
+        tx.commit()?;
+        if let Some(series) = reloaded {
+            g.series = series;
+            self.emit_state(&g);
+        }
+        Ok(json!({"series":destination,"added":added}))
     }
 
     /// The series' previous meeting (recap capped at 3k characters) and its open items.
@@ -7417,6 +7666,26 @@ impl Daemon {
                 self.emit_state(&g);
                 Ok(json!({}))
             }
+            "series.suggest" => {
+                let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
+                self.load_series_starts(&meeting, true, false)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.series_suggest(&meeting).map_err(|e| e.to_string())
+            }
+            "series.accept" => {
+                let a = parse::<protocol::SeriesAccept>(args)?;
+                self.load_series_starts(&a.meeting, a.backfill, true)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.move_series(&a.meeting, a.series.as_deref(), Some(&a))
+                    .map_err(|e| e.to_string())
+            }
+            "meetings.set_series" => {
+                let a = parse::<protocol::SetSeries>(args)?;
+                self.move_series(&a.meeting, a.series.as_deref(), None)
+                    .map_err(|e| e.to_string())
+            }
             "series.list" => {
                 let g = self.inner.lock();
                 json_of(items::series_list(g.db.connection()))
@@ -8582,6 +8851,7 @@ mod command_tests {
             calendar_id: String::new(),
             event_id: String::new(),
             attendees: vec!["Kiran Rao".into()],
+            ..Default::default()
         });
         d.handle("record.start", json!({"title": "Window"}), None)
             .await
@@ -10968,6 +11238,355 @@ mod command_tests {
     }
 
     #[tokio::test]
+    async fn series_commands_accept_rechecks_and_moves_items() {
+        let d = daemon();
+        let (target, earlier, busy, old, other, item) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let meeting = |days| {
+                let id =
+                    meetings::start(c, "Orbit", "", "en", None, MeetingMode::TeamMeeting).unwrap();
+                c.execute(
+                    "UPDATE meetings SET started_at=datetime('now', ?2) WHERE id=?1",
+                    [&id, &format!("-{days} days")],
+                )
+                .unwrap();
+                meetings::set_recurrence(c, &id, "orbit-r").unwrap();
+                id
+            };
+            let target = meeting(0);
+            let busy = meeting(2);
+            meetings::begin_recap(c, &busy).unwrap();
+            let item = items::insert(
+                c,
+                &items::NewItem {
+                    meeting_id: &target,
+                    kind: "action",
+                    text: "Count moons",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (
+                target,
+                meeting(1),
+                busy,
+                meeting(91),
+                items::series_create_for(c, "Orbit", Some("other-r")).unwrap(),
+                item,
+            )
+        };
+        let suggest = || d.handle("series.suggest", json!({"meeting":target}), None);
+        let writes = || d.inner.lock().db.connection().total_changes();
+        let before = writes();
+        assert_eq!(
+            suggest().await.unwrap(),
+            json!({"series":null,"suggestion":{"existing":null,"name":"Orbit 2","earlier":2}})
+        );
+        assert_eq!(writes(), before);
+        let accept = |args| d.handle("series.accept", args, None);
+        assert!(
+            accept(json!({"meeting":target,"name":"Orbit","backfill":true}))
+                .await
+                .unwrap_err()
+                .contains("taken")
+        );
+        assert!(
+            accept(json!({"meeting":target,"series":other,"backfill":false}))
+                .await
+                .is_err()
+        );
+        // A rolling notes job still writing after stop makes the meeting busy too.
+        d.inner.lock().rolling.insert(target.clone(), None);
+        assert!(
+            accept(json!({"meeting":target,"name":"Orbit 2","backfill":true}))
+                .await
+                .is_err()
+        );
+        d.inner.lock().rolling.remove(&target);
+        d.inner.lock().finishing_meeting = Some(target.clone());
+        assert!(
+            accept(json!({"meeting":target,"name":"Orbit 2","backfill":true}))
+                .await
+                .is_err()
+        );
+        assert!(
+            d.handle(
+                "meetings.set_series",
+                json!({"meeting":target,"series":other}),
+                None
+            )
+            .await
+            .is_err()
+        );
+        d.inner.lock().finishing_meeting = None;
+        let args = json!({"meeting":target,"name":"Orbit 2","backfill":true});
+        assert_eq!(accept(args.clone()).await.unwrap()["added"], 2);
+        assert!(accept(args).await.is_err());
+        let assigned = suggest().await.unwrap();
+        assert!(assigned["suggestion"].is_null());
+        let id = assigned["series"]["id"].as_str().unwrap();
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        assert_eq!(
+            items::get(c, &item).unwrap().unwrap().series_id.as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            items::meeting_series(c, &earlier).unwrap().as_deref(),
+            Some(id)
+        );
+        for m in [busy, old] {
+            assert_eq!(items::meeting_series(c, &m).unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn series_commands_move_leave_restore_and_resume() {
+        let d = daemon();
+        d.handle(
+            "settings.set",
+            json!({"key":"meeting_mode","value":"team_meeting"}),
+            None,
+        )
+        .await
+        .unwrap();
+        let (m, _) = start_on_event(&d, "orbit-r", false, json!({"new":true})).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while d.inner.lock().artifacts.contains_key(&m) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let create = |name| d.handle("series.create", json!({"name":name}), None);
+        let a = create("Orbit").await.unwrap()["id"].clone();
+        let b = create("Comet").await.unwrap()["id"].clone();
+        let set = |s: Value| d.handle("meetings.set_series", json!({"meeting":m,"series":s}), None);
+        let state = || d.handle("state.get", json!({}), None);
+        for s in [a, b.clone(), Value::Null, b.clone()] {
+            set(s.clone()).await.unwrap();
+            assert_eq!(state().await.unwrap()["series"], s);
+        }
+        d.handle("session.restore", json!({"id":m}), None)
+            .await
+            .unwrap();
+        assert_eq!(state().await.unwrap()["series"], b);
+        d.handle("record.start", json!({}), None).await.unwrap();
+        assert!(set(Value::Null).await.is_err());
+        assert!(
+            d.handle("series.accept", json!({"meeting":m,"backfill":false}), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(state().await.unwrap()["series"], b);
+        assert_eq!(
+            json!(items::meeting_series(d.inner.lock().db.connection(), &m).unwrap()),
+            b
+        );
+        d.finish_recording(&m).await;
+    }
+
+    #[tokio::test]
+    async fn series_commands_refuse_agent_origins() {
+        let d = daemon();
+        for origin in ["agent", "mcp"] {
+            for cmd in ["series.suggest", "series.accept", "meetings.set_series"] {
+                assert!(
+                    d.handle(cmd, json!({"meeting":"orbit"}), Some(origin))
+                        .await
+                        .unwrap_err()
+                        .contains("not allowed")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn series_commands_share_calendar_and_stamp_only_accepted_matches() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut d = daemon();
+        let dir = d.db_path.parent().unwrap().to_owned();
+        let gog = dir.join("fake-gog");
+        std::fs::write(
+            &gog,
+            r#"#!/bin/sh
+case " $* " in *" --all-pages "*) ;; *) exit 1 ;; esac
+echo call >> "$0.calls"
+cat "$0.json"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gog, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Arc::get_mut(&mut d).unwrap().gog_program = gog.to_str().unwrap().to_owned();
+        d.handle(
+            "settings.set",
+            json!({"key":"calendar_enabled","value":true}),
+            None,
+        )
+        .await
+        .unwrap();
+        let (target, earlier, general) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let team =
+                || meetings::start(c, "Orbit", "", "en", None, MeetingMode::TeamMeeting).unwrap();
+            let (target, earlier, checked) = (team(), team(), team());
+            c.execute(
+                "UPDATE meetings SET started_at=datetime('now','-1 day') WHERE id=?1",
+                [&earlier],
+            )
+            .unwrap();
+            // Ambiguous when it was recorded: its "" keeps it out even though an event matches now.
+            c.execute(
+                "UPDATE meetings SET started_at=datetime('now','-2 day'), recurrence='' WHERE id=?1",
+                [&checked],
+            )
+            .unwrap();
+            let events: Vec<_> = [&target, &earlier, &checked]
+                .iter()
+                .map(|m| {
+                    let time = meetings::get(c, m)
+                        .unwrap()
+                        .unwrap()
+                        .started_at
+                        .replace(' ', "T")
+                        + "Z";
+                    json!({"start":{"dateTime":time},"recurringEventId":"orbit-r","hangoutLink":"https://meet.google.com/abc-defg-hij"})
+                })
+                .collect();
+            std::fs::write(dir.join("fake-gog.json"), json!(events).to_string()).unwrap();
+            (
+                target,
+                earlier,
+                meetings::start(c, "Orbit", "", "en", None, MeetingMode::General).unwrap(),
+            )
+        };
+        let suggest = |m: &str| d.handle("series.suggest", json!({"meeting":m}), None);
+        assert!(suggest(&general).await.unwrap()["suggestion"].is_null());
+        assert!(
+            d.handle(
+                "series.accept",
+                json!({"meeting":general,"backfill":false}),
+                None
+            )
+            .await
+            .is_err()
+        );
+        let writes = || d.inner.lock().db.connection().total_changes();
+        let before = writes();
+        let (a, b) = tokio::join!(suggest(&target), suggest(&target));
+        assert_eq!(a.unwrap()["suggestion"]["earlier"], 1);
+        assert_eq!(b.unwrap()["suggestion"]["earlier"], 1);
+        assert_eq!(writes(), before);
+        d.handle(
+            "series.accept",
+            json!({"meeting":target,"name":"Orbit","backfill":false}),
+            None,
+        )
+        .await
+        .unwrap();
+        let existing = suggest(&earlier).await.unwrap()["suggestion"]["existing"].clone();
+        assert_eq!(existing["name"], "Orbit");
+        let rec = |m: &str| meetings::recurrence(d.inner.lock().db.connection(), m).unwrap();
+        assert_eq!(rec(&earlier), None);
+        assert_eq!(rec(&target).as_deref(), Some("orbit-r"));
+        d.handle(
+            "series.accept",
+            json!({"meeting":earlier,"series":existing["id"],"backfill":false}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec(&earlier).as_deref(), Some("orbit-r"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("fake-gog.calls")).unwrap(),
+            "call\n"
+        );
+    }
+
+    /// Start a meeting on a current calendar event and return its id and series.
+    async fn start_on_event(
+        d: &Arc<Daemon>,
+        recurring_id: &str,
+        ambiguous: bool,
+        args: Value,
+    ) -> (String, Option<String>) {
+        use super::super::calendar::Event;
+        let now = now_ms();
+        d.inner.lock().calendar = Some(Event {
+            title: "Daily standup".into(),
+            start: now - 1000,
+            end: now + 60_000,
+            recurring_id: recurring_id.into(),
+            ambiguous,
+            ..Default::default()
+        });
+        d.handle("record.start", args, None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        let series = items::meeting_series(d.inner.lock().db.connection(), &m).unwrap();
+        d.finish_recording(&m).await;
+        (m, series)
+    }
+
+    #[tokio::test]
+    async fn a_recurring_event_joins_only_its_accepted_series() {
+        let d = daemon();
+        let set_mode = |mode: &'static str| {
+            let d = d.clone();
+            async move {
+                d.handle(
+                    "settings.set",
+                    json!({"key": "meeting_mode", "value": mode}),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let (accepted, other) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            (
+                items::series_create_for(c, "Standup", Some("rec-1")).unwrap(),
+                items::series_create(c, "Chosen").unwrap(),
+            )
+        };
+        set_mode("team_meeting").await;
+        d.handle(
+            "settings.set",
+            json!({"key": "calendar_enabled", "value": true}),
+            None,
+        )
+        .await
+        .unwrap();
+        let recurrence = |m: &str| meetings::recurrence(d.inner.lock().db.connection(), m).unwrap();
+        // Joins, and the recurrence is stored.
+        let (m, series) = start_on_event(&d, "rec-1", false, json!({"new": true})).await;
+        assert_eq!(series.as_deref(), Some(accepted.as_str()));
+        assert_eq!(recurrence(&m).as_deref(), Some("rec-1"));
+        // No accepted series for this recurrence: no join, but the recurrence is kept for a suggestion.
+        let (m, series) = start_on_event(&d, "rec-2", false, json!({"new": true})).await;
+        assert_eq!((series, recurrence(&m).as_deref()), (None, Some("rec-2")));
+        // An ambiguous event: no join, and "" marks it as checked so it is never inferred later.
+        let (m, series) = start_on_event(&d, "rec-1", true, json!({"new": true})).await;
+        assert_eq!((series, recurrence(&m).as_deref()), (None, Some("")));
+        // The composer's choice wins, also across a detected call's fresh start.
+        for args in [json!({}), json!({"new": true})] {
+            d.handle("session.new", json!({"series": other}), None)
+                .await
+                .unwrap();
+            let (_, series) = start_on_event(&d, "rec-1", false, args).await;
+            assert_eq!(series.as_deref(), Some(other.as_str()));
+        }
+        // A general meeting is never grouped.
+        set_mode("general").await;
+        d.handle("session.new", json!({}), None).await.unwrap();
+        let (m, series) = start_on_event(&d, "rec-1", false, json!({})).await;
+        assert_eq!((series, recurrence(&m)), (None, None));
+    }
+
+    #[tokio::test]
     async fn the_calendar_names_the_meeting_for_good_but_a_stale_event_does_not() {
         use super::super::calendar::Event;
         let d = daemon();
@@ -10979,6 +11598,7 @@ mod command_tests {
             calendar_id: String::new(),
             event_id: String::new(),
             attendees: vec!["Kiran Rao".into()],
+            ..Default::default()
         };
         d.inner.lock().calendar = Some(ev(now + 60_000));
         d.handle("record.start", json!({"title": "Window"}), None)

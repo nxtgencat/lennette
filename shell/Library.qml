@@ -31,6 +31,13 @@ Item {
     property string recapStatus: ""
     property string recapError: ""
     property int notesRequest: 0
+    // series.suggest for the selected meeting: its series, or an offer to make or join one.
+    property var seriesInfo: null
+    property var seriesOffer: null
+    property int seriesRequest: 0
+    property bool seriesHidden: false   // "Not now": until the meeting is opened again
+    property bool seriesBackfill: true
+    property string seriesError: ""
     property bool notesProcessing: false   // notes.get / notes.processing: background recap/export in flight
     property var notesChunks: []      // notes.get chunks: the timeline
     property var meetingItems: []     // items.list of the selected meeting
@@ -156,6 +163,7 @@ Item {
         root.recapStatus = ""; root.recapError = "";
         root.notesRequest++;
         root.notesProcessing = false;
+        root.seriesInfo = null; root.seriesOffer = null; root.seriesHidden = false; root.seriesBackfill = true; root.seriesError = ""; root.seriesRequest++;
         root.notesChunks = []; root.meetingItems = []; root.minorOpen = false; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
         if (s.kind !== "meeting") { root.notesPhase = ""; return; }
         if (!root.wideNotes) notesBack.forceActiveFocus();
@@ -163,6 +171,34 @@ Item {
         root.notesPhase = "loading";
         root.fetchNotes(s.id);
         root.fetchMeetingView(s.id);
+        root.fetchSeries(s.id);
+    }
+    // As with the notes, a reply lands only while that meeting is still selected and the request is the latest.
+    function fetchSeries(meeting) {
+        var id = String(meeting);
+        var request = ++root.seriesRequest;
+        root.client.send("series.suggest", { meeting: meeting }, function(r) {
+            if (root.selectedId !== id || root.seriesRequest !== request) return;
+            root.seriesInfo = r.ok && r.data ? r.data.series || null : null;
+            root.seriesOffer = r.ok && r.data ? r.data.suggestion || null : null;
+        });
+    }
+    function seriesDone(id, r) {
+        if (r.ok) root.client.refreshSeries();   // the composer's list, whatever is selected now
+        if (root.selectedId !== id) return;
+        root.seriesError = r.ok ? "" : root.client.plainError(r.error || "Could not change the series.");
+        root.fetchSeries(id);
+    }
+    function acceptSeries() {
+        var id = root.selectedId, offer = root.seriesOffer;
+        if (!offer) return;
+        var args = { meeting: id, backfill: root.seriesBackfill && offer.earlier > 0 };
+        if (offer.existing) args.series = offer.existing.id;
+        root.client.send("series.accept", args, function(r) { root.seriesDone(id, r); });
+    }
+    function leaveSeries() {
+        var id = root.selectedId;
+        root.client.send("meetings.set_series", { meeting: id, series: null }, function(r) { root.seriesDone(id, r); });
     }
     function back() {
         if (!root.narrowNotes || root.wideNotes) return false;
@@ -733,6 +769,74 @@ Item {
                                 opacity: root.theme.dim
                                 font.pixelSize: root.theme.caption
                             }
+                        }
+                        ColumnLayout {
+                            objectName: "seriesSuggest"
+                            visible: !!root.seriesOffer && !root.seriesHidden && !root.seriesInfo
+                            width: parent.width
+                            spacing: Style.spacing.xs
+                            UiText {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                text: "Recurring meeting."
+                                color: Commons.Color.popups.text
+                                font.pixelSize: root.theme.caption
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: Style.spacing.sm
+                                IconButton {
+                                    objectName: "seriesMake"
+                                    ts: root.theme.ts
+                                    text: root.seriesOffer ? (root.seriesOffer.existing ? "Join \u201c" + root.seriesOffer.existing.name + "\u201d" : "Make series \u201c" + root.seriesOffer.name + "\u201d") : ""
+                                    onClicked: root.acceptSeries()
+                                }
+                                IconButton { objectName: "seriesNotNow"; ts: root.theme.ts; text: "Not now"; onClicked: root.seriesHidden = true }
+                            }
+                            RowLayout {
+                                visible: !!root.seriesOffer && root.seriesOffer.earlier > 0
+                                spacing: Style.spacing.sm
+                                Check {
+                                    objectName: "seriesBackfill"
+                                    ts: root.theme.ts
+                                    accessibleName: "Also add earlier meetings"
+                                    checked: root.seriesBackfill
+                                    onToggled: root.seriesBackfill = !root.seriesBackfill
+                                }
+                                UiText {
+                                    objectName: "seriesEarlier"
+                                    textFormat: Text.PlainText
+                                    text: root.seriesOffer ? "Also add " + root.seriesOffer.earlier + " earlier " + (root.seriesOffer.earlier === 1 ? "meeting" : "meetings") : ""
+                                    color: Commons.Color.popups.text
+                                    font.pixelSize: root.theme.caption
+                                }
+                            }
+                        }
+                        RowLayout {
+                            objectName: "seriesRow"
+                            visible: !!root.seriesInfo
+                            width: parent.width
+                            spacing: Style.spacing.sm
+                            UiText {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                text: root.seriesInfo ? "Series: " + root.seriesInfo.name : ""
+                                color: Commons.Color.popups.text
+                                font.pixelSize: root.theme.caption
+                            }
+                            IconButton { objectName: "seriesLeave"; ts: root.theme.ts; text: "Leave"; onClicked: root.leaveSeries() }
+                        }
+                        UiText {
+                            objectName: "seriesError"
+                            visible: root.seriesError !== ""
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: root.seriesError
+                            color: Commons.Color.popups.text
+                            font.pixelSize: root.theme.caption
                         }
                         UiText {
                             objectName: "recapAttempt"
