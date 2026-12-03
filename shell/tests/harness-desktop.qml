@@ -99,7 +99,11 @@ ShellRoot {
                 root.out.notesClip = root.clip();
                 root.out.notesCopied = !!b && b.text === "Copied";
             } else if (root.phase === 26) root.scenario("", root.ready("1", { local: false }));   // dismissed
-            else if (root.phase === 30) root.scenario("copy", root.ready("1", { local: false }));
+            else if (root.phase === 30) {   // 2 s after Copy notes: back to its label
+                b = root.find(card, "copyNotes");
+                root.out.notesReverted = !!b && b.text === "Copy notes";
+                root.scenario("copy", root.ready("1", { local: false }));
+            }
             else if (root.phase === 34) {
                 root.out.copyClip = root.clip();
                 Quickshell.clipboardText = "Kept value";

@@ -443,6 +443,8 @@ nix develop .#shell -c bash shell/tests/smoke.sh
 - 6: `nix build --no-link .#checks.x86_64-linux.hm-layer-rules` → exit 0 (both off: no rule; each option on alone: only its rule; both on: both)
 - 6: `nix build --no-link .#checks.x86_64-linux.docs-match` → exit 0 (README options regenerated from `nix build .#docs`)
 - 6: `nix build --no-link .#default` → exit 0
+- 1: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → all suites ok (lib 630 passed) after `notes.summary` holds one guard for the privacy decision and the read; `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` → clean
+- 3: `nix develop .#shell -c bash shell/tests/smoke.sh` → "smoke ok", with `notesReverted` (Copied → Copy notes after 1.5 s) checked; `shell/tests/lint.sh` → exit 0
 - 1 red: `devenv shell -- cargo test --lib notes_summary_rechecks` with the privacy recheck disabled (`if false && …`) → FAILED, panicked at the local-only refusal assertion
 - 2: `devenv shell -- cargo test --lib -- export` → 45 passed, including `export_frontmatter_lists_attendees_series_and_tags` and `interview_exports_name_no_attendee`
 - 2: worker run 334204f1 reported clippy and `cargo fmt --check` clean and a full `cargo test` pass (630 lib) after known-flaky reruns
@@ -458,3 +460,7 @@ nix develop .#shell -c bash shell/tests/smoke.sh
 - codex r1 F5 Copy feedback hidden, shortened lines copied as preview, answer Copy waits for streaming => fixed (plan: row actions stay open for the feedback; shortened rows fetch the saved line through `transcript.get around`; answer Copy shows once it has text)
 - codex r1 F6 The notify-send stub flattens argv and returns no action, so routing and title-only content are untested => fixed (plan: NUL-separated argv, chosen action returned; exact text with distinct title and recap fixtures; Open, Copy, dismissal and take→start)
 - codex r1 F7 Tiers understate the privacy steps and step 6 => fixed (plan: steps 1, 2 and 4 heavy with red runs; step 6 standard with four option combinations)
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 [blocker] The overlay's Copy buttons (notes, answer, lines) can copy a local-only interview => rejected: the approved spec (§1, Privacy) makes overlay copy a deliberate click on text already shown locally; local-only governs what is sent to providers and the unsolicited notification action, which is gated; the owner is asked at PR time
+- codex-diff r1 F2 `notes.summary` released the lock between the privacy decision and reading the text => fixed (src/daemon/session.rs)
+- codex-diff r1 F3 The harness never checked that "Copied" reverts to "Copy notes" => fixed (shell/tests/harness-desktop.qml)

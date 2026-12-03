@@ -285,7 +285,7 @@ d = json.loads(line[line.index("DESKTOP ") + 8:])
 want = {
     "answerCopyWhileStreaming": True, "answerClip": "Ship it **Thursday**.", "answerCopied": True, "answerReverted": True,
     "lineClip": "Ship the beta on Thursday", "lineCopied": True, "lineFeedbackVisible": True, "lineActionsClosed": True,
-    "shortenedClip": "Full saved long line", "notesClip": "## Summary\nfake", "notesCopied": True,
+    "shortenedClip": "Full saved long line", "notesClip": "## Summary\nfake", "notesCopied": True, "notesReverted": True,
     "copyClip": "Invented recap body", "refusedClip": "Kept value",
     "summoned": ['{"meeting":"99"}', '{"meeting":"1"}'],
     "inhibitOffIdle": True, "inhibitOnRecording": True, "inhibitOffAfterStop": True,

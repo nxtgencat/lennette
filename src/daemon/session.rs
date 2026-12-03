@@ -7103,15 +7103,21 @@ impl Daemon {
 
     /// The notes text for the shell's Copy summary, rechecking privacy at click time.
     fn notes_summary(&self, meeting: &str) -> Result<Value, String> {
-        if self.meeting_privacy(&self.inner.lock(), meeting) != Some(false) {
+        // One guard for the decision and the read: `candidate.local_only` takes the same lock to switch,
+        // so it lands either before (refused) or after the text is read, never in between.
+        let g = self.inner.lock();
+        if self.meeting_privacy(&g, meeting) != Some(false) {
             return Err("local_only: this meeting's notes stay on this machine.".into());
         }
-        let notes = self.notes_get(meeting)?;
+        let notes = self.notes_get_in(&g, meeting)?;
         Ok(json!({"text": notes["text"]}))
     }
 
     fn notes_get(&self, meeting: &str) -> Result<Value, String> {
-        let g = self.inner.lock();
+        self.notes_get_in(&self.inner.lock(), meeting)
+    }
+
+    fn notes_get_in(&self, g: &Inner, meeting: &str) -> Result<Value, String> {
         let c = g.db.connection();
         let capture_interrupted = meetings::get(c, meeting)
             .map_err(|e| e.to_string())?
