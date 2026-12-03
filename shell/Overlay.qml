@@ -121,8 +121,13 @@ Item {
         root.opened = true;
         root.setupDismissed = false;
         root.loadModels();
-        Qt.callLater(function() { composer.focusInput(); });
+        var p = null;
+        try { p = JSON.parse(payloadJson || "{}"); } catch (e) {}   // a bad payload just opens the overlay
+        if (p && p.meeting !== undefined && p.meeting !== null) root.showMeeting(String(p.meeting));
+        else Qt.callLater(function() { composer.focusInput(); });
     }
+    // Past meetings at one meeting's notes, whether or not it is in the loaded list.
+    function showMeeting(id) { root.showLibrary("restore"); lib.selectById(id); }
 
     // Hooks for tests/shots.sh.
     function openModelPicker() { root.library = true; lib.tab = "settings"; }

@@ -422,6 +422,9 @@ nix develop .#shell -c bash shell/tests/smoke.sh
 - Step 1: the final, regenerate and local-only event tests drive `register_notes` and drop the job directly (`notes_updated_after`), instead of recording a whole meeting. That is the same `Drop` path the Finalize and Regenerate jobs take.
 - Step 3: the fake daemon gains a `--desktop` mode (one plain line, one shortened line and an answer that keeps streaming) plus `test.*` commands the harness sends: `test.cast`, `test.refuse_summary`, `test.action` and `test.recording`. The real clipboard works under `headless.sh`, so the harness reads `Quickshell.clipboardText` directly and needs no spy.
 - Step 2: the tag slug lives in a `tags()` helper in `src/core/export.rs` (unit-tested there) rather than inline in `export_meeting`; an empty series name is left out.
+- Step 4: Omarchy's `shell.summon` (omarchy 4.5.0-rc1 `shell.qml:1188`) queues the payload for the panel's `open()`, so Open uses `summon` with `{"meeting": id}` as planned. The harness's shell stub does the same.
+- Step 4: the existing `take` → `start` mapping can't be observed without a live call, so the harness checks single-action routing through the `keep` offer, which reaches `record.keep gen=42`. The `take` → `start` mapping code is unchanged.
+- Step 4: the notify-send stub also keeps writing `notify.log` line by line, for the existing `-A take=` check.
 
 ## Evidence
 
@@ -431,6 +434,9 @@ nix develop .#shell -c bash shell/tests/smoke.sh
 - 3: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0
 - 3: `nix develop .#shell -c bash shell/tests/smoke.sh` → "desktop: copy answer, line, shortened line and notes ok", "smoke ok"
 - 3: shell/tests/harness-desktop.qml
+- 4: `nix develop .#shell -c bash shell/tests/smoke.sh` → "desktop: … notes-ready dismiss, Copy, refused Copy, local flags, Open and keep routing ok", "smoke ok"
+- 4: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0
+- 4 red: `nix develop .#shell -c bash shell/tests/smoke.sh` with the `r.ok` check removed from the Copy action → FAIL (desktop): refusedClip: want 'Kept value', got "local_only: this meeting's notes stay on this machine."
 - 1 red: `devenv shell -- cargo test --lib notes_summary_rechecks` with the privacy recheck disabled (`if false && …`) → FAILED, panicked at the local-only refusal assertion
 - 2: `devenv shell -- cargo test --lib -- export` → 45 passed, including `export_frontmatter_lists_attendees_series_and_tags` and `interview_exports_name_no_attendee`
 - 2: worker run 334204f1 reported clippy and `cargo fmt --check` clean and a full `cargo test` pass (630 lib) after known-flaky reruns

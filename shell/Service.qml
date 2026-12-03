@@ -68,8 +68,13 @@ Item {
             property double key: 0
             property double handoff: 0
             property string meeting: ""
+            property var actions: []   // several actions: the chosen id is acted on as is
             stdout: StdioCollector {
-                onStreamFinished: if (String(text).trim() === p.actionName) root.act(p.then, p.key, p.meeting, p.handoff)
+                onStreamFinished: {
+                    var id = String(text).trim();
+                    if (p.actions.length > 0) { if (p.actions.indexOf(id) >= 0) root.act(id, p.key, p.meeting, p.handoff); }
+                    else if (id === p.actionName) root.act(p.then, p.key, p.meeting, p.handoff);
+                }
             }
             onExited: p.destroy()
         }
@@ -119,7 +124,23 @@ Item {
             root.calledKey = 0;   // kept: the end of this call needs no "still recording" offer
         } else if (what === "chipstop") {
             if (client.recording && root.recId() === meeting) client.send("record.stop", { reason: "inactivity_chip" });
+        } else if (what === "open") {
+            if (root.shell) root.shell.summon("nixarchy.meetingai", JSON.stringify({ meeting: meeting }));
+        } else if (what === "copy") {
+            // The daemon rechecks privacy now: a meeting made local-only since the notification is refused.
+            client.send("notes.summary", { meeting: meeting }, function(r) {
+                if (r.ok && r.data) client.copy(String(r.data.text));
+                else Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", "These notes stay on this machine; nothing was copied."]);
+            });
         }
+    }
+
+    // The title only, never notes text; Copy summary only when the daemon said the meeting is not local-only.
+    function notesReady(meeting, title, canCopy) {
+        var command = ["notify-send", "-a", "nixarchy-meetingai", "-A", "open=Open"];
+        if (canCopy) command.push("-A", "copy=Copy summary");
+        command.push("-A", "no=Not now", "nixarchy-meetingai", title !== "" ? "Notes ready: " + title : "Notes ready");
+        notifier.createObject(root, { command: command, running: true, actions: canCopy ? ["open", "copy"] : ["open"], meeting: meeting });
     }
 
     function offer(body, action, label, key, meeting, timeoutMs, handoff) {
@@ -160,6 +181,13 @@ Item {
         target: client
         function onSettingsReadyChanged() {
             if (client.settingsReady && root.waiting) root.react();
+        }
+        function onNotesReady(meeting, local) {
+            var id = String(meeting);
+            client.send("session.list", {}, function(r) {
+                var row = r.ok ? (r.data || []).find(function(s) { return s.kind === "meeting" && String(s.id) === id; }) : null;
+                root.notesReady(id, row ? String(row.title || "") : "", local === false);   // outside the newest 40: "Notes ready"
+            });
         }
         function onRecordingChanged() {
             if (!client.recording) { root.stopGen = 0; root.chipShown = false; }
