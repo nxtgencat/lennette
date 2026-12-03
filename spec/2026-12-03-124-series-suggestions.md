@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 124
 intent: intent/2026-12-03-124-series-suggestions.md
 ---
