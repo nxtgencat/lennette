@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 127
 spec: spec/2026-12-03-127-desktop-polish.md
 coders:
