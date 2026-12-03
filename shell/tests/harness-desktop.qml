@@ -3,7 +3,8 @@ import Quickshell
 
 // Desktop polish (#127): copy buttons (answer while streaming, a line, a shortened line, notes), then the
 // notes-ready notification: dismiss, Copy, a refused Copy, local and missing flags, non-final and failed
-// casts, Open for a meeting outside the list and for a listed one, and a single-action offer (keep).
+// casts, Open for a meeting outside the list and for a listed one, a single-action offer (keep), and idle
+// inhibit on its own surface while recording, with the overlay closed and no bar.
 // The fake (--desktop) streams one plain line, one shortened line and an answer with no answer.done.
 // Phases are 400 ms apart.
 ShellRoot {
@@ -117,7 +118,15 @@ ShellRoot {
             } else if (root.phase === 53) {
                 root.out.openListed = root.texts(root.find(card, "notesTitle")).trim();
                 tc.send("test.action", { id: "keep" }, function() { svc.offer("Keep test", "keep", "Keep recording", 42); });
+            } else if (root.phase === 54) {   // idle inhibit, with the overlay closed and no bar in this harness
+                overlay.close();
+                root.out.inhibitOffIdle = !svc.inhibitSurface.visible && !svc.idleInhibitor.enabled;
+                tc.send("test.recording", { on: true });
             } else if (root.phase === 56) {
+                root.out.inhibitOnRecording = svc.inhibitSurface.visible && svc.idleInhibitor.enabled && svc.idleInhibitor.window === svc.inhibitSurface && !overlay.opened;
+                tc.send("test.recording", { on: false });
+            } else if (root.phase === 58) {
+                root.out.inhibitOffAfterStop = !svc.inhibitSurface.visible && !svc.idleInhibitor.enabled;
                 root.out.summoned = root.summoned;
                 console.log("DESKTOP " + JSON.stringify(root.out));
                 Qt.quit();

@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 
 // Watches the call state written by nixarchy.meeting-mode (CallState.qml) and offers to take
 // notes, or records at once with auto_record_on_call (never in interviewer mode: consent stays
@@ -13,6 +14,29 @@ Item {
     property var manifest: null
 
     Client { id: client }
+
+    // Idle inhibit while recording. An inhibitor needs a mapped surface, and the bar may be hidden or absent and
+    // the overlay closed, so it has its own 1x1 transparent background surface that takes no input.
+    readonly property alias inhibitSurface: inhibitSurface
+    readonly property alias idleInhibitor: idleInhibit
+    PanelWindow { // qmllint disable uncreatable-type
+        id: inhibitSurface
+        objectName: "inhibitSurface"
+        visible: client.recording
+        implicitWidth: 1
+        implicitHeight: 1
+        color: "transparent"
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.namespace: "nixarchy-meetingai-inhibit"
+        WlrLayershell.layer: WlrLayer.Background
+        mask: Region {}
+    }
+    IdleInhibitor {
+        id: idleInhibit
+        objectName: "idleInhibit"
+        window: inhibitSurface
+        enabled: client.recording
+    }
     readonly property var calls: client.calls   // titles stay in memory; never logged
     property string prevCall: "none"
     property double handledHandoff: 0   // the daemon's last handoff token acted on

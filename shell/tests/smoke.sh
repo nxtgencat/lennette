@@ -288,6 +288,7 @@ want = {
     "shortenedClip": "Full saved long line", "notesClip": "## Summary\nfake", "notesCopied": True,
     "copyClip": "Invented recap body", "refusedClip": "Kept value",
     "summoned": ['{"meeting":"99"}', '{"meeting":"1"}'],
+    "inhibitOffIdle": True, "inhibitOnRecording": True, "inhibitOffAfterStop": True,
 }
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if not str(d.get("openOutside", "")).startswith("this meeting"):
@@ -325,7 +326,7 @@ if bad:
     for b in bad:
         print("FAIL (desktop):", b, file=sys.stderr)
     sys.exit(1)
-print("desktop: copy answer, line, shortened line and notes; notes-ready dismiss, Copy, refused Copy, local flags, Open and keep routing ok")
+print("desktop: copy answer, line, shortened line and notes; notes-ready dismiss, Copy, refused Copy, local flags, Open and keep routing; idle inhibit while recording ok")
 PY
 
 # --locked: settings fixed by Nix are never sent (live_provider is free and still is; a locked provider keeps its model), and the Settings page loads.
