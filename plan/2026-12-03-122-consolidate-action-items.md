@@ -91,7 +91,7 @@ followed without opening the intent or spec.
   - Merge each `merge` id into `keep` with the shared `merge_into` from
     step 2 (union of status, owner, due and origin; earliest `source_line`
     wins; `minor` only if both are minor), then delete it.
-  - Set `minor = 1` only on actions; ignore it on decisions and questions.
+  - Set `minor = 1` only on actions without a non-empty owner; ignore it on owned actions, decisions and questions (amended after the eval).
   - Set `due = "YYYY-MM-DD (<original due>)"` only when the item has a
     non-empty spoken `due` and `due_date` parses as `YYYY-MM-DD`. The model
     never changes `text`.
@@ -116,6 +116,15 @@ followed without opening the intent or spec.
     row under Actions, in both views.
   - The Actions group stays visible when all of its actions are minor.
   - Export: minor actions are listed under a "Mentioned" sub-list below Action items.
+
+## Amendment 2026-12-03 (owner-approved)
+
+The first eval hid owned actions, and the targets conflicted: about 14
+owned actions per standup against a cap of 15. The owner chose:
+- an owned action is never minor, enforced in `apply_consolidation`;
+- the target becomes ≤ 20 non-minor actions with zero owner loss.
+
+This adds work to step 3: the rule, plus a regression test.
 
 ## Steps
 
@@ -200,7 +209,7 @@ followed without opening the intent or spec.
        `source_line` is kept.
      - **Dates:** a date is applied only with a spoken due phrase; with
        none, `due` is unchanged.
-     - **Minor:** set on actions only; ignored on decisions and questions.
+     - **Minor:** set on unowned actions only; ignored on owned actions, decisions and questions.
      - **Fixed items:** edited (`draft = 0`) and linked (`origin_item`)
        items are untouched.
      - **Failures:** a database error rolls back with nothing half-applied;
@@ -295,7 +304,7 @@ followed without opening the intent or spec.
      Dumps and replies stay in the scratchpad, never in the repo.
    - Write only counts and pass/fail, with no item text, to the eval doc.
    - Verify:
-     - ≤ 15 non-minor actions per standup;
+     - ≤ 20 non-minor actions per standup (amended from 15 after the eval);
      - zero owned actions whose survivor is not a non-minor action with the
        same owner;
      - if either target fails, stop and report before merging.

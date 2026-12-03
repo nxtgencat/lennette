@@ -91,8 +91,9 @@ groups still apply when any of these holds:
 - **Merge:** reuse the union logic already in `reconcile`, extracted into a
   shared `merge_into(keep, gone)`. The earliest `source_line` wins,
   status/owner/due/origin are unioned, then the merged-away item is deleted.
-- **Minor:** only actions can be minor; the flag is ignored on decisions
-  and questions.
+- **Minor:** only actions without a spoken owner can be minor. The flag
+  is ignored on decisions, questions and owned actions, so a named
+  person's task is never hidden (amended after the 2026-12-03 eval).
 - **Due date:** only when the item already has a spoken due phrase.
   `due` becomes `"YYYY-MM-DD (original phrase)"`. It sorts as a date and
   keeps the spoken words. The model never rewrites item text.
@@ -192,7 +193,7 @@ prints counts before and after.
   `items::update` clears `draft`; `open_for_series` skips minor items.
 - **Eval:** `items_eval` on the four standups (`4c8c888f`, `0ee5644e`,
   `51f331ba`, `c523082b`). Targets:
-  - ≤ 15 non-minor actions each;
+  - ≤ 20 non-minor actions each (amended from 15 after the 2026-12-03 eval: each standup has 13–15 owned actions);
   - every action that had an owner before maps to a surviving non-minor
     action with that same owner. This is checked per original item, through
     the merge mapping.
