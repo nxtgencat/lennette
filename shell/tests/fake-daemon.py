@@ -67,8 +67,9 @@ lines_mode = "--lines" in sys.argv    # line actions (correct, bookmark, ask), m
 export_ask = "--export-ask" in sys.argv   # emit export.folder_needed after connect
 delete_export = "--delete-export" in sys.argv
 series_suggest = "--series-suggest" in sys.argv   # series.suggest offers: make (meeting 1, reply delayed 0.6 s) and join (meeting 3)
-library = "--library" in sys.argv or series_suggest     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
-LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": ""}
+discard = "--discard" in sys.argv   # meeting.discardable events (ids 10, 99, 98, 97), notes.get discardable for 3, 10 and 99, and session.discard answers
+library = "--library" in sys.argv or series_suggest or discard     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
+LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": "# Quick recap\nfake" if discard else ""}
 stopping_arg = next((a.split("=", 1)[1] if "=" in a else "call_end:7:30" for a in sys.argv if a == "--stopping" or a.startswith("--stopping=")), None)
 inactivity_arg = next((int(a.split("=", 1)[1]) if "=" in a else 10 for a in sys.argv if a == "--inactivity" or a.startswith("--inactivity=")), None)
 window_states = "--window-states" in sys.argv
@@ -203,6 +204,8 @@ DATA = {
 }
 if library:
     DATA["session.list"].append({"id": 3, "kind": "meeting", "title": "Quick sync", "started_at": "2026-10-29 08:00:00", "duration_seconds": 20, "line_count": 3})
+if discard:
+    DATA["session.list"].append({"id": 10, "kind": "meeting", "title": "Short test call", "started_at": "2026-10-29 07:00:00", "duration_seconds": 15, "line_count": 2})
 if locked:
     settings["locked"] = ["chat_provider", "meeting_mode", "text_scale", "export_folder"]
 settings.update(overlay_x=-1, overlay_y=-1, overlay_w=-1, overlay_h=-1)
@@ -708,6 +711,11 @@ class Handler(socketserver.StreamRequestHandler):
         for s in ["Who owns the alert?", "What is the retry policy?", "How do you replay?"]:
             self.send({"event": "suggestion", "turn": turn, "text": s})
 
+    def stream_discard(self):   # one event every 1.5 s: delete, tracked export (absent from session.list), refused, kept
+        for m in (10, 99, 98, 97):
+            time.sleep(1.5)
+            self.send({"event": "meeting.discardable", "meeting": m})
+
     def handle(self):
         try:
             self.serve()
@@ -943,6 +951,10 @@ class Handler(socketserver.StreamRequestHandler):
                 data = {"status": "writing", "question": "old?", "answer": "OLD1", "turn": 1, "cite_max": 0, "cite_notes": 0, "sources": [], "provider": PROVIDER["provider"], "model": PROVIDER["model"], "suggestions": []}
             elif drop and cmd == "now.get":
                 data = {"status": "writing" if ANSWER["streaming"] else "ready" if ANSWER["body"] else "idle", "question": ANSWER["question"], "answer": ANSWER["body"], "turn": 1, "cite_max": 0, "cite_notes": 0, "sources": [], "provider": PROVIDER["provider"], "model": PROVIDER["model"], "suggestions": ANSWER["suggestions"]}
+            if discard and cmd == "notes.get":
+                m = str(req.get("args", {}).get("meeting"))
+                log("payload notes.get meeting=" + m)
+                data = {**(data if isinstance(data, dict) else {"text": data}), "discardable": m in ("3", "10", "99")}
             if library and cmd == "notes.get":   # the data is chosen above; only its arrival is late
                 threading.Timer(0.8, self.send, args=({"id": req["id"], "ok": True, "data": data},)).start()
                 continue
@@ -964,6 +976,20 @@ class Handler(socketserver.StreamRequestHandler):
             if cmd == "voice.delete":
                 VOICE.update(enrolled=False, model="", created=0)
                 self.send({"id": req["id"], "ok": True, "data": {}})
+                continue
+            if discard and cmd == "session.discard":   # 10 is deleted; 3 and 99 have a tracked export; the rest are not discardable
+                args = req.get("args", {})
+                m = str(args.get("id"))
+                if args.get("exports"):   # confirmed in the export dialog: the intent is kept
+                    log("payload session.discard id=" + m + " exports=" + str(args["exports"]) + " token=" + str(args.get("token", "")))
+                    self.send({"id": req["id"], "ok": True, "data": {"deleted": True, "path": "/tmp/meeting-preview"}})
+                    continue
+                log("payload session.discard id=" + m)
+                response = {"ok": True, "data": {}} if m == "10" else {"ok": False, "error": "needs_confirmation: This meeting has an exported file."} if m in ("3", "99") else {"ok": False, "error": "not_discardable: Not a discardable meeting."}
+                self.send({"id": req["id"], **response})
+                continue
+            if discard and cmd == "session.delete.preview":
+                self.send({"id": req["id"], "ok": True, "data": {"path": "/tmp/meeting-preview", "token": "meeting-version"}})
                 continue
             if delete_export and cmd in ("session.delete.preview", "session.delete"):
                 args = req.get("args", {})
@@ -1121,6 +1147,8 @@ class Handler(socketserver.StreamRequestHandler):
             if cmd == "chat.send":
                 threading.Thread(target=self.reask_tail if reask else self.typed, args=(req["args"].get("text", ""),) if reask else (req["args"].get("text", ""), req["args"].get("line")), daemon=True).start()
             if cmd == "state.get" and not bar:   # --bar plays no transcript or answer: the harness drives the events
+                if discard:
+                    threading.Thread(target=self.stream_discard, daemon=True).start()
                 threading.Thread(target=self.stream_grounded if grounded else self.stream_lines if lines_mode else self.stream_stale if stale else self.stream_resume if reask else self.stream_voice if voice_mode else self.stream_resume if drop and dropped[0] else self.stream_live if live else self.stream, daemon=True).start()
 
 

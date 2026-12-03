@@ -119,12 +119,27 @@ Item {
             root.calledKey = 0;   // kept: the end of this call needs no "still recording" offer
         } else if (what === "chipstop") {
             if (client.recording && root.recId() === meeting) client.send("record.stop", { reason: "inactivity_chip" });
+        } else if (what === "discard") {
+            client.send("session.discard", { id: meeting }, function(r) {
+                var e = String(r.error || "");
+                if (r.ok || e.indexOf("not_discardable:") === 0) return;   // gone, or the daemon says keep it
+                if (e.indexOf("needs_confirmation:") === 0) { if (root.shell) root.shell.summon("nixarchy.meetingai", JSON.stringify({ meeting: meeting })); return; }
+                Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", e]);
+            });
         }
+    }
+
+    // The event carries the id only: the title comes from session.list when the meeting is in its newest rows.
+    function offerDiscard(meeting) {
+        client.send("session.list", {}, function(r) {
+            var row = r.ok && Array.isArray(r.data) ? r.data.find(function(s) { return s.kind === "meeting" && String(s.id) === String(meeting); }) : null;
+            root.offer((row ? String(row.title) : "This session") + " looks like it wasn't a meeting.", "discard", "Discard", 0, meeting);
+        });
     }
 
     function offer(body, action, label, key, meeting, timeoutMs, handoff) {
         var command = ["notify-send", "-a", "nixarchy-meetingai", "-A", action + "=" + label];
-        if (action !== "no" && action !== "keep") command.push("-A", "no=Not now");
+        if (action !== "no" && action !== "keep") command.push("-A", "no=" + (action === "discard" ? "Keep" : "Not now"));
         if (timeoutMs !== undefined) command.push("-t", String(timeoutMs));
         command.push("nixarchy-meetingai", body);
         var p = notifier.createObject(root, {
@@ -158,6 +173,7 @@ Item {
 
     Connections {
         target: client
+        function onMeetingDiscardable(meeting) { root.offerDiscard(meeting); }
         function onSettingsReadyChanged() {
             if (client.settingsReady && root.waiting) root.react();
         }

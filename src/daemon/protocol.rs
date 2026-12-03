@@ -79,6 +79,14 @@ pub struct DeleteArg {
     pub token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DiscardArg {
+    pub id: String,
+    /// After the export confirmation: "keep" the export files, or "delete" them with the preview token.
+    pub exports: Option<String>,
+    pub token: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SessionNew {
