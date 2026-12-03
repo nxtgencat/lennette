@@ -90,26 +90,14 @@ desktop app on Omarchy:
 
 ## Open questions
 
-1. **Scope.** This issue bundles seven features. Do all of them here, or
-   split them?
+Decided by the owner on 2026-12-03 (the recommended options):
 
-   My recommendation:
-   - keep copy, the notes-ready notification, idle inhibit, the
-     layer-rule fragment (including the screen-share opt-in) and the
-     export frontmatter in #127;
-   - move compact mode and launcher search to their own issues, because
-     each is a larger design.
-2. **Notes-ready timing.** Notify on every finished recap, including a
-   Regenerate, or only the first one after a meeting ends? I recommend
-   only after a meeting ends.
-3. **Idle inhibit.** Always while recording, or behind an option? I
-   recommend always: losing the screen mid-call is never wanted.
-4. **Tags.** Where do tags come from?
-   - the meeting mode (`team-meeting`, `interview`);
-   - the series name;
-   - or a user setting in the exporter.
-
-   I recommend mode plus series, with no new setting.
-5. **Screen-share hiding.** If the installed Hyprland has no
-   no-screenshare rule for layer surfaces, drop that item, or document a
-   workaround?
+1. **Scope:** copy, the notes-ready notification, idle inhibit, the
+   layer-rule fragment (with the screen-share opt-in) and the export
+   frontmatter stay in #127. Compact mode and launcher search move to
+   their own issues.
+2. **Notes-ready:** only after a meeting ends, not on Regenerate.
+3. **Idle inhibit:** always while recording.
+4. **Tags:** the meeting mode plus the series name; no new setting.
+5. **Screen-share hiding:** dropped if the installed Hyprland cannot hide
+   a layer surface from screen capture.
