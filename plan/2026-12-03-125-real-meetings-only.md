@@ -476,3 +476,9 @@ known intermittent failure; rerun once.
 - codex-diff r2 F3 An event starting while the lookup ran, after which the meeting stopped, was missed => fixed (7cab0f5)
 - codex-diff r2 F4 The shell-triggered calendar.refresh applied its result to whichever recording existed when it returned => fixed (7cab0f5)
 - codex-diff r2 F5 The display pick hid an event in progress when the next one was shown => fixed (7cab0f5)
+- codex-diff r3: 5 findings
+- codex-diff r3 F1 [blocker] A tick dropped an event that started after its lookup returned, so a finish could write 0 => fixed (cfb5c6e)
+- codex-diff r3 F2 An idle refresh kept only the display pick, losing the event on now when the next one was shown => fixed (cfb5c6e)
+- codex-diff r3 F3 A present call reading without callSince was not counted at start => fixed (cfb5c6e)
+- codex-diff r3 F4 Resuming the same meeting changes the interval of an outstanding lookup => rejected: both outcomes err toward not discardable (1 or NULL), which the settle-then-zero invariant accepts
+- codex-diff r3 F5 The plan's files list omits src/daemon/calendar.rs => fixed (cfb5c6e)
