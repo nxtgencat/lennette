@@ -72,6 +72,7 @@ END;
 
 CREATE TABLE IF NOT EXISTS meetings (
   id TEXT
+, attendees TEXT
 , title TEXT NOT NULL DEFAULT ''
 , context TEXT NOT NULL DEFAULT 'auto'
 , language TEXT NOT NULL DEFAULT 'en'

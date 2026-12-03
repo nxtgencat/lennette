@@ -145,6 +145,31 @@ pub fn mode(c: &Connection, id: &str) -> MeetingMode {
     .and_then(|s| MeetingMode::parse(&s))
     .unwrap_or_default()
 }
+pub fn set_attendees(c: &Connection, meeting: &str, names: &[String]) -> Result<()> {
+    let json = if names.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(names)
+                .map_err(|_| DbError::Storage("cannot encode attendees"))?,
+        )
+    };
+    c.execute(
+        "UPDATE meetings SET attendees=?2 WHERE id=?1",
+        params![meeting, json],
+    )?;
+    Ok(())
+}
+pub fn attendees(c: &Connection, meeting: &str) -> Result<Vec<String>> {
+    let json: Option<String> = c.query_row(
+        "SELECT attendees FROM meetings WHERE id=?1",
+        [meeting],
+        |r| r.get(0),
+    )?;
+    Ok(json
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
+}
 pub fn add_line(
     c: &Connection,
     meeting_id: &str,
@@ -347,6 +372,18 @@ pub fn recent_lines(c: &Connection, meeting_id: &str, limit: usize) -> Result<Ve
         s.query_map(params![meeting_id, limit as i64], |r| line_row(r, 0))?
             .collect::<std::result::Result<_, _>>()?,
     )
+}
+
+pub fn recent_corrections(c: &Connection, limit: usize) -> Result<Vec<(String, String)>> {
+    let mut statement = c.prepare(
+        "SELECT l.heard,l.text FROM meeting_lines l JOIN meetings m ON m.id=l.meeting_id
+         WHERE l.heard IS NOT NULL AND m.mode NOT IN ('interview','interviewer')
+           AND NOT EXISTS (SELECT 1 FROM candidates WHERE meeting_id=m.id)
+         ORDER BY l.edited_at DESC,l.rowid DESC LIMIT ?1",
+    )?;
+    Ok(statement
+        .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?)
 }
 
 pub struct EditedLine {
@@ -573,6 +610,56 @@ pub fn format_duration(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attendees_round_trip_and_tolerate_missing_or_corrupt_names() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = start(c, "", "", "", None, MeetingMode::General).unwrap();
+        let names = ["Kiran Rao".to_owned(), "Ann Lee".to_owned()];
+        set_attendees(c, &id, &names).unwrap();
+        assert_eq!(attendees(c, &id).unwrap(), names);
+
+        set_attendees(c, &id, &[]).unwrap();
+        let stored: Option<String> = c
+            .query_row("SELECT attendees FROM meetings WHERE id=?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, None);
+        assert!(attendees(c, &id).unwrap().is_empty());
+
+        c.execute("UPDATE meetings SET attendees='[' WHERE id=?1", [&id])
+            .unwrap();
+        assert!(attendees(c, &id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_corrections_limit_the_newest_eligible_edits() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        c.execute_batch(
+            "INSERT INTO meetings(id,mode) VALUES ('a','general'),('b','general'),
+               ('i','interview'),('j','interviewer'),('k','general');
+             INSERT INTO candidates(id,meeting_id) VALUES ('linked','k'),('unlinked',NULL);
+             INSERT INTO meeting_lines(id,meeting_id,who,heard,text,edited_at) VALUES
+               ('1','a','me','one','first','02'),
+               ('2','b','me','two','second','03'),
+               ('3','a','me','old','oldest','01'),
+               ('4','i','me','x','private','04'),
+               ('5','j','me','x','private','05'),
+               ('6','k','me','x','private','06'),
+               ('7','a','me',NULL,'restored','07');",
+        )
+        .unwrap();
+        assert_eq!(
+            recent_corrections(c, 2).unwrap(),
+            [
+                ("two".into(), "second".into()),
+                ("one".into(), "first".into())
+            ]
+        );
+    }
 
     #[test]
     fn old_english_rows_and_cleared_choices_read_as_no_choice() {
