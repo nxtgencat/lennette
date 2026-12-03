@@ -769,6 +769,17 @@ Item {
                                 opacity: root.theme.dim
                                 font.pixelSize: root.theme.caption
                             }
+                            IconButton {
+                                id: copyNotes
+                                objectName: "copyNotes"
+                                property bool copied: false
+                                visible: root.notesPhase === "ready"
+                                ts: root.theme.ts
+                                text: copied ? "Copied" : "Copy notes"
+                                tooltipText: "Copy the notes as Markdown"
+                                onClicked: { root.client.copy(root.notes); copied = true; copiedNotes.restart(); }
+                                Timer { id: copiedNotes; interval: 1500; onTriggered: copyNotes.copied = false }
+                            }
                         }
                         ColumnLayout {
                             objectName: "seriesSuggest"

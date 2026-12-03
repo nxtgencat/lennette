@@ -420,12 +420,16 @@ nix develop .#shell -c bash shell/tests/smoke.sh
 
 - Step 1: `src/daemon/protocol.rs` is unchanged. `notes.summary` reuses the existing `MeetingArg`.
 - Step 1: the final, regenerate and local-only event tests drive `register_notes` and drop the job directly (`notes_updated_after`), instead of recording a whole meeting. That is the same `Drop` path the Finalize and Regenerate jobs take.
+- Step 3: the fake daemon gains a `--desktop` mode (one plain line, one shortened line and an answer that keeps streaming) plus `test.*` commands the harness sends: `test.cast`, `test.refuse_summary`, `test.action` and `test.recording`. The real clipboard works under `headless.sh`, so the harness reads `Quickshell.clipboardText` directly and needs no spy.
 
 ## Evidence
 
 - 1: `devenv shell -- cargo test --lib notes_` → 18 passed, including `notes_updated_marks_only_the_final_job_and_its_privacy` and `notes_summary_rechecks_privacy_and_refuses_agents`
 - 1: `devenv shell -- cargo test --no-fail-fast` → all suites ok (lib 626 passed). Under host load 60+, three timing tests in `ai::catalog::models` and `ai::chat::cli` failed once and passed on rerun; this step does not touch them.
 - 1: `devenv shell -- cargo clippy --all-targets -- -D warnings` → clean; `cargo fmt --check` → clean
+- 3: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0
+- 3: `nix develop .#shell -c bash shell/tests/smoke.sh` → "desktop: copy answer, line, shortened line and notes ok", "smoke ok"
+- 3: shell/tests/harness-desktop.qml
 - 1 red: `devenv shell -- cargo test --lib notes_summary_rechecks` with the privacy recheck disabled (`if false && …`) → FAILED, panicked at the local-only refusal assertion
 
 ## Review triage

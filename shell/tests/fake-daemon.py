@@ -62,6 +62,8 @@ export_ask = "--export-ask" in sys.argv   # emit export.folder_needed after conn
 delete_export = "--delete-export" in sys.argv
 series_suggest = "--series-suggest" in sys.argv   # series.suggest offers: make (meeting 1, reply delayed 0.6 s) and join (meeting 3)
 library = "--library" in sys.argv or series_suggest     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
+desktop = "--desktop" in sys.argv   # copy buttons, notes-ready casts and recording toggles driven by the harness's test.* commands
+DESK = {"refuse_summary": False}
 LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": ""}
 stopping_arg = next((a.split("=", 1)[1] if "=" in a else "call_end:7:30" for a in sys.argv if a == "--stopping" or a.startswith("--stopping=")), None)
 inactivity_arg = next((int(a.split("=", 1)[1]) if "=" in a else 10 for a in sys.argv if a == "--inactivity" or a.startswith("--inactivity=")), None)
@@ -541,6 +543,16 @@ class Handler(socketserver.StreamRequestHandler):
         self.send({"event": "answer.sources", "turn": 1, "sources": [{"kind": "line", "id": "line-1", "t0": 65.0, "t1": 69.0, "speaker": "Sam", "snippet": "Misheard Kafka lag"}]})
         self.send({"event": "answer.done", "turn": 1, **PROVIDER})
 
+    def stream_desktop(self):
+        """--desktop: one plain and one shortened line, and an answer that keeps streaming."""
+        time.sleep(0.3)
+        self.send({"event": "settings", "settings": settings})
+        self.send({"event": "state", **state})
+        self.send({"event": "transcript.final", "id": "desk-1", "who": "system", "speaker": "Sam", "speaker_key": "0", "text": "Ship the beta on Thursday", "t0": 10.0, "t1": 12.0, "edited": False, "bookmarked": False})
+        self.send({"event": "transcript.final", "id": "desk-long", "who": "mic", "speaker": "", "speaker_key": "", "text": "Long preview\n[Line shortened in the live view; the complete original is saved.]", "t0": 20.0, "t1": 40.0, "edited": False, "bookmarked": False, "shortened": True})
+        self.send({"event": "answer.started", "turn": 1, "question": "What is the plan?", "automatic": True, "cite_max": 0, "cite_notes": 0, **PROVIDER})
+        self.send({"event": "answer.delta", "turn": 1, "text": "Ship it **Thursday**.", **PROVIDER})   # no answer.done: still streaming
+
     def reask_tail(self, question):
         """--reask: the late tail of turn 1 arrives before the new question's answer.started."""
         time.sleep(0.2)
@@ -715,6 +727,28 @@ class Handler(socketserver.StreamRequestHandler):
                 self.send({"id": req.get("id"), "ok": False, "error": "missing origin shell"})
                 os._exit(1)
             log(cmd + (" " + str(req.get("args", {}).get("key")) if cmd == "settings.set" else " " + str(req.get("args", {}).get("language")) if cmd == "meeting.language.set" else "") + (" title=" + str(req.get("args", {}).get("title", "")) + (" new" if req.get("args", {}).get("new") else "") + " reason=" + ("call" if req.get("args", {}).get("reason") == "call" else "user") if cmd == "record.start" else "") + (" reason=" + str(req.get("args", {}).get("reason")) if cmd == "record.stop" and req.get("args", {}).get("reason") else "") + (" gen=" + str(req.get("args", {}).get("gen")) if cmd == "record.keep" else "") + (" line=" + str(req.get("args", {}).get("line")) + " text=" + str(req.get("args", {}).get("text", "")) if cmd == "chat.send" and req.get("args", {}).get("line") else " text=" + str(req.get("args", {}).get("text", "")) if cmd == "chat.send" else "") + (" app_request" if cmd == "chat.send" and req.get("args", {}).get("app_request") else ""))
+            if desktop and cmd.startswith("test."):
+                a = req.get("args", {})
+                if cmd == "test.cast":
+                    cast(a["event"])
+                elif cmd == "test.refuse_summary":
+                    DESK["refuse_summary"] = bool(a.get("on"))
+                elif cmd == "test.action":   # what the notify-send stub prints next ("" = dismissed)
+                    with open(os.environ["NOTIFY_ACTION_FILE"], "w") as f:
+                        f.write(str(a.get("id", "")))
+                elif cmd == "test.recording":
+                    state["recording"] = bool(a.get("on"))
+                    cast({"event": "state", **state})
+                self.send({"id": req["id"], "ok": True, "data": {}})
+                continue
+            if desktop and cmd == "notes.summary":
+                log("payload notes.summary " + json.dumps(req.get("args", {}), sort_keys=True))
+                self.send({"id": req["id"], "ok": False, "error": "local_only: this meeting's notes stay on this machine."} if DESK["refuse_summary"] else {"id": req["id"], "ok": True, "data": {"text": "Invented recap body"}})
+                continue
+            if desktop and cmd == "transcript.get":
+                hit = req.get("args", {}).get("around") == "desk-long"
+                self.send({"id": req["id"], "ok": True, "data": {"meeting": "m1", "lines": [{"line": 2, "id": "desk-long", "who": "mic", "speaker": "", "speaker_key": "", "text": "Full saved long line", "t0": 20.0, "t1": 40.0}] if hit else []}})
+                continue
             if cmd == "meeting.language.set":
                 code = req.get("args", {}).get("language") or None
                 names = {l["code"]: l["name"] for l in state["languages"]}
@@ -1076,7 +1110,7 @@ class Handler(socketserver.StreamRequestHandler):
             if cmd == "chat.send":
                 threading.Thread(target=self.reask_tail if reask else self.typed, args=(req["args"].get("text", ""),) if reask else (req["args"].get("text", ""), req["args"].get("line")), daemon=True).start()
             if cmd == "state.get":
-                threading.Thread(target=self.stream_grounded if grounded else self.stream_lines if lines_mode else self.stream_stale if stale else self.stream_resume if reask else self.stream_voice if voice_mode else self.stream_resume if drop and dropped[0] else self.stream_live if live else self.stream, daemon=True).start()
+                threading.Thread(target=self.stream_desktop if desktop else self.stream_grounded if grounded else self.stream_lines if lines_mode else self.stream_stale if stale else self.stream_resume if reask else self.stream_voice if voice_mode else self.stream_resume if drop and dropped[0] else self.stream_live if live else self.stream, daemon=True).start()
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

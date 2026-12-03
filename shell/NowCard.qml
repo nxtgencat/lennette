@@ -22,7 +22,7 @@ Rectangle {
     readonly property string iDown: String.fromCodePoint(0xf0140)
     readonly property string iRight: String.fromCodePoint(0xf0142)
 
-    readonly property real extras: (nowWait.visible ? nowWait.height + nowCol.spacing : 0) + (nowErr.visible ? nowErr.implicitHeight + nowCol.spacing : 0) + (nowSrc.visible ? nowSrc.height + nowCol.spacing : 0) + (nowRenamed.visible ? nowRenamed.implicitHeight + nowCol.spacing : 0)
+    readonly property real extras: (nowWait.visible ? nowWait.height + nowCol.spacing : 0) + (nowErr.visible ? nowErr.implicitHeight + nowCol.spacing : 0) + (nowSrc.visible ? nowSrc.height + nowCol.spacing : 0) + (nowRenamed.visible ? nowRenamed.implicitHeight + nowCol.spacing : 0) + (copyAnswer.visible ? copyAnswer.implicitHeight + nowCol.spacing : 0)
     readonly property real nowWant: !root.open ? nowHead.height + root.theme.padY * 2 : nowHead.height + (nowQ.visible ? nowQ.implicitHeight : 0) + answerText.height + nowCol.spacing * 2 + root.extras + root.theme.padY * 2
 
     radius: root.theme.radius
@@ -108,6 +108,17 @@ Rectangle {
                 lineHeight: root.theme.leading
                 onLinkActivated: function(link) { Qt.openUrlExternally(link); }
             }
+        }
+        IconButton {   // shown once the answer has text, while it streams too
+            id: copyAnswer
+            objectName: "copyAnswer"
+            property bool copied: false
+            visible: root.open && root.daemon.now.body !== ""
+            ts: root.theme.ts
+            text: copied ? "Copied" : "Copy"
+            tooltipText: "Copy the answer"
+            onClicked: { root.daemon.copy(root.daemon.stripCites(root.daemon.now.body, root.daemon.now.citeMax || 0, root.daemon.now.citeNotes || 0)); copied = true; copiedAnswer.restart(); }
+            Timer { id: copiedAnswer; interval: 1500; onTriggered: copyAnswer.copied = false }
         }
         Sources {
             id: nowSrc

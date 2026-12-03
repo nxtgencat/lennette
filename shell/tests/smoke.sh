@@ -255,6 +255,36 @@ if bad:
 print("series: make, earlier, Not now, reopen, Leave, backfill payloads, join and late reply ok")
 PY
 
+# Desktop polish (#127): copy buttons write the clipboard and show "Copied" for 1.5 s.
+ln -sf "$here/tests/harness-desktop.qml" "$work/cfg/shell.qml"
+export XDG_RUNTIME_DIR="$work/run-desktop"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+export NOTIFY_ACTION_FILE="$work/notify.action"
+python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/desktop.log" --desktop &
+fake=$!
+sleep 0.5
+timeout 25 quickshell -p "$work/cfg" > "$work/desktop.out" 2> "$work/desktop.err" || true
+kill "$fake" 2>/dev/null || true
+if grep -aE "$qml_bad" "$work/desktop.err" "$work/desktop.out"; then echo "FAIL (desktop): QML errors above" >&2; exit 1; fi
+python3 - "$work/desktop.out" "$work/desktop.log" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "DESKTOP {" in l), None)
+if line is None:
+    sys.exit("FAIL (desktop): no harness dump")
+d = json.loads(line[line.index("DESKTOP ") + 8:])
+want = {
+    "answerCopyWhileStreaming": True, "answerClip": "Ship it **Thursday**.", "answerCopied": True, "answerReverted": True,
+    "lineClip": "Ship the beta on Thursday", "lineCopied": True, "lineFeedbackVisible": True, "lineActionsClosed": True,
+    "shortenedClip": "Full saved long line", "notesClip": "## Summary\nfake", "notesCopied": True,
+}
+bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
+if bad:
+    for b in bad:
+        print("FAIL (desktop):", b, file=sys.stderr)
+    sys.exit(1)
+print("desktop: copy answer, line, shortened line and notes ok")
+PY
+
 # --locked: settings fixed by Nix are never sent (live_provider is free and still is; a locked provider keeps its model), and the Settings page loads.
 ln -sf "$here/tests/harness-locked.qml" "$work/cfg/shell.qml"
 export XDG_RUNTIME_DIR="$work/run-locked"

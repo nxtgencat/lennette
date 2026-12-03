@@ -50,6 +50,8 @@ Item {
     property string exportPromptMeeting: ""   // set once per session when the daemon emits export.folder_needed
     property bool exportPromptAnswered: false
     signal notesUpdated(var meeting)
+    // Copy buttons and the notes-ready notification write the clipboard only here.
+    function copy(text) { Quickshell.clipboardText = String(text); }
     signal notesProcessing(var meeting, bool processing)
     signal meetingError(string meeting, string message)
     signal exportDone(var meeting, string path)
