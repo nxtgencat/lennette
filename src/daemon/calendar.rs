@@ -107,9 +107,13 @@ fn linked(e: &Value) -> bool {
 }
 
 /// Start time and recurrence of each linked event, the same events `pick` considers.
-pub fn starts(json: &str) -> Vec<(i64, String)> {
-    let root: Value = serde_json::from_str(json).unwrap_or_default();
-    events(&root)
+/// `None` when the output is not an event list, so a bad answer is never taken for "no events".
+pub fn starts(json: &str) -> Option<Vec<(i64, String)>> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    if !(root.is_array() || root["events"].is_array() || root["items"].is_array()) {
+        return None;
+    }
+    let list = events(&root)
         .iter()
         .filter(|e| linked(e))
         .filter_map(|e| {
@@ -121,7 +125,8 @@ pub fn starts(json: &str) -> Vec<(i64, String)> {
                     .to_owned(),
             ))
         })
-        .collect()
+        .collect();
+    Some(list)
 }
 
 fn events(root: &Value) -> &[Value] {
@@ -149,6 +154,16 @@ pub fn meeting_start(time: &str) -> Option<i64> {
 /// All-day events never count.
 pub fn pick(json: &str, now: i64) -> Option<Event> {
     let root: Value = serde_json::from_str(json).ok()?;
+    // Every linked event on now, titled or not: any of them overlapping the pick makes it ambiguous.
+    let linked_now: Vec<(i64, i64, &str)> = events(&root)
+        .iter()
+        .filter(|e| linked(e))
+        .filter_map(|e| {
+            let (start, end) = (moment(&e["start"])?, moment(&e["end"])?);
+            (end > now && start <= now + WINDOW_MS)
+                .then(|| (start, end, e["id"].as_str().unwrap_or_default()))
+        })
+        .collect();
     let all: Vec<Event> = events(&root)
         .iter()
         .filter_map(|e| {
@@ -185,17 +200,15 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
         (None, n) => n,
     }
     .cloned()?;
-    picked.ambiguous = all.iter().any(|o| {
-        o.start < picked.end
-            && picked.start < o.end
-            && (o.event_id != picked.event_id || o.start != picked.start)
+    picked.ambiguous = linked_now.iter().any(|&(start, end, id)| {
+        start < picked.end && picked.start < end && (id != picked.event_id || start != picked.start)
     });
     Some(picked)
 }
 
 /// `gog calendar events` stdout for now ± 10 minutes, or None when `gog` is missing, logged out or slow.
 pub async fn fetch(program: &str, now: i64) -> Option<String> {
-    fetch_events(program, now - WINDOW_MS, now + WINDOW_MS, false).await
+    fetch_events(program, now - WINDOW_MS, now + WINDOW_MS, true).await
 }
 
 pub async fn fetch_range(program: &str, from_ms: i64, to_ms: i64) -> Option<String> {
@@ -347,6 +360,27 @@ mod tests {
     const FIXTURE: &str = include_str!("../../tests/fixtures/gog-events.json");
 
     #[test]
+    fn an_untitled_overlapping_call_still_makes_the_pick_ambiguous() {
+        let json = json!([
+            {"id": "a", "summary": "Daily standup", "recurringEventId": "rec-a",
+             "start": {"dateTime": "2026-10-27T16:00:00+01:00"}, "end": {"dateTime": "2026-10-27T16:15:00+01:00"},
+             "hangoutLink": "https://meet.google.com/abc-defg-hij"},
+            {"id": "b", "start": {"dateTime": "2026-10-27T16:05:00+01:00"}, "end": {"dateTime": "2026-10-27T16:30:00+01:00"},
+             "hangoutLink": "https://meet.google.com/klm-nopq-rst"}
+        ])
+        .to_string();
+        let e = pick(&json, parse_time("2026-10-27T16:06:00+01:00").unwrap()).unwrap();
+        assert_eq!((e.recurring_id.as_str(), e.ambiguous), ("rec-a", true));
+    }
+
+    #[test]
+    fn output_that_is_not_an_event_list_is_none() {
+        assert_eq!(starts("not json"), None);
+        assert_eq!(starts(r#"{"error":"auth"}"#), None);
+        assert_eq!(starts("[]"), Some(Vec::new()));
+    }
+
+    #[test]
     fn inference_counts_only_linked_events() {
         // A recurring copy without a call link starts at the same time; only the linked one counts.
         let json = json!([
@@ -356,7 +390,10 @@ mod tests {
         ])
         .to_string();
         let at = parse_time("2026-10-27T16:03:00+01:00").unwrap();
-        assert_eq!(infer(&starts(&json), at).as_deref(), Some("rec-linked"));
+        assert_eq!(
+            infer(&starts(&json).unwrap(), at).as_deref(),
+            Some("rec-linked")
+        );
     }
 
     #[test]

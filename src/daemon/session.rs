@@ -720,13 +720,16 @@ fn series_name(c: &rusqlite::Connection, title: &str) -> db::Result<String> {
     Ok(name)
 }
 
+/// The stored recurrence; "" means it was checked at start and found ambiguous, so it is never
+/// inferred later. Only a meeting never checked (NULL) is matched against the calendar.
 fn recurrence_for(g: &Inner, stored: Option<String>, time: &str) -> Option<String> {
-    stored.filter(|r| !r.is_empty()).or_else(|| {
-        if !g.settings.calendar_enabled {
-            return None;
+    match stored {
+        Some(r) => (!r.is_empty()).then_some(r),
+        None if g.settings.calendar_enabled => {
+            calendar::infer(g.series_starts.as_ref()?, calendar::meeting_start(time)?)
         }
-        calendar::infer(g.series_starts.as_ref()?, calendar::meeting_start(time)?)
-    })
+        None => None,
+    }
 }
 
 fn earlier_candidates(
@@ -4257,12 +4260,21 @@ impl Daemon {
                 let cal = current.map(|e| e.title.clone());
                 let attendees = current.map(|e| e.attendees.clone()).unwrap_or_default();
                 // Only a team meeting on one unambiguous recurring event gets a recurrence.
-                let recurrence = current
-                    .filter(|e| !e.ambiguous && !e.recurring_id.is_empty())
+                // "" records that the event was ambiguous, so the meeting is never inferred later.
+                let stamp = current
                     .filter(|_| {
-                        g.settings.meeting_mode == MeetingMode::TeamMeeting && g.candidate.is_none()
+                        g.settings.calendar_enabled
+                            && g.settings.meeting_mode == MeetingMode::TeamMeeting
+                            && g.candidate.is_none()
                     })
-                    .map(|e| e.recurring_id.clone());
+                    .and_then(|e| {
+                        if e.ambiguous {
+                            Some(String::new())
+                        } else {
+                            (!e.recurring_id.is_empty()).then(|| e.recurring_id.clone())
+                        }
+                    });
+                let recurrence = stamp.clone().filter(|r| !r.is_empty());
                 // Auto-join the series the user accepted for this event, unless one was chosen.
                 if g.series.is_none()
                     && let Some(rec) = &recurrence
@@ -4294,7 +4306,7 @@ impl Daemon {
                     {
                         tracing::warn!("could not store the meeting attendees");
                     }
-                    if let Some(rec) = &recurrence
+                    if let Some(rec) = &stamp
                         && meetings::set_recurrence(g.db.connection(), id, rec).is_err()
                     {
                         tracing::warn!("could not store the meeting recurrence");
@@ -5520,7 +5532,10 @@ impl Daemon {
         if let Some(out) =
             calendar::fetch_range(&self.gog_program, now - 90 * 86_400_000, now).await
         {
-            self.inner.lock().series_starts = Some(Arc::new(calendar::starts(&out)));
+            // Output that does not parse is not cached either.
+            if let Some(starts) = calendar::starts(&out) {
+                self.inner.lock().series_starts = Some(Arc::new(starts));
+            }
         }
         Ok(())
     }
@@ -5564,6 +5579,7 @@ impl Daemon {
         }
         let busy = |m: &str| -> db::Result<bool> {
             Ok(g.finishing_meeting.as_deref() == Some(m)
+                || g.rolling.contains_key(m)
                 || meetings::recap(&tx, m)?.is_some_and(|r| r.status == "pending"))
         };
         if busy(meeting)? {
@@ -11280,6 +11296,14 @@ mod command_tests {
                 .await
                 .is_err()
         );
+        // A rolling notes job still writing after stop makes the meeting busy too.
+        d.inner.lock().rolling.insert(target.clone(), None);
+        assert!(
+            accept(json!({"meeting":target,"name":"Orbit 2","backfill":true}))
+                .await
+                .is_err()
+        );
+        d.inner.lock().rolling.remove(&target);
         d.inner.lock().finishing_meeting = Some(target.clone());
         assert!(
             accept(json!({"meeting":target,"name":"Orbit 2","backfill":true}))
@@ -11407,13 +11431,19 @@ cat "$0.json"
             let c = g.db.connection();
             let team =
                 || meetings::start(c, "Orbit", "", "en", None, MeetingMode::TeamMeeting).unwrap();
-            let (target, earlier) = (team(), team());
+            let (target, earlier, checked) = (team(), team(), team());
             c.execute(
                 "UPDATE meetings SET started_at=datetime('now','-1 day') WHERE id=?1",
                 [&earlier],
             )
             .unwrap();
-            let events: Vec<_> = [&target, &earlier]
+            // Ambiguous when it was recorded: its "" keeps it out even though an event matches now.
+            c.execute(
+                "UPDATE meetings SET started_at=datetime('now','-2 day'), recurrence='' WHERE id=?1",
+                [&checked],
+            )
+            .unwrap();
+            let events: Vec<_> = [&target, &earlier, &checked]
                 .iter()
                 .map(|m| {
                     let time = meetings::get(c, m)
@@ -11523,6 +11553,13 @@ cat "$0.json"
             )
         };
         set_mode("team_meeting").await;
+        d.handle(
+            "settings.set",
+            json!({"key": "calendar_enabled", "value": true}),
+            None,
+        )
+        .await
+        .unwrap();
         let recurrence = |m: &str| meetings::recurrence(d.inner.lock().db.connection(), m).unwrap();
         // Joins, and the recurrence is stored.
         let (m, series) = start_on_event(&d, "rec-1", false, json!({"new": true})).await;
@@ -11531,9 +11568,9 @@ cat "$0.json"
         // No accepted series for this recurrence: no join, but the recurrence is kept for a suggestion.
         let (m, series) = start_on_event(&d, "rec-2", false, json!({"new": true})).await;
         assert_eq!((series, recurrence(&m).as_deref()), (None, Some("rec-2")));
-        // An ambiguous event: neither.
+        // An ambiguous event: no join, and "" marks it as checked so it is never inferred later.
         let (m, series) = start_on_event(&d, "rec-1", true, json!({"new": true})).await;
-        assert_eq!((series, recurrence(&m)), (None, None));
+        assert_eq!((series, recurrence(&m).as_deref()), (None, Some("")));
         // The composer's choice wins, also across a detected call's fresh start.
         for args in [json!({}), json!({"new": true})] {
             d.handle("session.new", json!({"series": other}), None)

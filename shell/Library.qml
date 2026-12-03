@@ -184,9 +184,9 @@ Item {
         });
     }
     function seriesDone(id, r) {
+        if (r.ok) root.client.refreshSeries();   // the composer's list, whatever is selected now
         if (root.selectedId !== id) return;
         root.seriesError = r.ok ? "" : root.client.plainError(r.error || "Could not change the series.");
-        root.client.refreshSeries();
         root.fetchSeries(id);
     }
     function acceptSeries() {

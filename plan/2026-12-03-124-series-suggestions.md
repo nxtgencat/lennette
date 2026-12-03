@@ -28,7 +28,6 @@ files:
   - shell/tests/smoke.sh
   - shell/tests/ci.sh
   - shell/tests/harness-library.qml
-  - shell/tests/harness-series.qml   # new (step 4 deviation)
 dependencies: []
 ---
 
@@ -329,6 +328,9 @@ nix develop .#shell -c shell/tests/ci.sh
 - Step 3 (manager fix in review): a failed `gog` range lookup is not cached, so the next request retries instead of disabling inference until a restart.
 - Step 3: `added` counts the target meeting plus backfilled ones. Inference honours `calendar_enabled`. The gog program is a daemon field (`gog_program`) so tests can use a fake executable.
 - Step 4: the checks are in a new `shell/tests/harness-series.qml`, not added to `harness-library.qml`, which is already long and phase-timed. `ci.sh` is unchanged because it already runs `smoke.sh`, which now includes the series section. The Library also shows an error line (`seriesError`) when an accept or Leave is refused.
+- Review fix (codex-diff r1 F1): a meeting started on an ambiguous event stores recurrence "" (checked, ambiguous). `recurrence_for` infers only meetings with NULL (never checked), so backfill can never pull such a meeting in.
+- Review fix (codex-diff r1 F4/F5/F6): ambiguity at start counts every linked event on now, titled or not; the live calendar lookup also passes `--all-pages`; the recurrence is stamped only when `calendar_enabled`; and `calendar::starts` returns `None` for output that is not an event list, which is then not cached.
+- **Awaiting the owner (codex-diff r1 F3):** inference counts only linked events (step 3 deviation above). The approved spec counts every event in the window. On the owner's calendar the strict rule matches no standup.
 
 ## Evidence
 
@@ -343,6 +345,9 @@ nix develop .#shell -c shell/tests/ci.sh
 - 3: `devenv shell -- cargo clippy --all-targets -- -D warnings` → clean; `cargo fmt --check` → clean
 - 4: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0
 - 4: `nix develop .#shell -c bash shell/tests/smoke.sh` → "series: make, earlier, Not now, reopen, Leave, backfill payloads, join and late reply ok", "smoke ok"
+- review fix: `devenv shell -- cargo test --lib series_commands` (rolling busy check removed) → FAILED: series_commands_accept_rechecks_and_moves_items
+- review fix: `devenv shell -- cargo test` → lib 624 passed, all integration targets passed; clippy and fmt clean
+- all: `nix build --no-link` (at 9d6bdad) → exit 0
 
 ## Review triage
 
@@ -356,3 +361,11 @@ nix develop .#shell -c shell/tests/ci.sh
 - codex r1 F7 The suggest reply shape changed the approved contract => fixed (spec amended to the `{series, suggestion}` shape, for re-approval)
 - codex r1 F8 The live check cannot work as written (old meetings have no recurrence; owner database writes) => fixed (the selected meeting's recurrence is inferred too; suggest writes nothing; the live check moves to post-merge and is driven by the owner)
 - codex r1 F9 Shell checks miss Join, the payloads, reopening and stale replies; start-path tests are missing => fixed (step 4 checks and step 2 start-path tests added)
+- codex-diff r1: 7 findings
+- codex-diff r1 F1 A meeting ambiguous at start (NULL recurrence) can later be inferred and backfilled into a series => fixed (recurrence "" marks "checked, ambiguous"; inference skips it; daemon tests)
+- codex-diff r1 F2 A rolling notes job can still write items after stop, and the busy check missed it => fixed (busy includes `g.rolling`; test plus red run)
+- codex-diff r1 F3 Inference counts only linked events, while the approved spec counts every event => rejected: kept, pending the owner's decision (on the owner's calendar each standup has an unlinked recurring twin at the same time; the strict rule never matches)
+- codex-diff r1 F4 pick ignores untitled linked events when checking overlap, and the live lookup lacks --all-pages => fixed (ambiguity over all linked events on now; --all-pages on the live lookup; test)
+- codex-diff r1 F5 Disabling the calendar still allows a stamp and auto-join from the cached event => fixed (start checks calendar_enabled)
+- codex-diff r1 F6 Malformed gog output is cached as an empty list => fixed (`starts` returns None for a non-list; not cached; test)
+- codex-diff r1 F7 A Make that finishes after the selection changed skips the composer's series refresh => fixed (refreshSeries on success, before the selection guard)
