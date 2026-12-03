@@ -396,6 +396,9 @@ known intermittent failure; rerun once.
 ## Deviations
 
 - Step 3: the event test covers a signal, interviewer and interview mode, Regenerate and a held rolling job through the daemon. The long-meeting and old-NULL cases are covered by the rule test in step 1 (`discardable_rule`), since a 120-second recording is impractical in a unit test and NULL meetings never reach Finalize without being resumed (covered in step 2).
+- Step 5: the summon payload id is a string (`{"meeting":"99"}`), matching the daemon's string ids.
+- Step 5: the Library's Discard does not wait for non-empty notes; a short discardable session usually has none.
+- Step 5: a successful Library discard clears the selection and reloads the list instead of calling `deleteSession`; `needs_confirmation` still goes through `deleteSession`.
 
 ## Evidence
 
@@ -412,6 +415,10 @@ known intermittent failure; rerun once.
 - 4: `devenv shell -- cargo test --lib a_near_empty_session_gets_no_ai_title` → ok (2 lines: no title request, "Session · 17:11" kept; 3 lines: one request)
 - 4: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 634 lib tests passed, no failures in any binary; clippy `-D warnings` and `cargo fmt --check` clean
 - 6: `grep -n 'arrival order' skills/meetingai/SKILL.md` → line 31: rows in arrival order, the last row's `line` as the cursor, sort by `t0` for time order
+- 5: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0
+- 5: `nix develop .#shell -c bash shell/tests/smoke.sh` → "discard: offer, Keep, daemon refusal, confirmation path and notes header passed", "smoke ok"
+- 5: shell/tests/harness-discard.qml
+- 6: `nix build --no-link` → exit 0
 
 ## Review triage
 

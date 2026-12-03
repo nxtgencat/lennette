@@ -117,10 +117,14 @@ Item {
     Client { id: backend }
     Timer { running: root.opened && backend.recording; interval: 1000; repeat: true; triggeredOnStart: true; onTriggered: root.now = Date.now() }
 
+    function showMeeting(id) { root.library = true; lib.tab = "restore"; lib.select({ id: id, kind: "meeting" }); }
     function open(payloadJson) {
         root.opened = true;
         root.setupDismissed = false;
         root.loadModels();
+        var payload = {};
+        try { payload = JSON.parse(payloadJson || "{}") || {}; } catch (e) { payload = {}; }
+        if (payload.meeting !== undefined && payload.meeting !== null && payload.meeting !== "") root.showMeeting(payload.meeting);
         Qt.callLater(function() { composer.focusInput(); });
     }
 

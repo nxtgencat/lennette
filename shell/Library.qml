@@ -28,6 +28,7 @@ Item {
     property string notes: ""
     property bool notesCaptureInterrupted: false   // notes.get: meeting capture ended without a normal stop
     property bool notesStale: false
+    property bool notesDiscardable: false   // notes.get: the daemon would discard this meeting right now
     property string recapStatus: ""
     property string recapError: ""
     property int notesRequest: 0
@@ -159,6 +160,7 @@ Item {
         root.error = "";
         root.notes = "";
         root.notesStale = false;
+        root.notesDiscardable = false;
         root.notesCaptureInterrupted = !!(s && s.capture_interrupted);
         root.recapStatus = ""; root.recapError = "";
         root.notesRequest++;
@@ -219,12 +221,29 @@ Item {
             if (root.selectedId !== id || root.notesRequest !== request) return;
             root.notes = r.ok ? String((r.data && r.data.text !== undefined) ? r.data.text : r.data) : String(r.error || "request failed");
             root.notesStale = r.ok && !!r.data && r.data.stale === true;
+            root.notesDiscardable = r.ok && !!r.data && r.data.discardable === true;
             root.notesCaptureInterrupted = r.ok && !!r.data && r.data.capture_interrupted === true;
             root.recapStatus = r.ok && r.data ? String(r.data.status || "") : "";
             root.recapError = r.ok && r.data ? String(r.data.error || "") : "";
             root.notesProcessing = r.ok && !!r.data && r.data.processing === true;
             root.notesChunks = r.ok && r.data && Array.isArray(r.data.chunks) ? r.data.chunks : [];
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
+        });
+    }
+    // The daemon decides: a tracked export needs the ordinary confirmation, anything else refused keeps the meeting.
+    function discardSession() {
+        var id = root.selectedId;
+        var s = root.selectedSession || { id: id, kind: "meeting", title: "this meeting" };
+        root.client.send("session.discard", { id: s.id }, function(r) {
+            var e = String(r.error || "");
+            if (r.ok) {
+                if (root.selectedId === String(s.id)) { root.selectedId = ""; root.narrowNotes = false; root.notesPhase = ""; root.notes = ""; }
+                root.load();
+            } else if (e.indexOf("needs_confirmation:") === 0) root.deleteSession(s);
+            else {
+                root.exportStatus = e.indexOf("not_discardable:") === 0 ? "This meeting is kept." : root.client.plainError(e || "Discard failed.");
+                root.fetchNotes(s.id);
+            }
         });
     }
     function deleteSession(s) {
@@ -755,7 +774,7 @@ Item {
                             UiText {
                                 width: parent.width
                                 textFormat: Text.PlainText
-                                text: root.selectedSession ? String(root.selectedSession.title) : ""
+                                text: root.selectedSession ? String(root.selectedSession.title) : root.selectedId !== "" ? "this meeting" : ""
                                 wrapMode: Text.Wrap   // a long title grows the header instead of being cut
                                 color: Commons.Color.popups.text
                                 font.pixelSize: root.theme.subtitle
@@ -769,6 +788,19 @@ Item {
                                 opacity: root.theme.dim
                                 font.pixelSize: root.theme.caption
                             }
+                        }
+                        RowLayout {
+                            objectName: "notDiscardRow"
+                            visible: root.notesDiscardable
+                            width: parent.width
+                            spacing: Style.spacing.sm
+                            UiText {
+                                textFormat: Text.PlainText
+                                text: "Not a meeting?"
+                                color: Commons.Color.popups.text
+                                font.pixelSize: root.theme.caption
+                            }
+                            IconButton { objectName: "notesDiscard"; ts: root.theme.ts; text: "Discard"; onClicked: root.discardSession() }
                         }
                         ColumnLayout {
                             objectName: "seriesSuggest"
