@@ -60,6 +60,24 @@ ShellRoot {
             afterAct.start();
         }
     }
+    Timer {   // team scenarios: the "Mentioned (n)" toggle takes the focus and is pressed (its Keys.onReturnPressed/Space call clicked(); no key injector in the dev shell)
+        interval: 7000; running: root.scenario === "team" || root.scenario === "team-minor"
+        onTriggered: {
+            var card = overlay.geometryRoot(), tg = root.find(card, "minorToggle");
+            var before = root.texts(card).indexOf("Check the status page sometime") >= 0;
+            if (tg) { tg.forceActiveFocus(Qt.TabFocusReason); root.snap = { found: true, focused: tg.activeFocus, label: String(tg.Accessible.name), before: before }; tg.clicked(); }
+            else root.snap = { found: false };
+            minorDone.start();
+        }
+    }
+    Timer {
+        id: minorDone
+        interval: 400
+        onTriggered: {
+            root.snap.after = root.texts(overlay.geometryRoot()).indexOf("Check the status page sometime") >= 0;
+            console.log("MINOR " + JSON.stringify(root.snap));
+        }
+    }
     Timer {
         id: afterAct
         interval: 700

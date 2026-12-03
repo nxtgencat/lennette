@@ -194,8 +194,12 @@ ShellRoot {
                 root.out.timelineShown = root.visibleText(card, "Discussed the rollout window.") !== "";
                 root.out.itemsShown = root.visibleText(card, "Pad the migration by two days") !== "";
                 root.out.bookmarksShown = root.visibleText(card, "Past bookmark moment") !== "";
+                var minorTg = root.find(card, "minorToggle");   // a minor action sits behind "Mentioned (1)" until it is pressed (Return/Space call the same clicked())
+                root.out.minorCollapsed = !!minorTg && String(minorTg.Accessible.name) === "Mentioned (1)" && root.visibleText(card, "Look at the dashboard colours") === "";
+                if (minorTg) { minorTg.forceActiveFocus(Qt.TabFocusReason); root.out.minorFocused = minorTg.activeFocus; root.press(minorTg); }
                 if (regBtn) root.press(regBtn);
             } else if (root.phase === 13) {
+                root.out.minorShown = root.visibleText(card, "Look at the dashboard colours") !== "";
                 root.out.pendingKeepsNotes = root.visibleText(card, "Writing notes") !== "" &&
                     root.visibleText(card, "Initial notes") !== "" && !root.find(card, "regenerateNotes");
                 if (c) c.send("test.recap_failed", { meeting: "1" });

@@ -34,6 +34,8 @@ Item {
     property bool notesProcessing: false   // notes.get / notes.processing: background recap/export in flight
     property var notesChunks: []      // notes.get chunks: the timeline
     property var meetingItems: []     // items.list of the selected meeting
+    readonly property var minorItems: meetingItems.filter(function(i) { return i.minor === true; })
+    property bool minorOpen: false    // the "Mentioned (n)" group of minor actions
     property var meetingBookmarks: [] // bookmarks.list of the selected meeting
     property var meetingShots: []     // screenshots.list of the selected meeting (no image data)
     property string shotOpen: ""      // the screenshot being previewed
@@ -154,7 +156,7 @@ Item {
         root.recapStatus = ""; root.recapError = "";
         root.notesRequest++;
         root.notesProcessing = false;
-        root.notesChunks = []; root.meetingItems = []; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
+        root.notesChunks = []; root.meetingItems = []; root.minorOpen = false; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
         if (s.kind !== "meeting") { root.notesPhase = ""; return; }
         if (!root.wideNotes) notesBack.forceActiveFocus();
         root.notesMeeting = s.id;   // an export.done for the meeting being read shows its status line
@@ -853,19 +855,28 @@ Item {
                             }
                         }
                         Heading { visible: (root.notesPhase === "ready" || root.notesPhase === "empty") && root.meetingItems.length > 0; text: "Items" }
-                        Repeater {
-                            model: (root.notesPhase === "ready" || root.notesPhase === "empty") ? root.meetingItems : []
+                        Component {
+                            id: itemCmp
                             Row {
                                 id: irow
                                 required property var modelData
                                 required property int index
-                                objectName: "item" + index
+                                objectName: (irow.modelData.minor === true ? "minorItem" : "item") + index
                                 width: notesText.width
                                 spacing: Style.spacing.xs
                                 Link { objectName: "itemLink" + irow.index; visible: irow.modelData.t0 !== null && irow.modelData.t0 !== undefined; meeting: root.selectedId; line: String(irow.modelData.line || ""); at: Number(irow.modelData.t0) || 0 }
                                 UiText { width: parent.width - x - Style.spacing.xs; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: [irow.modelData.text, irow.modelData.owner, irow.modelData.due].filter(function(x) { return x; }).join(" \u00b7 "); color: Commons.Color.popups.text; font.pixelSize: root.theme.body }
                             }
                         }
+                        Repeater { model: (root.notesPhase === "ready" || root.notesPhase === "empty") ? root.meetingItems.filter(function(i) { return !i.minor; }) : []; delegate: itemCmp }
+                        IconButton {   // minor actions (a passing mention): collapsed until asked for
+                            objectName: "minorToggle"
+                            visible: (root.notesPhase === "ready" || root.notesPhase === "empty") && root.minorItems.length > 0
+                            ts: root.theme.ts; text: (root.minorOpen ? "\u25be " : "\u25b8 ") + "Mentioned (" + root.minorItems.length + ")"; Accessible.name: "Mentioned (" + root.minorItems.length + ")"
+                            tooltipText: "Actions that were only mentioned in passing"
+                            onClicked: root.minorOpen = !root.minorOpen
+                        }
+                        Repeater { model: root.minorOpen && (root.notesPhase === "ready" || root.notesPhase === "empty") ? root.minorItems : []; delegate: itemCmp }
                         Heading { visible: (root.notesPhase === "ready" || root.notesPhase === "empty") && root.meetingBookmarks.length > 0; text: "Bookmarks" }
                         Repeater {
                             model: (root.notesPhase === "ready" || root.notesPhase === "empty") ? root.meetingBookmarks : []

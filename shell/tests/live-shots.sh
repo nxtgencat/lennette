@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Frames of a live meeting against fake-daemon.py --live: partial words, a
 # question from the other side, a streamed answer, then suggestions.
-# usage: [SCENARIO=live|k8s|team|interviewer|r5|first-run|no-daemon|error|providers|call|stopping|inactivity|window-states] [SCALE=100] [MEETINGAI_GEOMETRY=1] live-shots.sh [OUT_DIR]   (needs a Wayland session and grim)
+# usage: [SCENARIO=live|k8s|team|team-minor|interviewer|r5|first-run|no-daemon|error|providers|call|stopping|inactivity|window-states] [SCALE=100] [MEETINGAI_GEOMETRY=1] live-shots.sh [OUT_DIR]   (needs a Wayland session and grim)
 # SCENARIO=k8s plays the captured real answer (fake-daemon.py --k8s); SCALE is the text_scale setting.
 # MEETINGAI_GEOMETRY=1 also runs tests/check-geometry.py on what the harness dumped. SCENARIO=providers switches through every
-# provider and asserts the model dropdowns (fake-daemon.py --providers). QML warnings (stdout or stderr) fail the run.
+# provider and asserts the model dropdowns (fake-daemon.py --providers). QML warnings (stdout or stderr) fail the run. SCENARIO=team-minor is team with every action minor.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-/tmp/meetingai-live}
@@ -63,7 +63,7 @@ case $scenario in
     first-run) frames="1-setup:0.5" ;;
     no-daemon) frames="1-no-daemon:0.5" ;;
     error) frames="1-waiting:11.2 2-failed:4" ;;
-    team) frames="1-items:3 2-last-time:6 3-settings:4" ;;
+    team|team-minor) frames="1-items:3 1b-items-open:2.2 2-last-time:3.8 3-settings:4" ;;
     interviewer) frames="1-consent:0.1 2-bank:5.5 3-candidate:9.5 4-new:2 5-attach:2 6-delete:2" ;;   # banner at ~3.5 s, bank after consent at 6 s, Candidate tab after 16 s
     providers) frames="1-opencode-error:5.1 2-providers-tab:5.5" ;;   # opencode's list fails at ~8 s; the Providers tab opens at 13 s
     k8s) frames="1-answering:2 2-ready:9 3-settings:4 4-mode:2" ;;
@@ -96,7 +96,7 @@ done
 if [ "$scenario" = window-states ]; then sleep 0.4; kill "$qs" 2>/dev/null || true; fi
 wait "$qs" || true
 # QML problems: an ERROR, a binding loop, a TypeError, a ReferenceError, any file.qml:line (our own GEO/PROV/KEY dumps are not problems)
-if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|PROV |KEY |DROP |STOPPING |INACTIVITY |WIN_STATE '; then echo "FAIL: QML problems above" >&2; exit 1; fi
+if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE '; then echo "FAIL: QML problems above" >&2; exit 1; fi
 case $scenario in
     stopping)
         python3 - "$work/qs.out" "$work/fake.log" <<'PY'
@@ -135,6 +135,20 @@ if views != ["Meeting window · Zoom", "Several possible windows", "No meeting w
 print("window-states: bound, ambiguous and none in tooltip and meeting view ok")
 PY
         ;;
+esac
+case $scenario in team|team-minor)
+    python3 - "$work/qs.out" "$scenario" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "MINOR {" in l), None)
+want = "Mentioned (3)" if sys.argv[2] == "team-minor" else "Mentioned (1)"   # fake-daemon.py: one minor action, or all three
+if not line:
+    sys.exit("FAIL (minor): no MINOR dump")
+d = json.loads(line[line.index("MINOR ") + 6:])
+if not (d.get("found") and d.get("focused") and d.get("label") == want and d.get("before") is False and d.get("after") is True):
+    sys.exit(f"FAIL (minor): {d}")
+print(f"minor: {want} is focusable, named, collapsed, and its minor action shows once pressed")
+PY
+    ;;
 esac
 if [ "$scenario" = providers ]; then
     python3 - "$work/qs.out" <<'PY'

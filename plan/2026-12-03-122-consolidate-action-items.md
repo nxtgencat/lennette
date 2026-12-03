@@ -325,7 +325,8 @@ followed without opening the intent or spec.
 
 ## Deviations
 
-None yet.
+- Step 5: the toggle checks needed the test harness too, so step 5 also changed `shell/tests/ci.sh` (new `team-minor` scenario), `shell/tests/live-shots.sh`, `shell/tests/smoke.sh`, `shell/tests/harness-live.qml` and `shell/tests/harness-lines.qml`, which are not in `files:`. These are test-only changes. The harness has no key injector, so the keyboard check focuses the toggle and calls the same `clicked()` that Enter/Space call.
+- Step 5: the agent-mcp run ended `failed: denied_actions` after its work was done (the denied call was not recorded in the event log). Per the handoff rules the lead reviewed the diff and reran the checks before committing.
 
 ## Evidence
 
@@ -344,6 +345,10 @@ None yet.
 - 3 red: `devenv shell -- cargo test --lib consolidation_runs_once_at_meeting_end` with the notes() call disabled → FAILED: left: 0, right: 1
 - 4: `devenv shell -- cargo test --lib export::` → test result: ok. 28 passed; 0 failed (minor_actions_follow_a_mentioned_line)
 - 4: `devenv shell -- cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` → clean
+- 5: `nix develop .#shell -c bash shell/tests/lint.sh` → lint ok
+- 5: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (Library minorCollapsed, minorFocused, minorShown)
+- 5: `SCENARIO=team SCALE=100 bash shell/tests/live-shots.sh` → minor: Mentioned (1) is focusable, named, collapsed, and its minor action shows once pressed
+- 5: `SCENARIO=team-minor SCALE=100 bash shell/tests/live-shots.sh` → minor: Mentioned (3) is focusable, named, collapsed, and its minor action shows once pressed
 
 ## Review triage
 

@@ -111,13 +111,15 @@ Rectangle {
                 Column {
                     id: grp
                     required property var modelData
-                    readonly property var rows: root.daemon.items.filter(function(i) { return i.kind === grp.modelData.kind; })
-                    visible: rows.length > 0
+                    readonly property var rows: root.daemon.items.filter(function(i) { return i.kind === grp.modelData.kind && !i.minor; })
+                    readonly property var minorRows: root.daemon.items.filter(function(i) { return i.kind === grp.modelData.kind && i.minor === true; })
+                    property bool minorOpen: false
+                    visible: rows.length + minorRows.length > 0
                     width: icol.width
                     spacing: Style.space(4)
                     UiText { textFormat: Text.PlainText; text: grp.modelData.title; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption; font.bold: true }
-                    Repeater {
-                        model: grp.rows
+                    Component {
+                        id: rowCmp
                         Column {
                             id: cell
                             required property var modelData
@@ -172,6 +174,15 @@ Rectangle {
                             }
                         }
                     }
+                    Repeater { model: grp.rows; delegate: rowCmp }
+                    IconButton {   // minor actions (a passing mention): collapsed until asked for
+                        objectName: "minorToggle"
+                        visible: grp.minorRows.length > 0
+                        ts: root.theme.ts; iconText: grp.minorOpen ? root.iDown : root.iRight; text: "Mentioned (" + grp.minorRows.length + ")"
+                        tooltipText: "Actions that were only mentioned in passing"
+                        onClicked: grp.minorOpen = !grp.minorOpen
+                    }
+                    Repeater { model: grp.minorOpen ? grp.minorRows : []; delegate: rowCmp }
                 }
             }
         }
