@@ -1450,7 +1450,7 @@ mod tests {
             )
             .unwrap()
         };
-        let (owned, blank, unowned) = (add(Some("Vivek")), add(Some("  ")), add(None));
+        let (owned, blank, unowned) = (add(Some("Ann")), add(Some("  ")), add(None));
         let reply = serde_json::json!([
             {"keep":owned,"minor":true},{"keep":blank,"minor":true},{"keep":unowned,"minor":true}
         ]);
@@ -1703,7 +1703,7 @@ mod tests {
                 meeting_id: &m,
                 kind: "action",
                 text: "Send the budget to finance",
-                source_line: Some(9),
+                source_line: Some(3),
                 ..NewItem::default()
             },
         )
@@ -1715,7 +1715,7 @@ mod tests {
                 meeting_id: &m,
                 kind: "action",
                 text: "Send the budget to finance",
-                source_line: Some(3),
+                source_line: Some(9),
                 origin_item: Some(old.as_str()),
                 ..NewItem::default()
             },

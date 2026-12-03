@@ -378,3 +378,6 @@ This adds work to step 3: the rule, plus a regression test.
 - codex r1 F6 Model-chosen merge directions and dates were not enforced => fixed (direction rule, date only with a spoken phrase, synthetic-reply tests)
 - codex r1 F7 The helper name clashed with `consolidate_prompts`, and the parser could not read an unfenced array => fixed (`item_consolidation_prompts`, own parser returning `Err`)
 - codex r1 F8 The cited Regenerate test never reaches the new call site => fixed (daemon test counting provider requests at meeting end vs Regenerate)
+- agy-diff r1: 2 findings
+- agy-diff r1 F1 The eval doc names real attendees, against step 6's no-meeting-content rule => fixed (names replaced; a fixture name in a recap.rs test replaced too; public issue #123 body scrubbed)
+- agy-diff r1 F2 reconcile_keeps_the_earliest_source_line passes without the min rule => fixed (values swapped; fails with min removed, passes with it)

@@ -57,7 +57,7 @@ amended rule.
 - **Merging works.** It removes 6–9 actions per standup, and some
   actions are folded into the decisions that restate them.
 - **Name spelling limits merging.** Owners are spelled differently across
-  chunks (for example Pranet/Pranit), so the conflicting-owner rule
+  chunks (one person under two spellings), so the conflicting-owner rule
   correctly refuses some merges. The glossary in #123 should allow more
   merges.
 - **Skipped groups were all rule refusals.** No reply failed to parse,
