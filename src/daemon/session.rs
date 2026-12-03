@@ -347,6 +347,19 @@ struct Recording {
     call_identity: Option<String>,
     kept: bool,
     handled_since: Option<f64>,
+    /// The current pause: when it began (wall clock, epoch ms) and the meeting time it began at.
+    paused_at: Option<(Instant, i64, f64)>,
+    /// Completed pauses, in total.
+    paused: Duration,
+}
+
+impl Recording {
+    /// Recording time without the pauses.
+    fn active(&self) -> Duration {
+        let end = self.paused_at.map_or_else(Instant::now, |p| p.0);
+        end.saturating_duration_since(self.started)
+            .saturating_sub(self.paused)
+    }
 }
 
 struct Stopping {
@@ -481,6 +494,8 @@ struct Inner {
     meeting_offset: f64,
     speaker_offset: i64,
     last_elapsed: f64,
+    /// Bumped by pause and resume: a screenshot that spans either is dropped.
+    pause_gen: u64,
     /// `record.tap` copy of the audio the transcriber receives.
     tap: Option<super::tap::Tap>,
     /// Last 30 s of microphone audio; time 0 is the start of the current recording.
@@ -1566,6 +1581,7 @@ impl Daemon {
                 handoff_seq: now_ms().max(0) as u64,
                 resume_meeting: None,
                 meeting_offset: 0.0,
+                pause_gen: 0,
                 speaker_offset: 0,
                 last_elapsed: 0.0,
                 tap: None,
@@ -1652,6 +1668,9 @@ impl Daemon {
             // The old transcript is still draining. The shell waits for the handoff token.
             "handoff_pending": g.handoff.as_ref().is_some_and(|h| (g.recording.is_some() || g.finishing_meeting.is_some()) && h.at.elapsed() < Duration::from_secs(120)),
             "since": g.recording.as_ref().map_or(0, |r| r.since_ms),
+            "paused": Self::paused(g),
+            "paused_ms": g.recording.as_ref().map_or(0, |r| r.paused.as_millis() as u64),
+            "paused_at": g.recording.as_ref().and_then(|r| r.paused_at).map_or(0, |p| p.1),
             "for_call": g.recording.as_ref().is_some_and(|r| r.for_call && !r.stop.load(Ordering::Relaxed)),
             "stopping": g.stopping.as_ref().map(|s| json!({"gen": s.generation, "reason": s.reason, "in_s": s.at.saturating_duration_since(Instant::now()).as_secs().saturating_add(1).min(30) as u32})),
             "inactivity_chip": g.sound.chip.map(|minutes| json!({"minutes": minutes})),
@@ -1812,7 +1831,11 @@ impl Daemon {
     /// The inactivity countdown reason due now, if any. `present == false` is unknown, never "no call".
     fn inactivity_want(g: &Inner, now: Instant) -> Option<&'static str> {
         let limit = Duration::from_secs(u64::from(g.settings.inactivity_stop_minutes) * 60);
-        if limit.is_zero() || !Self::recording_live(g) || !g.sound.frames_live(now) {
+        if limit.is_zero()
+            || !Self::recording_live(g)
+            || Self::paused(g)
+            || !g.sound.frames_live(now)
+        {
             return None;
         }
         let (mic, system) = (g.sound.idle(0, now), g.sound.idle(1, now));
@@ -1821,6 +1844,39 @@ impl Daemon {
             (true, "call") => (mic.min(system) >= limit * 3).then_some("inactivity_call"),
             _ => None,
         }
+    }
+
+    fn record_pause(&self, on: bool) -> Result<Value, String> {
+        let mut g = self.inner.lock();
+        if !Self::recording_live(&g) {
+            return Err("Not recording".into());
+        }
+        if on == Self::paused(&g) {
+            return Ok(self.state_value(&g));
+        }
+        let now = Instant::now();
+        let at = g.meeting_offset + g.recording.as_ref().unwrap().active().as_secs_f64();
+        let r = g.recording.as_mut().unwrap();
+        if on {
+            r.paused_at = Some((now, now_ms(), at));
+        } else if let Some((began, ..)) = r.paused_at.take() {
+            r.paused += now.saturating_duration_since(began);
+        }
+        g.pause_gen += 1;
+        self.elig_gen.fetch_add(1, Ordering::AcqRel);
+        if on {
+            self.clear_inactivity(&mut g, "paused");
+        } else {
+            g.sound.reset(now);
+        }
+        Self::sync_auto_pause(&mut g);
+        tracing::info!(event = if on { "pause" } else { "resume" }, origin = "user");
+        self.emit_state(&g);
+        Ok(self.state_value(&g))
+    }
+
+    fn paused(g: &Inner) -> bool {
+        g.recording.as_ref().is_some_and(|r| r.paused_at.is_some())
     }
 
     fn recording_live(g: &Inner) -> bool {
@@ -1836,6 +1892,7 @@ impl Daemon {
         let limit = Duration::from_secs(u64::from(minutes) * 60);
         (minutes > 0
             && Self::recording_live(g)
+            && !Self::paused(g)
             && g.sound.frames_live(now)
             && !(g.call.present && g.call.call == "none")
             && g.sound.idle(0, now).min(g.sound.idle(1, now)) >= limit)
@@ -2569,18 +2626,22 @@ impl Daemon {
             };
         }
         // The screenshot is taken before the lock: grim/slurp can wait on the user.
-        let (want_capture, delay) = {
+        let (want_capture, delay, pause_gen) = {
             let mut g = self.inner.lock();
+            if args.screenshot && Self::paused(&g) {
+                return Err("Recording is paused".into());
+            }
             self.sync_profile(&mut g);
             for mut item in imported {
                 item.bytes = Vec::new(); // only candidate_attach needs them
                 context::add(&mut g.sources, item)?;
             }
             let s = &g.settings;
-            let fresh = !agent && (args.screenshot || s.use_image_on_send);
+            let fresh = !agent && (args.screenshot || s.use_image_on_send) && !Self::paused(&g);
             (
                 fresh && g.pending_capture.is_none(),
                 s.capture_delay_seconds.min(60),
+                g.pause_gen,
             )
         };
         if want_capture {
@@ -2596,7 +2657,13 @@ impl Daemon {
                 return cancelled();
             }
             match grabbed {
-                Ok(image) => self.inner.lock().pending_capture = Some(image),
+                Ok(image) => {
+                    let mut g = self.inner.lock();
+                    // A pause or resume during the capture drops it.
+                    if g.pause_gen == pause_gen {
+                        g.pending_capture = Some(image);
+                    }
+                }
                 // A failed capture must not hold up the question.
                 Err(error) => self.error(error),
             }
@@ -2625,7 +2692,7 @@ impl Daemon {
                 match base64::engine::general_purpose::STANDARD.decode(&image.base64) {
                     Ok(bytes) => {
                         let taken_at = g.recording.as_ref().map_or(0.0, |recording| {
-                            g.meeting_offset + recording.started.elapsed().as_secs_f64()
+                            g.meeting_offset + recording.active().as_secs_f64()
                         });
                         if let Err(error) = screenshots::add(
                             g.db.connection(),
@@ -3209,6 +3276,11 @@ impl Daemon {
         let g = &mut *guard;
         match event {
             LiveEvent::Transcript(line) => {
+                let pause_point = g.recording.as_ref().and_then(|r| r.paused_at).map(|p| p.2);
+                // Paused: keep only speech that began before the pause.
+                if pause_point.is_some_and(|p| line.start + g.meeting_offset >= p) {
+                    return false;
+                }
                 let mut rolling_meeting = None;
                 let channel = usize::from(line.channel);
                 if channel == 0 {
@@ -3237,13 +3309,17 @@ impl Daemon {
                         {
                             self.cover_question(g);
                         }
-                        if AUTO_PHRASES.iter().any(|phrase| {
-                            line.text.to_lowercase().replace('’', "'").contains(phrase)
-                        }) {
+                        if pause_point.is_none()
+                            && AUTO_PHRASES.iter().any(|phrase| {
+                                line.text.to_lowercase().replace('’', "'").contains(phrase)
+                            })
+                        {
                             self.schedule_auto(g, Duration::from_secs(4));
                             self.schedule_auto(g, Duration::from_secs(10));
                         }
-                        rolling_meeting.clone_from(&g.meeting_id);
+                        if pause_point.is_none() {
+                            rolling_meeting.clone_from(&g.meeting_id);
+                        }
                     }
                     for turn in completed {
                         Self::completed_turn(g, line.channel, Some(turn));
@@ -3458,6 +3534,9 @@ impl Daemon {
     }
 
     fn auto_eligible(g: &Inner, target: &Target, present: bool) -> Result<(), &'static str> {
+        if Self::paused(g) {
+            return Err("paused");
+        }
         if !g.call.present || g.call.call != "call" {
             return Err("no_call");
         }
@@ -3834,13 +3913,7 @@ impl Daemon {
         {
             return;
         }
-        let at = g.meeting_offset
-            + g.recording
-                .as_ref()
-                .unwrap()
-                .started
-                .elapsed()
-                .as_secs_f64();
+        let at = g.meeting_offset + g.recording.as_ref().unwrap().active().as_secs_f64();
         if let Err(error) = screenshots::add(
             g.db.connection(),
             meeting,
@@ -4145,6 +4218,8 @@ impl Daemon {
                 call_identity: for_call.then(|| g.call.call_identity.clone()).flatten(),
                 kept: false,
                 handled_since: (for_call && g.call.schema >= 2).then_some(g.call.since),
+                paused_at: None,
+                paused: Duration::ZERO,
             });
             g.sound = SoundClock::default();
             g.sound.reset(Instant::now());
@@ -4443,6 +4518,7 @@ impl Daemon {
         }
         let (mut closing, mut done, mut deadline) = (false, false, None);
         let mut system_on = true;
+        let mut paused = false;
         let mut levels = Levels::default();
         let mut last_tick = Instant::now();
         while !done {
@@ -4452,6 +4528,8 @@ impl Daemon {
                 closing = true;
                 deadline = Some(Instant::now() + Duration::from_secs(15));
                 if let Some(mut s) = session.take() {
+                    // A pause this tick has not applied yet must still hold back its audio.
+                    s.set_paused(Self::paused(&self.inner.lock()));
                     events = s.stop();
                 }
             } else if session.is_some() {
@@ -4471,6 +4549,11 @@ impl Daemon {
                             continue;
                         }
                     }
+                }
+                let want = Self::paused(&self.inner.lock());
+                if want != paused {
+                    paused = want;
+                    session.as_mut().unwrap().set_paused(want);
                 }
                 events.extend(session.as_mut().unwrap().pump());
             }
@@ -4637,7 +4720,7 @@ impl Daemon {
                 tap.finish();
             }
             if let Some(r) = &g.recording {
-                g.last_elapsed = g.meeting_offset + r.started.elapsed().as_secs_f64();
+                g.last_elapsed = g.meeting_offset + r.active().as_secs_f64();
             }
             self.cancel_countdown(&mut g, "finish_recording");
             g.sound = SoundClock::default();
@@ -7876,6 +7959,7 @@ impl Daemon {
                 self.delete_screenshot(a.id).await
             }
             "record.tap" => self.record_tap(&args),
+            "record.pause" => self.record_pause(parse::<protocol::RecordPause>(args)?.on),
             "record.toggle_mic" | "record.toggle_system" => {
                 let mut g = self.inner.lock();
                 let flag = if cmd == "record.toggle_mic" {
@@ -7904,8 +7988,19 @@ impl Daemon {
             "dictate.start" => self.dictate_start(),
             "dictate.stop" => self.dictate_stop().await,
             "screenshot.capture" => {
-                let image = grab_screen(parse::<protocol::RegionArg>(args)?.region).await?;
+                let region = parse::<protocol::RegionArg>(args)?.region;
+                let pause_gen = {
+                    let g = self.inner.lock();
+                    if Self::paused(&g) {
+                        return Err("Recording is paused".into());
+                    }
+                    g.pause_gen
+                };
+                let image = grab_screen(region).await?;
                 let mut g = self.inner.lock();
+                if g.pause_gen != pause_gen {
+                    return Err("Recording is paused".into());
+                }
                 g.pending_capture = Some(image);
                 self.emit_state(&g);
                 Ok(json!({"capture": true}))
@@ -12327,6 +12422,8 @@ cat "$0.json"
             call_identity: None,
             kept: false,
             handled_since: None,
+            paused_at: None,
+            paused: Duration::ZERO,
         });
         d.local_only.store(true, Ordering::Relaxed);
         let err = d.handle("record.tap", tap, None).await.unwrap_err();
@@ -15133,6 +15230,358 @@ cat "$0.json"
         ] {
             assert!(!output.contains(secret), "{output}");
         }
+    }
+
+    /// A recording that began `back` seconds ago, now paused.
+    async fn paused_recording(back: u64) -> (Arc<Daemon>, String) {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.inner.lock().recording.as_mut().unwrap().started =
+            Instant::now() - Duration::from_secs(back);
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        let meeting = d.inner.lock().meeting_id.clone().unwrap();
+        (d, meeting)
+    }
+
+    fn spoken(text: &str, start: f64, is_final: bool) -> LiveEvent {
+        LiveEvent::Transcript(TranscriptLine {
+            channel: 1,
+            speaker: None,
+            text: text.into(),
+            is_final,
+            speech_final: is_final,
+            start,
+            end: start + 1.0,
+        })
+    }
+
+    fn line_texts(d: &Arc<Daemon>, meeting: &str) -> Vec<String> {
+        let g = d.inner.lock();
+        let mut q =
+            g.db.connection()
+                .prepare("SELECT text FROM meeting_lines WHERE meeting_id=?1 ORDER BY start_time")
+                .unwrap();
+        q.query_map([meeting], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn drain_names(rx: &mut tokio::sync::broadcast::Receiver<Value>) -> Vec<String> {
+        let mut names = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            names.push(e["event"].as_str().unwrap_or_default().to_owned());
+        }
+        names
+    }
+
+    #[tokio::test]
+    async fn pause_is_refused_when_idle_and_for_agents() {
+        let d = daemon();
+        assert_eq!(
+            d.handle("record.pause", json!({"on": true}), None)
+                .await
+                .unwrap_err(),
+            "Not recording"
+        );
+        d.handle("record.start", json!({}), None).await.unwrap();
+        for origin in ["agent", "mcp"] {
+            assert_eq!(
+                d.handle("record.pause", json!({"on": true}), Some(origin))
+                    .await
+                    .unwrap_err(),
+                "not allowed for agents"
+            );
+        }
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paused_speech_after_the_pause_point_is_dropped_before_it_kept() {
+        let (d, meeting) = paused_recording(60).await;
+        let mut rx = d.subscribe();
+        let state = d.handle("state.get", json!({}), None).await.unwrap();
+        assert_eq!(state["paused"], true);
+        assert!(state["paused_at"].as_i64().unwrap() > 0);
+        // A delayed final for speech before the pause is kept; speech after it is not.
+        d.handle_live_event(spoken("said before the pause", 10.0, true));
+        d.handle_live_event(spoken("said during the pause", 70.0, false));
+        d.handle_live_event(spoken("said during the pause", 70.0, true));
+        assert_eq!(line_texts(&d, &meeting), ["said before the pause"]);
+        let names = drain_names(&mut rx);
+        assert_eq!(
+            names.iter().filter(|n| *n == "transcript.final").count(),
+            1,
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "transcript.partial"),
+            "{names:?}"
+        );
+        // No rolling notes while paused.
+        assert!(d.inner.lock().rolling.is_empty());
+        // Resumed: the same meeting, and new speech is kept again.
+        let state = d
+            .handle("record.pause", json!({"on": false}), None)
+            .await
+            .unwrap();
+        assert_eq!(state["paused"], false);
+        assert_eq!(state["meeting"], meeting.as_str());
+        d.handle_live_event(spoken("said after resuming", 61.0, true));
+        assert_eq!(
+            line_texts(&d, &meeting),
+            ["said before the pause", "said after resuming"]
+        );
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_while_paused_keeps_only_speech_before_the_pause_and_excludes_it_from_duration() {
+        let (d, meeting) = paused_recording(60).await;
+        // Twenty seconds of pause before the stop.
+        {
+            let mut g = d.inner.lock();
+            let r = g.recording.as_mut().unwrap();
+            let p = r.paused_at.as_mut().unwrap();
+            p.0 -= Duration::from_secs(20);
+            r.started -= Duration::from_secs(20);
+        }
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        // Results drained after the stop, while still paused.
+        d.handle_live_event(spoken("last words before the pause", 30.0, true));
+        d.handle_live_event(spoken("words during the pause", 65.0, true));
+        d.finish_recording(&meeting).await;
+        assert_eq!(line_texts(&d, &meeting), ["last words before the pause"]);
+        let duration: i64 = d
+            .inner
+            .lock()
+            .db
+            .connection()
+            .query_row(
+                "SELECT duration_seconds FROM meetings WHERE id=?1",
+                [&meeting],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!((59..=61).contains(&duration), "{duration}");
+    }
+
+    #[tokio::test]
+    async fn pause_clears_inactivity_and_a_call_end_still_stops_with_a_pause_free_duration() {
+        // A call-end countdown running when the pause begins.
+        let d = daemon();
+        d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.inner.lock().recording.as_mut().unwrap().started -= Duration::from_secs(40);
+        d.on_call_reading(call_reading(2, "none", 0.0, "native"));
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        assert_eq!(reason(&d), Some("call_end"));
+        let meeting = d.inner.lock().meeting_id.clone().unwrap();
+        {
+            let mut g = d.inner.lock();
+            let r = g.recording.as_mut().unwrap();
+            r.paused_at.as_mut().unwrap().0 -= Duration::from_secs(30);
+            r.started -= Duration::from_secs(30);
+            g.stopping.as_mut().unwrap().at = Instant::now() - Duration::from_millis(1);
+        }
+        let generation = d.inner.lock().stopping.as_ref().unwrap().generation;
+        d.expire(generation);
+        assert!(
+            d.inner
+                .lock()
+                .recording
+                .as_ref()
+                .unwrap()
+                .stop
+                .load(Ordering::Relaxed)
+        );
+        d.finish_recording(&meeting).await;
+        let duration: i64 = d
+            .inner
+            .lock()
+            .db
+            .connection()
+            .query_row(
+                "SELECT duration_seconds FROM meetings WHERE id=?1",
+                [&meeting],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!((39..=41).contains(&duration), "{duration}");
+
+        // A call that ends during the pause; no inactivity countdown while paused.
+        let d = daemon();
+        d.on_call_reading(call_reading(2, "none", 0.0, "native"));
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let now = Instant::now();
+        {
+            let mut g = d.inner.lock();
+            g.sound.since = Some(now - Duration::from_secs(11 * 60));
+            g.sound.last_frame = Some(now);
+            d.start_countdown(&mut g, "inactivity");
+        }
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        assert_eq!(reason(&d), None);
+        d.inactivity_tick(now);
+        assert_eq!(reason(&d), None);
+        d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
+        d.on_call_reading(call_reading(2, "none", 0.0, "native"));
+        // The call adopted during the pause ends: its countdown still stops the meeting.
+        assert_eq!(reason(&d), Some("call_end"));
+        let generation = {
+            let mut g = d.inner.lock();
+            g.stopping.as_mut().unwrap().at = Instant::now() - Duration::from_millis(1);
+            g.stopping.as_ref().unwrap().generation
+        };
+        d.expire(generation);
+        assert!(
+            d.inner
+                .lock()
+                .recording
+                .as_ref()
+                .unwrap()
+                .stop
+                .load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn no_screenshots_while_paused_and_the_next_one_has_pause_free_time() {
+        let (d, meeting) = paused_recording(100).await;
+        assert_eq!(
+            d.handle("screenshot.capture", json!({}), None)
+                .await
+                .unwrap_err(),
+            "Recording is paused"
+        );
+        assert_eq!(
+            d.handle(
+                "chat.send",
+                json!({"text": "What is shown?", "screenshot": true}),
+                None
+            )
+            .await
+            .unwrap_err(),
+            "Recording is paused"
+        );
+        // Automatic screenshots are not eligible while paused.
+        assert_eq!(
+            Daemon::auto_eligible(&d.inner.lock(), &Target::Window(String::new()), true),
+            Err("paused")
+        );
+        // A chat capture that spans the resume is dropped.
+        let gen_before = d.inner.lock().pause_gen;
+        {
+            let mut g = d.inner.lock();
+            let r = g.recording.as_mut().unwrap();
+            r.paused_at.as_mut().unwrap().0 -= Duration::from_secs(50);
+        }
+        d.handle("record.pause", json!({"on": false}), None)
+            .await
+            .unwrap();
+        assert_ne!(d.inner.lock().pause_gen, gen_before);
+        // Pause-free time: 100 s recorded, 50 s of it paused.
+        let at = {
+            let g = d.inner.lock();
+            g.meeting_offset + g.recording.as_ref().unwrap().active().as_secs_f64()
+        };
+        assert!((49.0..52.0).contains(&at), "{at}");
+        let _ = meeting;
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_paused_stream_gets_keepalives_and_no_pcm() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<()>();
+        let (send_tx, send_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut before, mut during) = (Vec::new(), Vec::new());
+            let mut paused_rx = paused_rx;
+            let mut send_rx = send_rx;
+            let mut paused = false;
+            loop {
+                tokio::select! {
+                    message = ws.next() => match message {
+                        Some(Ok(m)) => if paused { during.push(m) } else { before.push(m) },
+                        _ => break,
+                    },
+                    _ = &mut paused_rx, if !paused => paused = true,
+                    _ = &mut send_rx => {
+                        for (start, fin) in [(10.0, true), (70.0, false), (70.0, true)] {
+                            let text = format!(r#"{{"channel_index":[1],"start":{start},"duration":0.75,"is_final":{fin},"speech_final":{fin},"channel":{{"alternatives":[{{"transcript":"remark at {start}","words":[]}}]}}}}"#);
+                            ws.send(Message::Text(text.into())).await.unwrap();
+                        }
+                        break;
+                    }
+                }
+            }
+            (before, during)
+        });
+        let mut live = LiveTranscriber::connect_url("test".into(), format!("ws://{address}/"))
+            .await
+            .unwrap();
+        let mut capture = crate::speech::session::ListenSession::for_test(true);
+        let audio = |events: Vec<SessionEvent>| -> Vec<Vec<f32>> {
+            events
+                .into_iter()
+                .filter_map(|e| match e {
+                    SessionEvent::Audio(a) => Some(a),
+                    _ => None,
+                })
+                .collect()
+        };
+        for frame in audio(capture.feed_at(150, &vec![0.1; 3 * 800])) {
+            live.push(&frame).await.unwrap();
+        }
+        let (d, meeting) = paused_recording(60).await;
+        capture.set_paused(true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        paused_tx.send(()).unwrap();
+        // 3.5 s of paused capture: every tick's audio would go to the stream.
+        for tick in 0..70u64 {
+            for frame in audio(capture.feed_at(200 + tick * 50, &vec![0.777; 800])) {
+                live.push(&frame).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        send_tx.send(()).unwrap();
+        let (before, during) = peer.await.unwrap();
+        assert!(before.iter().any(Message::is_binary), "{before:?}");
+        assert!(
+            !during.iter().any(Message::is_binary),
+            "PCM sent while paused: {during:?}"
+        );
+        assert!(
+            during
+                .iter()
+                .any(|m| m.to_text().is_ok_and(|t| t.contains("KeepAlive"))),
+            "{during:?}"
+        );
+        let mut finals = 0;
+        while finals < 2 {
+            let event = tokio::time::timeout(Duration::from_secs(5), live.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(&event, LiveEvent::Transcript(l) if l.is_final) {
+                finals += 1;
+            }
+            d.handle_live_event(event);
+        }
+        assert_eq!(line_texts(&d, &meeting), ["remark at 10"]);
+        d.handle("record.stop", json!({}), None).await.unwrap();
     }
 }
 

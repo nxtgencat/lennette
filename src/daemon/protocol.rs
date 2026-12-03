@@ -196,6 +196,11 @@ pub struct MeetingArg {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct RecordPause {
+    pub on: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct BookmarkSet {
     pub line: String,
     pub on: bool,
