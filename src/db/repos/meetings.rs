@@ -298,9 +298,19 @@ pub fn search_lines(
     )
 }
 pub fn finish(c: &Connection, meeting_id: &str, duration_seconds: i64) -> Result<()> {
+    finish_with_signal(c, meeting_id, duration_seconds, false)
+}
+/// End the meeting and, when `signal`, store it in the same statement: a failure leaves it unfinished.
+pub fn finish_with_signal(
+    c: &Connection,
+    meeting_id: &str,
+    duration_seconds: i64,
+    signal: bool,
+) -> Result<()> {
     c.execute(
-        "UPDATE meetings SET ended_at=datetime('now'),duration_seconds=?2,capture_interrupted=0 WHERE id=?1",
-        params![meeting_id, duration_seconds],
+        "UPDATE meetings SET ended_at=datetime('now'),duration_seconds=?2,capture_interrupted=0,
+           signal=CASE WHEN ?3 THEN 1 ELSE signal END WHERE id=?1",
+        params![meeting_id, duration_seconds, signal],
     )?;
     Ok(())
 }

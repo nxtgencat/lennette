@@ -239,14 +239,15 @@ Item {
             if (r.ok) {
                 if (root.selectedId === String(s.id)) { root.selectedId = ""; root.narrowNotes = false; root.notesPhase = ""; root.notes = ""; }
                 root.load();
-            } else if (e.indexOf("needs_confirmation:") === 0) root.deleteSession(s);
+            } else if (root.selectedId !== String(s.id)) return;   // another meeting is shown now
+            else if (e.indexOf("needs_confirmation:") === 0) root.deleteSession(s, true);
             else {
                 root.exportStatus = e.indexOf("not_discardable:") === 0 ? "This meeting is kept." : root.client.plainError(e || "Discard failed.");
                 root.fetchNotes(s.id);
             }
         });
     }
-    function deleteSession(s) {
+    function deleteSession(s, discard) {
         var id = s.id, rid = String(s.id);
         var deleted = function(outcome) {
             if (outcome !== "") root.exportStatus = outcome;
@@ -276,7 +277,8 @@ Item {
         }
         root.client.deleteWithPreview({
             previewCmd: "session.delete.preview",
-            deleteCmd: "session.delete",
+            deleteCmd: discard ? "session.discard" : "session.delete",
+            discard: !!discard,
             id: id,
             baseMessage: "Delete \"" + s.title + "\"? The transcript, notes and items of this meeting are removed.",
             confirmRequested: root.confirmRequested,

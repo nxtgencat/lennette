@@ -933,10 +933,18 @@ class Handler(socketserver.StreamRequestHandler):
                 self.send({"id": req["id"], "ok": True, "data": {}})
                 continue
             if discard and cmd == "session.discard":   # 10 is deleted; 3 and 99 have a tracked export; the rest are not discardable
-                m = str(req.get("args", {}).get("id"))
+                args = req.get("args", {})
+                m = str(args.get("id"))
+                if args.get("exports"):   # confirmed in the export dialog: the intent is kept
+                    log("payload session.discard id=" + m + " exports=" + str(args["exports"]) + " token=" + str(args.get("token", "")))
+                    self.send({"id": req["id"], "ok": True, "data": {"deleted": True, "path": "/tmp/meeting-preview"}})
+                    continue
                 log("payload session.discard id=" + m)
                 response = {"ok": True, "data": {}} if m == "10" else {"ok": False, "error": "needs_confirmation: This meeting has an exported file."} if m in ("3", "99") else {"ok": False, "error": "not_discardable: Not a discardable meeting."}
                 self.send({"id": req["id"], **response})
+                continue
+            if discard and cmd == "session.delete.preview":
+                self.send({"id": req["id"], "ok": True, "data": {"path": "/tmp/meeting-preview", "token": "meeting-version"}})
                 continue
             if delete_export and cmd in ("session.delete.preview", "session.delete"):
                 args = req.get("args", {})

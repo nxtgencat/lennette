@@ -42,9 +42,9 @@ ShellRoot {
                 root.result.discardWhenTrue = !!discard;
                 if (discard) discard.clicked();
             } else if (root.phase === 27) {
-                var cancel = root.find(card, "confirmCancel");
-                root.result.confirmOpened = !!root.find(card, "confirmOk");
-                if (cancel) cancel.clicked();
+                var ok = root.find(card, "confirmOk");
+                root.result.confirmOpened = !!ok;
+                if (ok) ok.clicked();   // confirm: the discard must reach the daemon as a discard
             } else if (root.phase === 29) {
                 console.log("DISCARD " + JSON.stringify(root.result));
                 Qt.quit();

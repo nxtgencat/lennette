@@ -399,6 +399,11 @@ known intermittent failure; rerun once.
 - Step 5: the summon payload id is a string (`{"meeting":"99"}`), matching the daemon's string ids.
 - Step 5: the Library's Discard does not wait for non-empty notes; a short discardable session usually has none.
 - Step 5: a successful Library discard clears the selection and reloads the list instead of calling `deleteSession`; `needs_confirmation` still goes through `deleteSession`.
+- Diff review r1 F2: the in-memory `unsaved_signal` set is gone. The final signal is stored in the same `UPDATE` as the end of the meeting (`meetings::finish_with_signal`), so if that write fails the meeting stays unfinished on disk (`ended_at` NULL) and the rule never offers it, even after a restart. The test makes the write fail with a SQLite trigger instead of a test hook.
+- Diff review r1 F3: `calendar_signal_tick` remembers the meeting that was recording when the lookup began and applies the result to that meeting only: `mark_signal` while it still records, or a raise-only `raise_signal` by id once it has stopped. While the lookup is in flight the meeting id is in `signal_ticks`, which makes `discard_allowed` false, so the Finalize offer is skipped (the Library row still covers it once the lookup settles).
+- Diff review r1 F4: a calendar event counts only while it is actually on (`on_at`: `start <= now < end`) at start, in `calendar_refresh` and in the tick, never `Event::current`'s ten-minute lookahead. An upcoming event the tick sees is kept in `Recording.upcoming` and counts at finish if it overlapped the recording.
+- Diff review r1 F1: `session.discard` takes `exports: "keep"` (rows go, export files stay) or `exports: "delete"` with the preview token (through `delete_with_export`, which rechecks the discard rule before any file is removed and again before the rows go). The Library's export dialog sends these instead of `session.delete`.
+- Diff review r1 F5: a late discard reply only refreshes or reports when that meeting is still selected.
 
 ## Evidence
 
@@ -419,6 +424,11 @@ known intermittent failure; rerun once.
 - 5: `nix develop .#shell -c bash shell/tests/smoke.sh` → "discard: offer, Keep, daemon refusal, confirmation path and notes header passed", "smoke ok"
 - 5: shell/tests/harness-discard.qml
 - 6: `nix build --no-link` → exit 0
+- review r1 fixes: `devenv shell -- cargo test --lib -- discard signal overlap upcoming` → ok, 16 passed; `devenv shell -- cargo test --lib a_slow_calendar_tick_settles_on_its_own_meeting` → ok
+- review r1 fixes: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 637 lib tests passed, no failures in any binary; clippy `-D warnings` and `cargo fmt --check` clean
+- review r1 fixes: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0; `nix develop .#shell -c bash shell/tests/smoke.sh` → `discard: offer, Keep, daemon refusal, confirmation path and notes header passed`, `smoke ok` (the harness now confirms the export dialog and checks `session.discard … exports=keep`)
+- review r1 F1 red: `devenv shell -- cargo test --lib a_confirmed_discard_keeps` with the discard checks in `delete_with_export` disabled → FAILED, `unwrap_err() on an Ok value: … "deleted": Bool(true)` (a meeting with a newly linked candidate and its export were deleted)
+- review r1 F2 red: `devenv shell -- cargo test --lib a_failed_signal_write_never` with the old separate signal write and finish → FAILED, `assertion failed: row.ended_at.is_none()` (the meeting ended with `signal=0` on disk)
 
 ## Review triage
 

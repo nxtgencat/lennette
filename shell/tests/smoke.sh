@@ -899,6 +899,8 @@ if "session.delete.preview" not in log:
     bad.append("needs_confirmation from the Library must reach the delete preview")
 if any(l.strip() == "session.delete" for l in log.splitlines()):
     bad.append("a discard must never send session.delete")
+if "payload session.discard id=3 exports=keep token=" not in log:
+    bad.append("confirming the export dialog must send session.discard with exports=keep")
 if "payload notes.get meeting=99" not in log:
     bad.append("the summon must open meeting 99's notes")
 if bad:

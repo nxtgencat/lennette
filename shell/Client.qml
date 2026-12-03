@@ -518,6 +518,8 @@ Item {
             var runDelete = function(useToken, done) {
                 var args = { id: opts.id };
                 if (useToken && token !== "") args.token = token;
+                // A discard keeps its intent through the dialog, so the daemon rechecks the rule.
+                if (opts.discard) args.exports = useToken && token !== "" ? "delete" : "keep";
                 root.send(opts.deleteCmd, args, function(r) {
                     var deleted = r.ok && (!r.data || r.data.deleted !== false);
                     if (!deleted) {
