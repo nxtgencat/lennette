@@ -181,22 +181,30 @@ impl Glossary {
         {
             return None;
         }
-        // A word of N said exactly on the line, when no other name shares it ("Kiran" for "Kiran Rao").
-        let exact = target.iter().any(|w| {
-            mentions(&line_lower, w)
-                && self
-                    .names
-                    .iter()
-                    .filter(|n| words(n).any(|x| x.to_lowercase() == *w))
-                    .count()
-                    == 1
+        // How many listed names contain this lowercase word; evidence must point at one person.
+        let owners_of = |w: &str| {
+            self.names
+                .iter()
+                .filter(|n| words(n).any(|x| x.to_lowercase() == w))
+                .count()
+        };
+        // A capitalised word of N said exactly on the line, of 3+ letters and unshared ("Kiran" for
+        // "Kiran Rao"); initials and lowercase words such as "a" or "will" never count.
+        let exact = words(line).any(|w| {
+            let lw = w.to_lowercase();
+            w.starts_with(char::is_uppercase)
+                && lw.chars().filter(|c| c.is_alphabetic()).count() >= 3
+                && target.contains(lw.as_str())
+                && owners_of(&lw) == 1
         });
         if exact {
             return Some(name.clone());
         }
         let corrected = self.fixes.iter().any(|(heard, text)| {
             let text = text.to_lowercase();
-            (text == lower || Some(text.as_str()) == lower.split_whitespace().next())
+            (text == lower
+                || (Some(text.as_str()) == lower.split_whitespace().next()
+                    && owners_of(&text) == 1))
                 && !heard.is_empty()
                 && mentions(&line_lower, &heard.to_lowercase())
         });
@@ -216,6 +224,7 @@ impl Glossary {
                 };
                 close.next().is_none()
                     && target.contains(x.as_str())
+                    && owners_of(x) == 1
                     && x.chars().filter(|c| c.is_alphabetic()).count() >= 5
                     && x.chars().next() == w.chars().next()
             });
@@ -354,6 +363,38 @@ mod tests {
         assert_eq!(
             owner(&g, "Kiran Rao", "Kiran will", Some("Kiran will")),
             None
+        );
+    }
+
+    #[test]
+    fn initials_and_common_words_in_a_name_are_not_evidence() {
+        let g = glossary(&["Kiran A. Rao", "Will Smith"]);
+        for line in ["We need a fix", "We need A fix"] {
+            assert_eq!(owner(&g, "Kiran A. Rao", line, Some(line)), None);
+        }
+        assert_eq!(
+            owner(&g, "Will Smith", "it will ship", Some("it will ship")),
+            None
+        );
+        assert_eq!(
+            owner(&g, "Will Smith", "Smith will ship", Some("Smith will ship")).as_deref(),
+            Some("Will Smith")
+        );
+    }
+
+    #[test]
+    fn a_shared_first_name_never_picks_one_of_its_owners() {
+        let mut g = glossary(&["Kiran Rao", "Kiran Shah"]);
+        assert_eq!(
+            owner(&g, "Kiran Rao", "Ask Kieran", Some("Ask Kieran")),
+            None
+        );
+        g.fixes.push(pair("key run", "Kiran"));
+        assert_eq!(owner(&g, "Kiran Rao", "key run", Some("key run")), None);
+        g.fixes.push(pair("key run row", "Kiran Rao"));
+        assert_eq!(
+            owner(&g, "Kiran Rao", "key run row", Some("key run row")).as_deref(),
+            Some("Kiran Rao")
         );
     }
 

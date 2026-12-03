@@ -159,7 +159,9 @@ fn score(path: &str, dir: &str, none: bool, g: &Glossary) -> R<()> {
             }
             if let Some(r) = &result {
                 let lower = r.to_lowercase();
-                unknown += usize::from(!names.contains(&lower) && !spoken_text.contains(&lower));
+                unknown += usize::from(
+                    lower != "you" && !names.contains(&lower) && !spoken_text.contains(&lower),
+                );
             }
             pairs.push((given.map(str::to_lowercase), result.clone()));
             let source_line = line.and_then(|l| l.id.parse::<i64>().ok());
