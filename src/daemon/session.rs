@@ -4894,6 +4894,20 @@ impl Daemon {
                 })
                 .collect();
             let previous = exports::tracked(c, &id).map_err(|e| e.to_string())?;
+            // The privacy rule of `meetings::recent_corrections`: no names from interviews.
+            let attendees =
+                if matches!(mode.as_str(), "interview" | "interviewer") || candidate.is_some() {
+                    Vec::new()
+                } else {
+                    meetings::attendees(c, &id).map_err(|e| e.to_string())?
+                };
+            let series = match items::meeting_series(c, &id).map_err(|e| e.to_string())? {
+                Some(s) => items::series_get(c, &s)
+                    .map_err(|e| e.to_string())?
+                    .map(|s| s.name),
+                None => None,
+            };
+            let tags = export::tags(&mode, series.as_deref());
             let export = Export {
                 meeting_id: id.clone(),
                 title,
@@ -4907,6 +4921,9 @@ impl Daemon {
                     seconds % 60
                 ),
                 mode,
+                attendees,
+                series,
+                tags,
                 candidate: candidate.as_ref().map(|c| c.name.clone()),
                 local_only: candidate.as_ref().is_some_and(|c| c.local_only),
                 exported: format!("{}Z", exported.replace(' ', "T")),
@@ -16002,6 +16019,67 @@ mod autoshots_tests {
         d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
         let folder = d.export_meeting(&meeting).await.unwrap();
         (meeting, id, folder)
+    }
+
+    /// Exports a meeting with stored attendees and a series, in `mode`, and returns `notes.md`.
+    async fn exported_notes(mode: &str, linked_candidate: bool) -> String {
+        let d = daemon();
+        let meeting = started(&d).await;
+        {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            meetings::set_attendees(c, &meeting, &["Kiran Rao".into(), "Lena Ortiz".into()])
+                .unwrap();
+            let series = items::series_create(c, "Platform Sync").unwrap();
+            c.execute(
+                "UPDATE meetings SET mode=?2, series_id=?3 WHERE id=?1",
+                rusqlite::params![meeting, mode, series],
+            )
+            .unwrap();
+            if linked_candidate {
+                let candidate = candidates::create(c, "Sam Vale").unwrap();
+                candidates::link_meeting(c, &candidate.id, &meeting).unwrap();
+            }
+        }
+        let root = d.db_path.parent().unwrap().join("exports");
+        d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
+        let folder = d.export_meeting(&meeting).await.unwrap();
+        std::fs::read_to_string(folder.join("notes.md")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn export_frontmatter_lists_attendees_series_and_tags() {
+        let notes = exported_notes("team_meeting", false).await;
+        assert!(
+            notes.contains(
+                "mode: team_meeting\nattendees:\n  - \"[[Kiran Rao]]\"\n  - \"[[Lena Ortiz]]\"\n\
+                 series: \"[[Platform Sync]]\"\n\
+                 tags:\n  - \"meetingai\"\n  - \"team-meeting\"\n  - \"platform-sync\"\n"
+            ),
+            "{notes}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interview_exports_name_no_attendee() {
+        for (mode, linked) in [
+            ("interview", false),
+            ("interviewer", false),
+            ("general", true),
+        ] {
+            let notes = exported_notes(mode, linked).await;
+            assert!(!notes.contains("attendees:"), "{mode}: {notes}");
+            assert!(
+                !notes.contains("Kiran Rao") && !notes.contains("Lena Ortiz"),
+                "{mode}: {notes}"
+            );
+            assert!(notes.contains("series: \"[[Platform Sync]]\"\n"), "{mode}");
+            assert_eq!(
+                notes.contains("candidate: \"Sam Vale\"\n"),
+                linked,
+                "{mode}"
+            );
+        }
     }
 
     #[tokio::test]
