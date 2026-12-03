@@ -663,6 +663,11 @@ impl Drop for NotesJob {
                 "notes.processing",
                 json!({"meeting": self.meeting, "processing": false}),
             );
+            // Sent once the end-of-meeting notes are done, when a discard would succeed now.
+            if self.kind == NotesJobKind::Finalize && Daemon::discard_allowed(&g, &self.meeting) {
+                self.daemon
+                    .emit("meeting.discardable", json!({"meeting": self.meeting}));
+            }
             if g.recording.is_none() && g.resume_meeting.as_deref() == Some(&self.meeting) {
                 self.daemon.emit_state(&g);
             }
@@ -6039,6 +6044,33 @@ impl Daemon {
         self.delete_session_rows(g, id)
     }
 
+    /// Deletion is possible now, the signal was stored, and the discard rule holds.
+    fn discard_allowed(g: &Inner, id: &str) -> bool {
+        Self::check_meeting_delete(g, id).is_ok()
+            && !g.unsaved_signal.contains(id)
+            && meetings::discardable(g.db.connection(), id).unwrap_or(false)
+    }
+
+    /// One-click discard: every condition is checked again under the delete locks, so a meeting
+    /// that gained an export, a candidate or a signal after the offer is kept.
+    fn session_discard(&self, id: &str) -> Result<Value, String> {
+        let mut guard = self.inner.lock();
+        let g = &mut *guard;
+        let Ok(_exporting) = self.exporting.try_lock() else {
+            return Err("A meeting is being exported. Try again shortly.".into());
+        };
+        if !Self::discard_allowed(g, id) {
+            return Err("not_discardable: This meeting can no longer be discarded.".into());
+        }
+        if exports::tracked(g.db.connection(), id)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err("needs_confirmation: This meeting has an exported file.".into());
+        }
+        self.delete_session_rows(g, id)
+    }
+
     fn selected_candidate_meeting(g: &Inner) -> Result<Option<String>, String> {
         let Some(id) = &g.candidate else {
             return Ok(None);
@@ -7235,6 +7267,7 @@ impl Daemon {
         Ok(json!({"text": text, "stale": stale, "chunks": timeline,
             "capture_interrupted": capture_interrupted,
             "processing": g.artifacts.contains_key(meeting),
+            "discardable": Self::discard_allowed(&g, meeting),
             "status": recap.as_ref().map(|r| r.status.as_str()),
             "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}))
     }
@@ -7847,6 +7880,7 @@ impl Daemon {
                 )
                 .await
             }
+            "session.discard" => self.session_discard(&parse::<protocol::IdArg>(args)?.id),
             "session.delete" | "candidates.delete" => {
                 let a: protocol::DeleteArg = parse(args)?;
                 let candidate = cmd == "candidates.delete";
@@ -15407,6 +15441,173 @@ cat "$0.json"
                 assert!(unsaved);
             }
         }
+    }
+
+    fn discardable_sent(events: &mut broadcast::Receiver<Value>, m: &str) -> bool {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| e["event"] == "meeting.discardable" && e["meeting"] == m)
+    }
+
+    /// A finished, short, signal-less general meeting, with the end-of-meeting job still held.
+    async fn short_meeting(d: &Arc<Daemon>) -> String {
+        let m = start_meeting(d, json!({"new": true})).await;
+        finish_and_settle(d, &m).await;
+        assert_eq!(stored_signal(d, &m), Some(0));
+        m
+    }
+
+    #[tokio::test]
+    async fn the_discard_offer_follows_the_end_of_meeting_notes() {
+        let d = daemon();
+        let mut events = d.subscribe();
+        let m = start_meeting(&d, json!({})).await;
+        finish_and_settle(&d, &m).await;
+        assert!(discardable_sent(&mut events, &m));
+
+        // A signal, an interview, or a rolling job still registered: no offer.
+        let d = daemon();
+        let mut events = d.subscribe();
+        let m = start_meeting(&d, json!({})).await;
+        d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
+        finish_and_settle(&d, &m).await;
+        assert!(!discardable_sent(&mut events, &m));
+
+        for mode in ["interviewer", "interview"] {
+            let d = daemon();
+            d.handle(
+                "settings.set",
+                json!({"key":"meeting_mode","value":mode}),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut events = d.subscribe();
+            let m = start_meeting(&d, json!({"consent": true})).await;
+            finish_and_settle(&d, &m).await;
+            assert!(!discardable_sent(&mut events, &m), "{mode}");
+        }
+
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        let mut events = d.subscribe();
+        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Regenerate);
+        drop(job);
+        assert!(!discardable_sent(&mut events, &m));
+        d.inner.lock().rolling.insert(m.clone(), Some(false));
+        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Finalize);
+        drop(job);
+        assert!(!discardable_sent(&mut events, &m));
+        d.inner.lock().rolling.remove(&m);
+        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Finalize);
+        drop(job);
+        assert!(discardable_sent(&mut events, &m));
+    }
+
+    #[tokio::test]
+    async fn notes_get_reports_discardable_only_when_a_discard_would_succeed() {
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        let discardable = |d: Arc<Daemon>, m: String| async move {
+            d.handle("notes.get", json!({"meeting": m}), None)
+                .await
+                .unwrap()["discardable"]
+                .clone()
+        };
+        assert_eq!(discardable(d.clone(), m.clone()).await, true);
+        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Regenerate);
+        assert_eq!(discardable(d.clone(), m.clone()).await, false);
+        drop(job);
+        d.inner.lock().rolling.insert(m.clone(), Some(false));
+        assert_eq!(discardable(d.clone(), m.clone()).await, false);
+        d.inner.lock().rolling.remove(&m);
+        // A recording reopening it.
+        assert_eq!(start_meeting(&d, json!({})).await, m);
+        assert_eq!(discardable(d.clone(), m.clone()).await, false);
+        finish_and_settle(&d, &m).await;
+        assert_eq!(discardable(d.clone(), m.clone()).await, true);
+    }
+
+    #[tokio::test]
+    async fn session_discard_rechecks_everything_at_the_moment_of_deletion() {
+        let exists = |d: &Daemon, m: &str| {
+            meetings::get(d.inner.lock().db.connection(), m)
+                .unwrap()
+                .is_some()
+        };
+        let discard = |d: Arc<Daemon>, m: String| async move {
+            d.handle("session.discard", json!({"id": m}), None).await
+        };
+
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        discard(d.clone(), m.clone()).await.unwrap();
+        assert!(!exists(&d, &m));
+
+        // An export written after the offer: kept, with its export row, until the user confirms.
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        exports::set(d.inner.lock().db.connection(), &m, "/nonexistent/orbit").unwrap();
+        let err = discard(d.clone(), m.clone()).await.unwrap_err();
+        assert!(err.starts_with("needs_confirmation:"), "{err}");
+        assert!(exists(&d, &m));
+        assert!(
+            exports::tracked(d.inner.lock().db.connection(), &m)
+                .unwrap()
+                .is_some()
+        );
+
+        // A signal or a candidate gained after the offer, a running job, an unsaved signal.
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        meetings::raise_signal(d.inner.lock().db.connection(), &m).unwrap();
+        let err = discard(d.clone(), m.clone()).await.unwrap_err();
+        assert!(err.starts_with("not_discardable:"), "{err}");
+        assert!(exists(&d, &m));
+
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        {
+            let g = d.inner.lock();
+            let candidate = candidates::create(g.db.connection(), "Ember").unwrap();
+            candidates::link_meeting(g.db.connection(), &candidate.id, &m).unwrap();
+        }
+        let err = discard(d.clone(), m.clone()).await.unwrap_err();
+        assert!(err.starts_with("not_discardable:"), "{err}");
+        assert!(exists(&d, &m));
+
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Regenerate);
+        assert!(
+            discard(d.clone(), m.clone())
+                .await
+                .unwrap_err()
+                .starts_with("not_discardable:")
+        );
+        drop(job);
+        d.inner.lock().unsaved_signal.insert(m.clone());
+        assert!(
+            discard(d.clone(), m.clone())
+                .await
+                .unwrap_err()
+                .starts_with("not_discardable:")
+        );
+        assert!(exists(&d, &m));
+        d.inner.lock().unsaved_signal.remove(&m);
+
+        for origin in ["agent", "mcp"] {
+            let err = d
+                .handle("session.discard", json!({"id": m}), Some(origin))
+                .await
+                .unwrap_err();
+            assert!(err.contains("not allowed"), "{origin}: {err}");
+        }
+        assert!(exists(&d, &m));
+        // Ordinary deletion is unchanged.
+        d.handle("session.delete", json!({"id": m}), None)
+            .await
+            .unwrap();
+        assert!(!exists(&d, &m));
     }
 }
 

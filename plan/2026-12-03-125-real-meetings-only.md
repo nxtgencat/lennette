@@ -395,7 +395,7 @@ known intermittent failure; rerun once.
 
 ## Deviations
 
-None yet.
+- Step 3: the event test covers a signal, interviewer and interview mode, Regenerate and a held rolling job through the daemon. The long-meeting and old-NULL cases are covered by the rule test in step 1 (`discardable_rule`), since a 120-second recording is impractical in a unit test and NULL meetings never reach Finalize without being resumed (covered in step 2).
 
 ## Evidence
 
@@ -406,6 +406,9 @@ None yet.
 - 2: `devenv shell -- cargo test --lib signal` → ok, 4 passed (start with a call, a calendar event or neither; a call reading while recording; the tick through a fake `gog`; resume rises only, NULL stays NULL; a failed write retried at finish or put in `unsaved_signal`)
 - 2: `devenv shell -- cargo test --lib a_held_event_that_overlapped_counts_at_finish` → ok
 - 2: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 630 lib tests passed; clippy `-D warnings` and `cargo fmt --check` clean
+- 3: `devenv shell -- cargo test --lib discard` → ok, 7 passed (the event after Finalize only; none with a signal, for interviewer or interview mode, after Regenerate, or with a rolling job held; `notes.get` `discardable` false during Regenerate, rolling and a reopening recording; `session.discard` deletes, `needs_confirmation` keeps an exported meeting and its export row, `not_discardable` after a signal, a candidate, a running job or an unsaved signal; refused for `agent` and `mcp`; `session.delete` unchanged)
+- 3: `devenv shell -- cargo test --no-fail-fast -- --test-threads=4` → ok, 633 lib tests passed; clippy `-D warnings` and `cargo fmt --check` clean
+- 3 red: `devenv shell -- cargo test --lib session_discard_rechecks` with the export check removed from `session_discard` → FAILED, `called Result::unwrap_err() on an Ok value: Object {}` (the exported meeting was deleted)
 
 ## Review triage
 
