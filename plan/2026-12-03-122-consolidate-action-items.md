@@ -358,6 +358,14 @@ This adds work to step 3: the rule, plus a regression test.
 - 5: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (Library minorCollapsed, minorFocused, minorShown)
 - 5: `SCENARIO=team SCALE=100 bash shell/tests/live-shots.sh` → minor: Mentioned (1) is focusable, named, collapsed, and its minor action shows once pressed
 - 5: `SCENARIO=team-minor SCALE=100 bash shell/tests/live-shots.sh` → minor: Mentioned (3) is focusable, named, collapsed, and its minor action shows once pressed
+- 3: amendment `devenv shell -- cargo test --lib consolidation` → test result: ok. 6 passed; 0 failed (consolidation_never_hides_an_owned_action)
+- 3 red: amendment rule reverted (`let minor = group.minor;`) then `cargo test --lib consolidation_never_hides` → FAILED: panicked at src/ai/recap.rs:1465
+- 6: examples/items_eval.rs
+- 6: docs/eval/2026-12-items-consolidation.md
+- 6: `items_eval --apply` on the 4 standups → non_minor_actions=19/17/19/19 (<=20: PASS) owner_loss=0 (0: PASS); first run under the original targets failed (owner_loss=5 twice), see the eval doc
+- all: `devenv shell -- cargo test` → test result: ok. 587 passed; 0 failed (lib), all other suites ok
+- all: `devenv shell -- cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` → clean
+- all: `nix build --no-link .#default` → exit 0
 
 ## Review triage
 

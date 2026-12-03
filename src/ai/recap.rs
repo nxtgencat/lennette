@@ -407,8 +407,10 @@ pub fn apply_consolidation(
             keep = merge_into(&tx, &keep, gone)?;
             applied.merged.insert(gone.id.clone(), keep.id.clone());
         }
-        if keep.kind == "action" && keep.minor != group.minor {
-            items::set_minor(&tx, &keep.id, group.minor)?;
+        // A named person's task is never hidden, whatever the model says.
+        let minor = group.minor && clean(&keep.owner).is_none();
+        if keep.kind == "action" && keep.minor != minor {
+            items::set_minor(&tx, &keep.id, minor)?;
         }
         if let (Some(date), Some(phrase)) = (&group.due_date, clean(&keep.due))
             && date.len() == 10
@@ -1428,6 +1430,41 @@ mod tests {
         assert!(!survivor.minor);
         let minor = items::get(c, &trivial).unwrap().unwrap();
         assert!(minor.minor && minor.due.is_none());
+    }
+
+    #[test]
+    fn consolidation_never_hides_an_owned_action() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = meetings::start(c, "M", "", "en", None, Default::default()).unwrap();
+        let add = |owner| {
+            items::insert(
+                c,
+                &NewItem {
+                    meeting_id: &m,
+                    kind: "action",
+                    text: "Task",
+                    owner,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let (owned, blank, unowned) = (add(Some("Vivek")), add(Some("  ")), add(None));
+        let reply = serde_json::json!([
+            {"keep":owned,"minor":true},{"keep":blank,"minor":true},{"keep":unowned,"minor":true}
+        ]);
+        let ids = [owned.clone(), blank.clone(), unowned.clone()];
+        apply_consolidation(
+            c,
+            &m,
+            &ids,
+            parse_consolidation(&reply.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert!(!items::get(c, &owned).unwrap().unwrap().minor);
+        assert!(items::get(c, &blank).unwrap().unwrap().minor);
+        assert!(items::get(c, &unowned).unwrap().unwrap().minor);
     }
 
     #[test]
