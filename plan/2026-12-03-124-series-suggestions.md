@@ -330,7 +330,7 @@ nix develop .#shell -c shell/tests/ci.sh
 - Step 4: the checks are in a new `shell/tests/harness-series.qml`, not added to `harness-library.qml`, which is already long and phase-timed. `ci.sh` is unchanged because it already runs `smoke.sh`, which now includes the series section. The Library also shows an error line (`seriesError`) when an accept or Leave is refused.
 - Review fix (codex-diff r1 F1): a meeting started on an ambiguous event stores recurrence "" (checked, ambiguous). `recurrence_for` infers only meetings with NULL (never checked), so backfill can never pull such a meeting in.
 - Review fix (codex-diff r1 F4/F5/F6): ambiguity at start counts every linked event on now, titled or not; the live calendar lookup also passes `--all-pages`; the recurrence is stamped only when `calendar_enabled`; and `calendar::starts` returns `None` for output that is not an event list, which is then not cached.
-- **Awaiting the owner (codex-diff r1 F3):** inference counts only linked events (step 3 deviation above). The approved spec counts every event in the window. On the owner's calendar the strict rule matches no standup.
+- Owner decision (codex-diff r1 F3, 2026-12-03): inference counts only linked events, the same as `pick`. The spec was amended to match in its own approval commit.
 
 ## Evidence
 
@@ -364,7 +364,7 @@ nix develop .#shell -c shell/tests/ci.sh
 - codex-diff r1: 7 findings
 - codex-diff r1 F1 A meeting ambiguous at start (NULL recurrence) can later be inferred and backfilled into a series => fixed (recurrence "" marks "checked, ambiguous"; inference skips it; daemon tests)
 - codex-diff r1 F2 A rolling notes job can still write items after stop, and the busy check missed it => fixed (busy includes `g.rolling`; test plus red run)
-- codex-diff r1 F3 Inference counts only linked events, while the approved spec counts every event => rejected: kept, pending the owner's decision (on the owner's calendar each standup has an unlinked recurring twin at the same time; the strict rule never matches)
+- codex-diff r1 F3 Inference counts only linked events, while the approved spec counts every event => fixed (the owner chose the linked-only rule on 2026-12-03; spec amended)
 - codex-diff r1 F4 pick ignores untitled linked events when checking overlap, and the live lookup lacks --all-pages => fixed (ambiguity over all linked events on now; --all-pages on the live lookup; test)
 - codex-diff r1 F5 Disabling the calendar still allows a stamp and auto-join from the cached event => fixed (start checks calendar_enabled)
 - codex-diff r1 F6 Malformed gog output is cached as an empty list => fixed (`starts` returns None for a non-list; not cached; test)

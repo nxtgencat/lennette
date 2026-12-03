@@ -78,10 +78,14 @@ are matched with one calendar lookup.
   by default.
 - The result (event start times and recurrence ids) is cached for the
   daemon's run and shared across requests, so the lookup runs once.
-- A meeting matches recurrence R only when **exactly one** event in the
-  lookup starts within 10 minutes of the meeting's `started_at`, and that
-  event's `recurringEventId` is R. Two events in the window (any ids,
-  recurring or not) mean no match.
+- A meeting matches recurrence R only when **exactly one** event with a
+  call link (Meet, Teams or Zoom, the same events the daemon picks at
+  meeting start) starts within 10 minutes of the meeting's `started_at`,
+  and that event's `recurringEventId` is R. Two linked events in the
+  window mean no match.
+  - The owner approved this on 2026-12-03. Their calendar has a link-less
+    recurring twin beside every standup, so counting all events would
+    never match.
 - Inferred recurrences are stored only by `series.accept`, inside its
   transaction, never by `series.suggest`.
 - Without `gog`, only stored recurrences count, so older meetings get no
