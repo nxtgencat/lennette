@@ -15,7 +15,7 @@ const LINKS: [&str; 4] = [
 /// How far either side of now the lookup reaches.
 const WINDOW_MS: i64 = 10 * 60_000;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
     pub title: String,
     pub start: i64,
@@ -24,6 +24,10 @@ pub struct Event {
     pub event_id: String,
     /// Names for the glossary; never logged and not written to `calendar.json`.
     pub attendees: Vec<String>,
+    /// `recurringEventId`: shared by every occurrence of a recurring invite; empty for one-offs.
+    pub recurring_id: String,
+    /// Another linked event with a different id overlaps this one, so its recurrence is not trusted.
+    pub ambiguous: bool,
 }
 
 impl Event {
@@ -121,7 +125,11 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
                     .unwrap_or_default()
                     .to_string(),
                 event_id: e["id"].as_str().unwrap_or_default().to_string(),
-                attendees: Vec::new(),
+                recurring_id: e["recurringEventId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                ..Default::default()
             };
             (LINKS.iter().any(|l| text.contains(l)) && !title.is_empty() && e.current(now))
                 .then_some(e)
@@ -132,12 +140,18 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
         .iter()
         .filter(|e| e.start <= now)
         .max_by_key(|e| e.start);
-    match (cur, next) {
+    let mut picked = match (cur, next) {
         (Some(c), Some(n)) if c.end - now <= 2 * 60_000 => Some(n),
         (Some(c), _) => Some(c),
         (None, n) => n,
     }
-    .cloned()
+    .cloned()?;
+    picked.ambiguous = all.iter().any(|o| {
+        o.start < picked.end
+            && picked.start < o.end
+            && (o.event_id != picked.event_id || o.start != picked.start)
+    });
+    Some(picked)
 }
 
 /// `gog calendar events` stdout for now ± 10 minutes, or None when `gog` is missing, logged out or slow.
@@ -315,6 +329,27 @@ mod tests {
     }
 
     #[test]
+    fn pick_keeps_the_recurrence_and_flags_an_overlap() {
+        let at = |t: &str| parse_time(&format!("2026-10-27T{t}:00+01:00")).unwrap();
+        let standup = pick(FIXTURE, at("16:05")).unwrap();
+        assert_eq!(
+            (standup.recurring_id.as_str(), standup.ambiguous),
+            ("rec-standup", false)
+        );
+        // Another linked call overlaps the review, so its recurrence is not trusted.
+        let review = pick(FIXTURE, at("17:05")).unwrap();
+        assert_eq!(
+            (review.recurring_id.as_str(), review.ambiguous),
+            ("rec-review", true)
+        );
+        let one_off = pick(FIXTURE, at("10:05")).unwrap();
+        assert_eq!(
+            (one_off.recurring_id.as_str(), one_off.ambiguous),
+            ("", false)
+        );
+    }
+
+    #[test]
     fn pick_keeps_the_ids_under_both_key_spellings() {
         let now = parse_time("2026-10-27T14:05:00+01:00").unwrap();
         let e = pick(FIXTURE, now).unwrap();
@@ -365,6 +400,7 @@ mod tests {
             calendar_id: "c".into(),
             event_id: id.into(),
             attendees: who.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
         };
         let held = ev("a", &["Kiran Rao"]);
         let mut same = ev("a", &[]);

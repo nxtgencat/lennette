@@ -321,13 +321,18 @@ nix develop .#shell -c shell/tests/ci.sh
 
 ## Deviations
 
-None yet.
+- Step 2: there is no `g.series_chosen` flag. `g.series` is set only by `session.new` (the composer) or by restore, and a restore makes the `new: true` reset clear it. So `g.series.is_none()` already means nothing was chosen. Auto-join checks that alone.
+- Step 2: a recurrence is stored only for a meeting that is eligible at start (team mode, no candidate). Other meetings never need one.
+- Step 2: `Event` derives `Default`, so test literals use `..Default::default()`.
 
 ## Evidence
 
 - 1 red: `devenv shell -- cargo test --lib db::` (partial unique index removed) → FAILED: series_recurrence_is_optional_and_unique, additive_columns_are_added_to_an_old_database
 - 1: `devenv shell -- cargo test --lib db::` → 76 passed; `cargo test --test old_data` → 5 passed
 - 1: `devenv shell -- cargo clippy --all-targets -- -D warnings` → clean; `cargo fmt --check` → clean
+- 2 red: `devenv shell -- cargo test --lib a_recurring_event_joins` (kept series not restored on a `new: true` call start) → FAILED: the detected call joined the accepted series instead of the composer's
+- 2: `devenv shell -- cargo test --lib calendar` → 12 passed; `cargo test --lib session::` → 229 passed
+- 2: `devenv shell -- cargo clippy --all-targets -- -D warnings` → clean; `cargo fmt --check` → clean
 
 ## Review triage
 

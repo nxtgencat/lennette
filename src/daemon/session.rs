@@ -4178,18 +4178,21 @@ impl Daemon {
             if new {
                 // A call starts a fresh meeting; only manual Play resumes the previous one.
                 // An interview set up but not yet recorded keeps its candidate; a finished one doesn't.
+                // The composer's series for this pending session survives too.
                 let keep = g.resume_meeting.is_none().then(|| {
                     (
                         g.candidate.take(),
                         std::mem::take(&mut g.consent),
                         self.local_only.load(Ordering::Relaxed),
                         g.meeting_language.clone(),
+                        g.series.take(),
                     )
                 });
                 self.reset_session_keeping_capture(g, agent);
                 self.emit("session.reset", json!({}));
-                if let Some((candidate, consent, local_only, language)) = keep {
+                if let Some((candidate, consent, local_only, language, series)) = keep {
                     g.candidate = candidate;
+                    g.series = series;
                     g.consent = consent;
                     self.local_only.store(local_only, Ordering::Relaxed);
                     g.meeting_language = language;
@@ -4211,6 +4214,20 @@ impl Daemon {
                 let current = g.calendar.as_ref().filter(|e| e.current(now));
                 let cal = current.map(|e| e.title.clone());
                 let attendees = current.map(|e| e.attendees.clone()).unwrap_or_default();
+                // Only a team meeting on one unambiguous recurring event gets a recurrence.
+                let recurrence = current
+                    .filter(|e| !e.ambiguous && !e.recurring_id.is_empty())
+                    .filter(|_| {
+                        g.settings.meeting_mode == MeetingMode::TeamMeeting && g.candidate.is_none()
+                    })
+                    .map(|e| e.recurring_id.clone());
+                // Auto-join the series the user accepted for this event, unless one was chosen.
+                if g.series.is_none()
+                    && let Some(rec) = &recurrence
+                    && let Ok(Some(series)) = items::series_by_recurrence(g.db.connection(), rec)
+                {
+                    g.series = Some(series.id);
+                }
                 let call_window_name =
                     reason == "call" || (origin == "shell" && g.call.call == "call");
                 let named = cal.is_some() || (!call_window_name && !given.is_empty());
@@ -4234,6 +4251,11 @@ impl Daemon {
                         && meetings::set_attendees(g.db.connection(), id, &attendees).is_err()
                     {
                         tracing::warn!("could not store the meeting attendees");
+                    }
+                    if let Some(rec) = &recurrence
+                        && meetings::set_recurrence(g.db.connection(), id, rec).is_err()
+                    {
+                        tracing::warn!("could not store the meeting recurrence");
                     }
                 }
                 started
@@ -8582,6 +8604,7 @@ mod command_tests {
             calendar_id: String::new(),
             event_id: String::new(),
             attendees: vec!["Kiran Rao".into()],
+            ..Default::default()
         });
         d.handle("record.start", json!({"title": "Window"}), None)
             .await
@@ -10967,6 +10990,80 @@ mod command_tests {
         assert_ne!(g.named_meeting.as_deref(), Some(rows[0].id.as_str()));
     }
 
+    /// Start a meeting on a current calendar event and return its id and series.
+    async fn start_on_event(
+        d: &Arc<Daemon>,
+        recurring_id: &str,
+        ambiguous: bool,
+        args: Value,
+    ) -> (String, Option<String>) {
+        use super::super::calendar::Event;
+        let now = now_ms();
+        d.inner.lock().calendar = Some(Event {
+            title: "Daily standup".into(),
+            start: now - 1000,
+            end: now + 60_000,
+            recurring_id: recurring_id.into(),
+            ambiguous,
+            ..Default::default()
+        });
+        d.handle("record.start", args, None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        let series = items::meeting_series(d.inner.lock().db.connection(), &m).unwrap();
+        d.finish_recording(&m).await;
+        (m, series)
+    }
+
+    #[tokio::test]
+    async fn a_recurring_event_joins_only_its_accepted_series() {
+        let d = daemon();
+        let set_mode = |mode: &'static str| {
+            let d = d.clone();
+            async move {
+                d.handle(
+                    "settings.set",
+                    json!({"key": "meeting_mode", "value": mode}),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let (accepted, other) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            (
+                items::series_create_for(c, "Standup", Some("rec-1")).unwrap(),
+                items::series_create(c, "Chosen").unwrap(),
+            )
+        };
+        set_mode("team_meeting").await;
+        let recurrence = |m: &str| meetings::recurrence(d.inner.lock().db.connection(), m).unwrap();
+        // Joins, and the recurrence is stored.
+        let (m, series) = start_on_event(&d, "rec-1", false, json!({"new": true})).await;
+        assert_eq!(series.as_deref(), Some(accepted.as_str()));
+        assert_eq!(recurrence(&m).as_deref(), Some("rec-1"));
+        // No accepted series for this recurrence: no join, but the recurrence is kept for a suggestion.
+        let (m, series) = start_on_event(&d, "rec-2", false, json!({"new": true})).await;
+        assert_eq!((series, recurrence(&m).as_deref()), (None, Some("rec-2")));
+        // An ambiguous event: neither.
+        let (m, series) = start_on_event(&d, "rec-1", true, json!({"new": true})).await;
+        assert_eq!((series, recurrence(&m)), (None, None));
+        // The composer's choice wins, also across a detected call's fresh start.
+        for args in [json!({}), json!({"new": true})] {
+            d.handle("session.new", json!({"series": other}), None)
+                .await
+                .unwrap();
+            let (_, series) = start_on_event(&d, "rec-1", false, args).await;
+            assert_eq!(series.as_deref(), Some(other.as_str()));
+        }
+        // A general meeting is never grouped.
+        set_mode("general").await;
+        d.handle("session.new", json!({}), None).await.unwrap();
+        let (m, series) = start_on_event(&d, "rec-1", false, json!({})).await;
+        assert_eq!((series, recurrence(&m)), (None, None));
+    }
+
     #[tokio::test]
     async fn the_calendar_names_the_meeting_for_good_but_a_stale_event_does_not() {
         use super::super::calendar::Event;
@@ -10979,6 +11076,7 @@ mod command_tests {
             calendar_id: String::new(),
             event_id: String::new(),
             attendees: vec!["Kiran Rao".into()],
+            ..Default::default()
         };
         d.inner.lock().calendar = Some(ev(now + 60_000));
         d.handle("record.start", json!({"title": "Window"}), None)
