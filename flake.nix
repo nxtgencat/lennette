@@ -362,6 +362,30 @@
                 };
               }
             ) "an assertion did not fire (or fired for a valid setup)";
+          hm-layer-rules =
+            let
+              lua =
+                rules:
+                (evalHm { programs.nixarchy-meetingai.layerRules = rules; })
+                .xdg.configFile."hypr/meetingai-binds.lua".text;
+              has = lib.hasInfix;
+              both = lua {
+                noAnimation = true;
+                blur = true;
+              };
+              noAnim = lua { noAnimation = true; };
+              blur = lua { blur = true; };
+            in
+            assertThat "hm-layer-rules" (
+              !(has "layer_rule" (lua { }))
+              && has "no_anim = true" noAnim
+              && !(has "blur = true" noAnim)
+              && has "blur = true" blur
+              && !(has "no_anim" blur)
+              && has "no_anim = true" both
+              && has "blur = true" both
+              && has ''namespace = "^nixarchy-meetingai$"'' both
+            ) "layer rules must follow layerRules.noAnimation and layerRules.blur independently, and be absent by default";
           docs-match =
             let
               readme = builtins.readFile ./README.md;

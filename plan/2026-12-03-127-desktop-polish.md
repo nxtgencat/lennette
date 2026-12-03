@@ -440,6 +440,9 @@ nix develop .#shell -c bash shell/tests/smoke.sh
 - 4 red: `nix develop .#shell -c bash shell/tests/smoke.sh` with the `r.ok` check removed from the Copy action → FAIL (desktop): refusedClip: want 'Kept value', got "local_only: this meeting's notes stay on this machine."
 - 5: `nix develop .#shell -c bash shell/tests/smoke.sh` → "… idle inhibit while recording ok", "smoke ok" (overlay closed, no bar: the surface is mapped and the inhibitor enabled on it only while recording)
 - 5: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0
+- 6: `nix build --no-link .#checks.x86_64-linux.hm-layer-rules` → exit 0 (both off: no rule; each option on alone: only its rule; both on: both)
+- 6: `nix build --no-link .#checks.x86_64-linux.docs-match` → exit 0 (README options regenerated from `nix build .#docs`)
+- 6: `nix build --no-link .#default` → exit 0
 - 1 red: `devenv shell -- cargo test --lib notes_summary_rechecks` with the privacy recheck disabled (`if false && …`) → FAILED, panicked at the local-only refusal assertion
 - 2: `devenv shell -- cargo test --lib -- export` → 45 passed, including `export_frontmatter_lists_attendees_series_and_tags` and `interview_exports_name_no_attendee`
 - 2: worker run 334204f1 reported clippy and `cargo fmt --check` clean and a full `cargo test` pass (630 lib) after known-flaky reruns
