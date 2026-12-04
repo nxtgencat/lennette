@@ -152,6 +152,10 @@ Item {
         var t = String(text), i = t.toLowerCase().indexOf(q.toLowerCase());
         return i < 0 ? root.esc(t) : root.esc(t.slice(0, i)) + "<b>" + root.esc(t.slice(i, i + q.length)) + "</b>" + root.esc(t.slice(i + q.length));
     }
+    function selectById(id) {
+        var row = root.sessions.find(function(s) { return s.kind === "meeting" && String(s.id) === String(id); });
+        root.select(row || { id: id, kind: "meeting", title: "" });
+    }
     function select(s) {
         var id = String(s.id);
         root.selectedId = id;
@@ -776,7 +780,7 @@ Item {
                             UiText {
                                 width: parent.width
                                 textFormat: Text.PlainText
-                                text: root.selectedSession ? String(root.selectedSession.title) : root.selectedId !== "" ? "this meeting" : ""
+                                text: root.selectedSession ? String(root.selectedSession.title) : (root.selectedId !== "" ? "this meeting" : "")
                                 wrapMode: Text.Wrap   // a long title grows the header instead of being cut
                                 color: Commons.Color.popups.text
                                 font.pixelSize: root.theme.subtitle
@@ -789,6 +793,17 @@ Item {
                                 color: Commons.Color.popups.text
                                 opacity: root.theme.dim
                                 font.pixelSize: root.theme.caption
+                            }
+                            IconButton {
+                                id: copyNotes
+                                objectName: "copyNotes"
+                                property bool copied: false
+                                visible: root.notesPhase === "ready"
+                                ts: root.theme.ts
+                                text: copied ? "Copied" : "Copy notes"
+                                tooltipText: "Copy the notes as Markdown"
+                                onClicked: { root.client.copy(root.notes); copied = true; copiedNotes.restart(); }
+                                Timer { id: copiedNotes; interval: 1500; onTriggered: copyNotes.copied = false }
                             }
                         }
                         RowLayout {

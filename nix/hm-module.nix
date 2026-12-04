@@ -382,6 +382,11 @@ in
         Set an entry to null to drop it.
       '';
     };
+
+    layerRules = {
+      noAnimation = lib.mkEnableOption "no open or close animation for the overlay (a Hyprland layer rule in {file}`~/.config/hypr/meetingai-binds.lua`)";
+      blur = lib.mkEnableOption "blur behind the overlay (a Hyprland layer rule in {file}`~/.config/hypr/meetingai-binds.lua`)";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -466,6 +471,12 @@ in
             lib.mapAttrsToList bindLine (lib.filterAttrs (n: k: k != null && keys ? ${n}) cfg.keybindings)
           )}
           end
+        ''
+        + lib.optionalString cfg.layerRules.noAnimation ''
+          hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, no_anim = true, animation = "none" })
+        ''
+        + lib.optionalString cfg.layerRules.blur ''
+          hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, blur = true })
         '';
       }
     ];

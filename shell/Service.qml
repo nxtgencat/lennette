@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 
 // Watches the call state written by nixarchy.meeting-mode (CallState.qml) and offers to take
 // notes, or records at once with auto_record_on_call (never in interviewer mode: consent stays
@@ -13,6 +14,29 @@ Item {
     property var manifest: null
 
     Client { id: client }
+
+    // Idle inhibit while recording. An inhibitor needs a mapped surface, and the bar may be hidden or absent and
+    // the overlay closed, so it has its own 1x1 transparent background surface that takes no input.
+    readonly property alias inhibitSurface: inhibitSurface
+    readonly property alias idleInhibitor: idleInhibit
+    PanelWindow { // qmllint disable uncreatable-type
+        id: inhibitSurface
+        objectName: "inhibitSurface"
+        visible: client.recording
+        implicitWidth: 1
+        implicitHeight: 1
+        color: "transparent"
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.namespace: "nixarchy-meetingai-inhibit"
+        WlrLayershell.layer: WlrLayer.Background
+        mask: Region {}
+    }
+    IdleInhibitor {
+        id: idleInhibit
+        objectName: "idleInhibit"
+        window: inhibitSurface
+        enabled: client.recording
+    }
     readonly property var calls: client.calls   // titles stay in memory; never logged
     property string prevCall: "none"
     property double handledHandoff: 0   // the daemon's last handoff token acted on
@@ -68,8 +92,13 @@ Item {
             property double key: 0
             property double handoff: 0
             property string meeting: ""
+            property var actions: []   // several actions: the chosen id is acted on as is
             stdout: StdioCollector {
-                onStreamFinished: if (String(text).trim() === p.actionName) root.act(p.then, p.key, p.meeting, p.handoff)
+                onStreamFinished: {
+                    var id = String(text).trim();
+                    if (p.actions.length > 0) { if (p.actions.indexOf(id) >= 0) root.act(id, p.key, p.meeting, p.handoff); }
+                    else if (id === p.actionName) root.act(p.then, p.key, p.meeting, p.handoff);
+                }
             }
             onExited: p.destroy()
         }
@@ -119,6 +148,14 @@ Item {
             root.calledKey = 0;   // kept: the end of this call needs no "still recording" offer
         } else if (what === "chipstop") {
             if (client.recording && root.recId() === meeting) client.send("record.stop", { reason: "inactivity_chip" });
+        } else if (what === "open") {
+            if (root.shell) root.shell.summon("nixarchy.meetingai", JSON.stringify({ meeting: meeting }));
+        } else if (what === "copy") {
+            // The daemon rechecks privacy now: a meeting made local-only since the notification is refused.
+            client.send("notes.summary", { meeting: meeting }, function(r) {
+                if (r.ok && r.data) client.copy(String(r.data.text));
+                else Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", "These notes stay on this machine; nothing was copied."]);
+            });
         } else if (what === "discard") {
             client.send("session.discard", { id: meeting }, function(r) {
                 var e = String(r.error || "");
@@ -127,6 +164,14 @@ Item {
                 Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", e]);
             });
         }
+    }
+
+    // The title only, never notes text; Copy summary only when the daemon said the meeting is not local-only.
+    function notesReady(meeting, title, canCopy) {
+        var command = ["notify-send", "-a", "nixarchy-meetingai", "-A", "open=Open"];
+        if (canCopy) command.push("-A", "copy=Copy summary");
+        command.push("-A", "no=Not now", "nixarchy-meetingai", title !== "" ? "Notes ready: " + title : "Notes ready");
+        notifier.createObject(root, { command: command, running: true, actions: canCopy ? ["open", "copy"] : ["open"], meeting: meeting });
     }
 
     // The event carries the id only: the title comes from session.list when the meeting is in its newest rows.
@@ -176,6 +221,13 @@ Item {
         function onMeetingDiscardable(meeting) { root.offerDiscard(meeting); }
         function onSettingsReadyChanged() {
             if (client.settingsReady && root.waiting) root.react();
+        }
+        function onNotesReady(meeting, local) {
+            var id = String(meeting);
+            client.send("session.list", {}, function(r) {
+                var row = r.ok ? (r.data || []).find(function(s) { return s.kind === "meeting" && String(s.id) === id; }) : null;
+                root.notesReady(id, row ? String(row.title || "") : "", local === false);   // outside the newest 40: "Notes ready"
+            });
         }
         function onRecordingChanged() {
             if (!client.recording) { root.stopGen = 0; root.chipShown = false; }

@@ -51,6 +51,9 @@ Item {
     property string exportPromptMeeting: ""   // set once per session when the daemon emits export.folder_needed
     property bool exportPromptAnswered: false
     signal notesUpdated(var meeting)
+    signal notesReady(var meeting, var local)   // a meeting's end-of-meeting notes saved; local may be undefined
+    // Copy buttons and the notes-ready notification write the clipboard only here.
+    function copy(text) { Quickshell.clipboardText = String(text); }
     signal notesProcessing(var meeting, bool processing)
     signal meetingError(string meeting, string message)
     signal exportDone(var meeting, string path)
@@ -400,7 +403,10 @@ Item {
         case "earlier_item": if (ev.meeting === root.state.meeting) root.earlierItem = { item: ev.item || ({}), quote: String(ev.quote || ""), line: ev.line, meeting: ev.meeting, new_item: ev.new_item }; break;
         case "questions.updated": if (ev.candidate === root.shownCandidate) root.refreshCand(); break;
         case "notes.attempt_started":
-        case "notes.updated": root.notesUpdated(ev.meeting); break;
+        case "notes.updated":
+            root.notesUpdated(ev.meeting);
+            if (ev.final === true && ev.status === "ready") root.notesReady(ev.meeting, ev.local);
+            break;
         case "notes.processing": root.notesProcessing(ev.meeting, ev.processing === true); break;
         case "export.folder_needed":
             if (!root.exportPromptAnswered && !root.isLocked("export_folder")) root.exportPromptMeeting = String(ev.meeting || "");

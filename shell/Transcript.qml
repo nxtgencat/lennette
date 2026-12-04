@@ -245,6 +245,24 @@ Item {
                             id: acts
                             visible: row.more && row.actionable && !row.correcting
                             spacing: Style.spacing.xs
+                            IconButton {
+                                id: copyLine
+                                objectName: "copyLine"
+                                property bool copied: false
+                                ts: root.theme.ts
+                                text: copied ? "Copied" : "Copy"
+                                tooltipText: "Copy this line"
+                                function done(t) { root.daemon.copy(t); copied = true; copiedLine.restart(); }
+                                // A shortened row shows a preview: copy the saved line instead.
+                                onClicked: {
+                                    if (!row.shortened) { done(row.body); return; }
+                                    root.daemon.send("transcript.get", { around: row.lineId, limit: 1 }, function(r) {
+                                        var l = r.ok && r.data ? (r.data.lines || []).find(function(x) { return x.id === row.lineId; }) : null;
+                                        if (l) copyLine.done(String(l.text));
+                                    });
+                                }
+                                Timer { id: copiedLine; interval: 1500; onTriggered: { copyLine.copied = false; row.more = false; } }
+                            }
                             IconButton { objectName: "correctLine"; ts: root.theme.ts; visible: !row.shortened; text: "Correct"; tooltipText: "Fix what was heard"; onClicked: row.correcting = true }
                             IconButton { objectName: "bookmarkLine"; ts: root.theme.ts; text: "Bookmark"; tooltipText: row.bookmarked ? "Remove the bookmark" : "Mark this moment"; onClicked: { root.daemon.send("bookmark.set", { line: row.lineId, on: !row.bookmarked }); row.more = false; } }
                             IconButton { objectName: "askLine"; ts: root.theme.ts; text: "Ask"; tooltipText: "Ask about this line"; onClicked: { root.daemon.quote = { line: row.lineId, label: (row.speaker !== "" ? row.speaker : row.label) + " \u00b7 " + root.daemon.fmtTime(row.t0) + " \u00b7 " + row.body.slice(0, 80) }; row.more = false; } }

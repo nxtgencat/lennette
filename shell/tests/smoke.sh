@@ -19,9 +19,17 @@ for f in "$here"/*.qml; do ln -s "$f" "$work/cfg/$(basename "$f")"; done
 ln -s "$here/tests/geometry.js" "$work/cfg/geometry.js"
 ln -s "$here/tests/harness.qml" "$work/cfg/shell.qml"
 
-# notify-send stub: records the call, never blocks.
+# notify-send stub: records the call, never blocks. notify.args keeps each argument (NUL-terminated, one \036 per call);
+# it prints the action id in notify.action, if any (empty: dismissed), as notify-send -A does.
 mkdir "$work/bin"
-printf '#!/bin/sh\necho "$@" >> "%s/notify.log"\n' "$work" > "$work/bin/notify-send"
+cat > "$work/bin/notify-send" <<STUB
+#!/bin/sh
+echo "\$@" >> "$work/notify.log"
+for a in "\$@"; do printf '%s\\0' "\$a"; done >> "$work/notify.args"
+printf '\\036' >> "$work/notify.args"
+[ -f "$work/notify.action" ] && cat "$work/notify.action"
+exit 0
+STUB
 chmod +x "$work/bin/notify-send"
 
 # The Wayland socket lives in the real runtime dir; the fake gets its own.
@@ -253,6 +261,72 @@ if bad:
         print("FAIL (series):", b, file=sys.stderr)
     sys.exit(1)
 print("series: make, earlier, Not now, reopen, Leave, backfill payloads, join and late reply ok")
+PY
+
+# Desktop polish (#127): copy buttons write the clipboard and show "Copied" for 1.5 s.
+ln -sf "$here/tests/harness-desktop.qml" "$work/cfg/shell.qml"
+export XDG_RUNTIME_DIR="$work/run-desktop"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+export NOTIFY_ACTION_FILE="$work/notify.action"
+python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/desktop.log" --desktop &
+fake=$!
+sleep 0.5
+: > "$work/notify.args"
+timeout 40 quickshell -p "$work/cfg" > "$work/desktop.out" 2> "$work/desktop.err" || true
+kill "$fake" 2>/dev/null || true
+rm -f "$work/notify.action"; unset NOTIFY_ACTION_FILE   # later scenarios: every notification is dismissed again
+if grep -aE "$qml_bad" "$work/desktop.err" "$work/desktop.out"; then echo "FAIL (desktop): QML errors above" >&2; exit 1; fi
+python3 - "$work/desktop.out" "$work/desktop.log" "$work/notify.args" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "DESKTOP {" in l), None)
+if line is None:
+    sys.exit("FAIL (desktop): no harness dump")
+d = json.loads(line[line.index("DESKTOP ") + 8:])
+want = {
+    "answerCopyWhileStreaming": True, "answerClip": "Ship it **Thursday**.", "answerCopied": True, "answerReverted": True,
+    "lineClip": "Ship the beta on Thursday", "lineCopied": True, "lineFeedbackVisible": True, "lineActionsClosed": True,
+    "shortenedClip": "Full saved long line", "notesClip": "## Summary\nfake", "notesCopied": True, "notesReverted": True,
+    "copyClip": "Invented recap body", "refusedClip": "Kept value",
+    "summoned": ['{"meeting":"99"}', '{"meeting":"1"}'],
+    "inhibitOffIdle": True, "inhibitOnRecording": True, "inhibitOffAfterStop": True,
+}
+bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
+if not str(d.get("openOutside", "")).startswith("this meeting"):
+    bad.append(f"openOutside: want 'this meeting'..., got {d.get('openOutside')!r}")
+if not str(d.get("openListed", "")).startswith("Fake standup"):
+    bad.append(f"openListed: want 'Fake standup'..., got {d.get('openListed')!r}")
+# Each notify-send call, argument by argument: the title only, Copy only for local == false, nothing for
+# non-final or failed notes, a plain notice for a refused Copy, and the single-action keep offer.
+calls = [c.split("\0")[:-1] for c in open(sys.argv[3], "rb").read().decode().split("\x1e")[:-1]]
+app = ["-a", "nixarchy-meetingai"]
+both = app + ["-A", "open=Open", "-A", "copy=Copy summary", "-A", "no=Not now", "nixarchy-meetingai"]
+open_only = app + ["-A", "open=Open", "-A", "no=Not now", "nixarchy-meetingai"]
+expect = [
+    both + ["Notes ready: Fake standup"],   # dismissed
+    both + ["Notes ready: Fake standup"],   # Copy
+    both + ["Notes ready: Fake standup"],   # Copy, refused
+    app + ["nixarchy-meetingai", "These notes stay on this machine; nothing was copied."],
+    open_only + ["Notes ready: Fake standup"],   # local: true
+    open_only + ["Notes ready: Fake standup"],   # no local flag
+    both + ["Notes ready"],                      # Open, outside session.list
+    both + ["Notes ready: Fake standup"],        # Open, Library already open
+    app + ["-A", "keep=Keep recording", "nixarchy-meetingai", "Keep test"],
+]
+if calls != expect:
+    bad.append("notify-send calls:\n  want " + "\n       ".join(map(repr, expect)) + "\n  got  " + "\n       ".join(map(repr, calls)))
+if any("Invented recap body" in a for c in calls for a in c):
+    bad.append("notes text reached a notification")
+log = open(sys.argv[2]).read().splitlines()
+summaries = [l for l in log if l.startswith("payload notes.summary ")]
+if summaries != ['payload notes.summary {"meeting": "1"}'] * 2:
+    bad.append(f"notes.summary requests: {summaries}")
+if not any(l.startswith("record.keep gen=42") for l in log):
+    bad.append("the keep offer did not route to record.keep")
+if bad:
+    for b in bad:
+        print("FAIL (desktop):", b, file=sys.stderr)
+    sys.exit(1)
+print("desktop: copy answer, line, shortened line and notes; notes-ready dismiss, Copy, refused Copy, local flags, Open and keep routing; idle inhibit while recording ok")
 PY
 
 # Bar menu, status chips and key commands (#126): menu per state, plain Start, chip priority, answer-ready, the Library and

@@ -52,6 +52,11 @@ pub struct Export {
     pub end: String,
     pub duration: String,
     pub mode: String,
+    /// Empty for interviews; the caller applies the privacy rule.
+    pub attendees: Vec<String>,
+    /// The series name.
+    pub series: Option<String>,
+    pub tags: Vec<String>,
     pub candidate: Option<String>,
     pub local_only: bool,
     pub exported: String,
@@ -151,6 +156,30 @@ fn q(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_default()
 }
 
+/// `meetingai`, the mode with `_` as `-`, and the series slug when it is not empty.
+pub fn tags(mode: &str, series: Option<&str>) -> Vec<String> {
+    let slug = series.map(|name| {
+        name.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+    });
+    ["meetingai".into(), mode.replace('_', "-")]
+        .into_iter()
+        .chain(slug.filter(|s| !s.is_empty()))
+        .collect()
+}
+
+fn block(key: &str, values: &[String]) -> String {
+    if values.is_empty() {
+        return String::new();
+    }
+    values
+        .iter()
+        .fold(format!("{key}:\n"), |o, v| o + "  - " + &q(v) + "\n")
+}
+
 pub fn render(e: &Export) -> String {
     render_with_files(e, &shot_names(&e.shots), &doc_names(&e.docs))
 }
@@ -191,6 +220,12 @@ fn render_with_files(e: &Export, names: &[String], documents: &[String]) -> Stri
         q(&e.duration),
         e.mode
     );
+    let links: Vec<String> = e.attendees.iter().map(|a| format!("[[{a}]]")).collect();
+    o += &block("attendees", &links);
+    if let Some(s) = e.series.as_ref().filter(|s| !s.is_empty()) {
+        o += &format!("series: {}\n", q(&format!("[[{s}]]")));
+    }
+    o += &block("tags", &e.tags);
     if let Some(c) = &e.candidate {
         o += &format!("candidate: {}\nlocal_only: {}\n", q(c), e.local_only);
     }
@@ -1784,6 +1819,9 @@ mod tests {
             end: "2026-10-30T09:30:00".into(),
             duration: "00:30:00".into(),
             mode: "interviewer".into(),
+            attendees: Vec::new(),
+            series: None,
+            tags: Vec::new(),
             candidate: Some("Ada".into()),
             local_only: true,
             exported: "2026-10-30T10:00:00".into(),
@@ -2291,6 +2329,43 @@ mod tests {
         assert!(s.contains("- [cv.pdf](documents/cv.pdf)"));
         assert!(s.contains("[01:02:05] Ada: Hello\n"));
         assert!(!s.contains("![["));
+        // An interview keeps its candidate and has no attendees, series or tags here.
+        assert!(s.contains("mode: interviewer\ncandidate: \"Ada\"\n"));
+        assert!(!s.contains("attendees:") && !s.contains("series:") && !s.contains("tags:"));
+    }
+
+    #[test]
+    fn frontmatter_lists_attendees_series_and_tags_after_mode() {
+        let mut e = fixture("Sync");
+        e.mode = "general".into();
+        e.candidate = None;
+        e.attendees = vec!["Kiran Rao".into(), "Mo \"Q\" ]Lee".into()];
+        e.series = Some("Platform Sync".into());
+        e.tags = tags(&e.mode, e.series.as_deref());
+        let s = render(&e);
+        assert!(s.contains(
+            "mode: general\nattendees:\n  - \"[[Kiran Rao]]\"\n  - \"[[Mo \\\"Q\\\" ]Lee]]\"\n\
+             series: \"[[Platform Sync]]\"\ntags:\n  - \"meetingai\"\n  - \"general\"\n  - \"platform-sync\"\nmeeting_id:"
+        ));
+        // Each value is one double-quoted scalar that reads back to the link.
+        let quoted = s.lines().find(|l| l.contains("Lee")).unwrap();
+        let back: String = serde_json::from_str(quoted.trim_start_matches("  - ")).unwrap();
+        assert_eq!(back, "[[Mo \"Q\" ]Lee]]");
+        e.attendees.clear();
+        e.series = Some(String::new());
+        e.tags.clear();
+        let s = render(&e);
+        assert!(s.contains("mode: general\nmeeting_id:"));
+    }
+
+    #[test]
+    fn tags_add_the_mode_and_a_series_slug() {
+        assert_eq!(tags("team_meeting", None), ["meetingai", "team-meeting"]);
+        assert_eq!(
+            tags("general", Some("  Platform  Sync: Q3/Q4! ")),
+            ["meetingai", "general", "platform-sync-q3-q4"]
+        );
+        assert_eq!(tags("general", Some("!!")), ["meetingai", "general"]);
     }
 
     #[test]

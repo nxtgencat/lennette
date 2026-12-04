@@ -668,6 +668,64 @@ attribute set of (null or string)
 
 
 
+## programs\.nixarchy-meetingai\.layerRules\.blur
+
+
+
+Whether to enable blur behind the overlay (a Hyprland layer rule in ` ~/.config/hypr/meetingai-binds.lua `)\.
+
+
+
+*Type:*
+boolean
+
+
+
+*Default:*
+
+```nix
+false
+```
+
+
+
+*Example:*
+
+```nix
+true
+```
+
+
+
+## programs\.nixarchy-meetingai\.layerRules\.noAnimation
+
+
+
+Whether to enable no open or close animation for the overlay (a Hyprland layer rule in ` ~/.config/hypr/meetingai-binds.lua `)\.
+
+
+
+*Type:*
+boolean
+
+
+
+*Default:*
+
+```nix
+false
+```
+
+
+
+*Example:*
+
+```nix
+true
+```
+
+
+
 ## programs\.nixarchy-meetingai\.logLevel
 
 

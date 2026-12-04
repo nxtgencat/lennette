@@ -710,7 +710,7 @@ impl Drop for NotesJob {
         if self.kind == NotesJobKind::Rolling {
             g.rolling.remove(&self.meeting);
         } else {
-            g.artifacts.remove(&self.meeting);
+            let local = g.artifacts.remove(&self.meeting).and_then(|a| a.local);
             self.daemon.emit(
                 "notes.processing",
                 json!({"meeting": self.meeting, "processing": false}),
@@ -724,10 +724,13 @@ impl Drop for NotesJob {
                 self.daemon.emit_state(&g);
             }
             if let Some(status) = self.saved_status {
-                self.daemon.emit(
-                    "notes.updated",
-                    json!({"meeting": self.meeting, "status": status}),
-                );
+                let mut event = json!({"meeting": self.meeting, "status": status});
+                if self.kind == NotesJobKind::Finalize {
+                    // Unknown privacy counts as local, so the shell offers no copy.
+                    event["final"] = json!(true);
+                    event["local"] = json!(local.unwrap_or(true));
+                }
+                self.daemon.emit("notes.updated", event);
             }
         }
     }
@@ -5504,6 +5507,20 @@ impl Daemon {
                 })
                 .collect();
             let previous = exports::tracked(c, &id).map_err(|e| e.to_string())?;
+            // The privacy rule of `meetings::recent_corrections`: no names from interviews.
+            let attendees =
+                if matches!(mode.as_str(), "interview" | "interviewer") || candidate.is_some() {
+                    Vec::new()
+                } else {
+                    meetings::attendees(c, &id).map_err(|e| e.to_string())?
+                };
+            let series = match items::meeting_series(c, &id).map_err(|e| e.to_string())? {
+                Some(s) => items::series_get(c, &s)
+                    .map_err(|e| e.to_string())?
+                    .map(|s| s.name),
+                None => None,
+            };
+            let tags = export::tags(&mode, series.as_deref());
             let export = Export {
                 meeting_id: id.clone(),
                 title,
@@ -5517,6 +5534,9 @@ impl Daemon {
                     seconds % 60
                 ),
                 mode,
+                attendees,
+                series,
+                tags,
                 candidate: candidate.as_ref().map(|c| c.name.clone()),
                 local_only: candidate.as_ref().is_some_and(|c| c.local_only),
                 exported: format!("{}Z", exported.replace(' ', "T")),
@@ -7738,8 +7758,23 @@ impl Daemon {
         }
     }
 
-    fn notes_get(&self, meeting: &str) -> Result<Value, String> {
+    /// The notes text for the shell's Copy summary, rechecking privacy at click time.
+    fn notes_summary(&self, meeting: &str) -> Result<Value, String> {
+        // One guard for the decision and the read: `candidate.local_only` takes the same lock to switch,
+        // so it lands either before (refused) or after the text is read, never in between.
         let g = self.inner.lock();
+        if self.meeting_privacy(&g, meeting) != Some(false) {
+            return Err("local_only: this meeting's notes stay on this machine.".into());
+        }
+        let notes = self.notes_get_in(&g, meeting)?;
+        Ok(json!({"text": notes["text"]}))
+    }
+
+    fn notes_get(&self, meeting: &str) -> Result<Value, String> {
+        self.notes_get_in(&self.inner.lock(), meeting)
+    }
+
+    fn notes_get_in(&self, g: &Inner, meeting: &str) -> Result<Value, String> {
         let c = g.db.connection();
         let capture_interrupted = meetings::get(c, meeting)
             .map_err(|e| e.to_string())?
@@ -7799,7 +7834,7 @@ impl Daemon {
         Ok(json!({"text": text, "stale": stale, "chunks": timeline,
             "capture_interrupted": capture_interrupted,
             "processing": g.artifacts.contains_key(meeting),
-            "discardable": Self::discard_allowed(&g, meeting),
+            "discardable": Self::discard_allowed(g, meeting),
             "status": recap.as_ref().map(|r| r.status.as_str()),
             "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}))
     }
@@ -8668,6 +8703,7 @@ impl Daemon {
             "speakers.rename" => self.speakers_rename(parse(args)?),
             "now.get" => Ok(self.now_get()),
             "notes.get" => self.notes_get(&parse::<protocol::MeetingArg>(args)?.meeting),
+            "notes.summary" => self.notes_summary(&parse::<protocol::MeetingArg>(args)?.meeting),
             "notes.regenerate" => {
                 let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
                 let (job, language) = {
@@ -11040,6 +11076,86 @@ mod command_tests {
             capture: false,
         })
         .unwrap()
+    }
+
+    async fn notes_updated_after(d: &Arc<Daemon>, meeting: &str, kind: NotesJobKind) -> Value {
+        let mut events = d.subscribe();
+        let mut job = d
+            .register_notes(&mut d.inner.lock(), meeting, kind)
+            .unwrap();
+        job.saved_status = Some("ready");
+        drop(job);
+        loop {
+            let ev = events.recv().await.unwrap();
+            if ev["event"] == "notes.updated" {
+                return ev;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn notes_updated_marks_only_the_final_job_and_its_privacy() {
+        let d = daemon();
+        let (plain, private) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let plain =
+                meetings::start(c, "Plan sync", "", "en", None, Default::default()).unwrap();
+            let private =
+                meetings::start(c, "Interview", "", "en", None, Default::default()).unwrap();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &private).unwrap();
+            candidates::set_local_only(c, &cand.id, true).unwrap();
+            (plain, private)
+        };
+        let ev = notes_updated_after(&d, &plain, NotesJobKind::Finalize).await;
+        assert_eq!(
+            (&ev["final"], &ev["local"]),
+            (&json!(true), &json!(false)),
+            "{ev}"
+        );
+        let ev = notes_updated_after(&d, &plain, NotesJobKind::Regenerate).await;
+        assert!(
+            ev.get("final").is_none() && ev.get("local").is_none(),
+            "{ev}"
+        );
+        let ev = notes_updated_after(&d, &private, NotesJobKind::Finalize).await;
+        assert_eq!(ev["local"], true, "{ev}");
+    }
+
+    #[tokio::test]
+    async fn notes_summary_rechecks_privacy_and_refuses_agents() {
+        let d = daemon();
+        let (meeting, cand) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let meeting =
+                meetings::start(c, "Interview", "", "en", None, Default::default()).unwrap();
+            let cutoff = meetings::begin_recap(c, &meeting).unwrap();
+            meetings::finish_recap(c, &meeting, Ok(("Summary body", &cutoff))).unwrap();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &meeting).unwrap();
+            (meeting, cand.id)
+        };
+        let args = json!({"meeting": meeting});
+        let got = d.handle("notes.summary", args.clone(), None).await.unwrap();
+        assert_eq!(got["text"], "Summary body");
+        for origin in ["agent", "mcp"] {
+            let err = d
+                .handle("notes.summary", args.clone(), Some(origin))
+                .await
+                .unwrap_err();
+            assert_eq!(err, "not allowed for agents", "{origin}");
+        }
+        d.handle(
+            "candidate.local_only",
+            json!({"id": cand, "on": true}),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = d.handle("notes.summary", args, None).await.unwrap_err();
+        assert!(err.starts_with("local_only:"), "{err}");
     }
 
     #[tokio::test]
@@ -18381,6 +18497,67 @@ mod autoshots_tests {
         d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
         let folder = d.export_meeting(&meeting).await.unwrap();
         (meeting, id, folder)
+    }
+
+    /// Exports a meeting with stored attendees and a series, in `mode`, and returns `notes.md`.
+    async fn exported_notes(mode: &str, linked_candidate: bool) -> String {
+        let d = daemon();
+        let meeting = started(&d).await;
+        {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            meetings::set_attendees(c, &meeting, &["Kiran Rao".into(), "Lena Ortiz".into()])
+                .unwrap();
+            let series = items::series_create(c, "Platform Sync").unwrap();
+            c.execute(
+                "UPDATE meetings SET mode=?2, series_id=?3 WHERE id=?1",
+                rusqlite::params![meeting, mode, series],
+            )
+            .unwrap();
+            if linked_candidate {
+                let candidate = candidates::create(c, "Sam Vale").unwrap();
+                candidates::link_meeting(c, &candidate.id, &meeting).unwrap();
+            }
+        }
+        let root = d.db_path.parent().unwrap().join("exports");
+        d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
+        let folder = d.export_meeting(&meeting).await.unwrap();
+        std::fs::read_to_string(folder.join("notes.md")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn export_frontmatter_lists_attendees_series_and_tags() {
+        let notes = exported_notes("team_meeting", false).await;
+        assert!(
+            notes.contains(
+                "mode: team_meeting\nattendees:\n  - \"[[Kiran Rao]]\"\n  - \"[[Lena Ortiz]]\"\n\
+                 series: \"[[Platform Sync]]\"\n\
+                 tags:\n  - \"meetingai\"\n  - \"team-meeting\"\n  - \"platform-sync\"\n"
+            ),
+            "{notes}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interview_exports_name_no_attendee() {
+        for (mode, linked) in [
+            ("interview", false),
+            ("interviewer", false),
+            ("general", true),
+        ] {
+            let notes = exported_notes(mode, linked).await;
+            assert!(!notes.contains("attendees:"), "{mode}: {notes}");
+            assert!(
+                !notes.contains("Kiran Rao") && !notes.contains("Lena Ortiz"),
+                "{mode}: {notes}"
+            );
+            assert!(notes.contains("series: \"[[Platform Sync]]\"\n"), "{mode}");
+            assert_eq!(
+                notes.contains("candidate: \"Sam Vale\"\n"),
+                linked,
+                "{mode}"
+            );
+        }
     }
 
     #[tokio::test]
