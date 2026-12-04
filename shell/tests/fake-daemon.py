@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stand-in for the nixarchy-meetingai daemon (stdlib only).
 
-usage: fake-daemon.py SOCKET_PATH LOG_PATH [--auto] [--live] [--live-since=MS_AGO] [--k8s] [--team] [--team-minor] [--interviewer] [--first-run] [--error] [--drop] [--stale] [--reask] [--call] [--providers] [--locked] [--export-ask] [--library] [--lines] [--scale=PERCENT] [--size=WxH]
+usage: fake-daemon.py SOCKET_PATH LOG_PATH [--auto] [--live] [--live-since=MS_AGO] [--k8s] [--team] [--team-minor] [--interviewer] [--first-run] [--error] [--drop] [--stale] [--reask] [--call] [--providers] [--locked] [--export-ask] [--library] [--lines] [--bar] [--scale=PERCENT] [--size=WxH]
 
 --k8s is --live with one scene: Priya asks "Explain k8s and how it is working?", a real claude-sub haiku
 answer (fixtures/k8s-live-answer.md if present, else k8s-answer.md) streams in, then its real suggestions. --scale sets the text_scale setting.
@@ -13,6 +13,10 @@ record.start refused with consent_required until it carries consent:true, then a
 
 --providers: the real provider list, providers.status and a models.list per provider (replies carry `provider`; claude-sub answers a second late,
 out of order, and opencode fails), for the SCENARIO=providers switch in live-shots.sh.
+
+--bar (#126) is the bar menu, chips and key commands, idle at first: record.pause {on} toggles paused / paused_ms / paused_at, chat.catch_up,
+chat.ask_recent and bookmark.now answer, and the test.* commands set mic/system/cloud (test.bar), emit answer.done (test.answer_done) and make
+the three key commands fail with the daemon's texts (test.fail). Requests are logged as "payload <cmd> <json>".
 
 --call writes a running Zoom call ("Weekly sync", pid of this process) to ../meeting-mode.json beside the socket's directory and
 stays idle (not recording), so the bar shows the outlined dot and the "Take notes?" chip. record.start is logged with its title.
@@ -57,14 +61,17 @@ locked = "--locked" in sys.argv       # settings fixed by Nix: chat_provider, me
 voice_mode = "--voice" in sys.argv     # transcript.get room row, transcript.relabel, direct room final, and voice.* commands
 grounded = "--grounded" in sys.argv   # citations, search, old-window jump, rename, and stale suggestion
 NEXT_TURN = threading.Event()
+bar = "--bar" in sys.argv             # the bar widget and the key commands (#126)
+BAR_FAIL = [False]
 lines_mode = "--lines" in sys.argv    # line actions (correct, bookmark, ask), meeting view, regenerate, and saved sources
 export_ask = "--export-ask" in sys.argv   # emit export.folder_needed after connect
 delete_export = "--delete-export" in sys.argv
 series_suggest = "--series-suggest" in sys.argv   # series.suggest offers: make (meeting 1, reply delayed 0.6 s) and join (meeting 3)
-library = "--library" in sys.argv or series_suggest     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
+discard = "--discard" in sys.argv   # meeting.discardable events (ids 10, 99, 98, 97), notes.get discardable for 3, 10 and 99, and session.discard answers
+library = "--library" in sys.argv or series_suggest or discard     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
 desktop = "--desktop" in sys.argv   # copy buttons, notes-ready casts and recording toggles driven by the harness's test.* commands
 DESK = {"refuse_summary": False}
-LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": ""}
+LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": "# Quick recap\nfake" if discard else ""}
 stopping_arg = next((a.split("=", 1)[1] if "=" in a else "call_end:7:30" for a in sys.argv if a == "--stopping" or a.startswith("--stopping=")), None)
 inactivity_arg = next((int(a.split("=", 1)[1]) if "=" in a else 10 for a in sys.argv if a == "--inactivity" or a.startswith("--inactivity=")), None)
 window_states = "--window-states" in sys.argv
@@ -97,6 +104,8 @@ state.update(handoff=None, handoff_pending=False, for_call=for_call, stopping=_p
              autoshots={"on": bool(paused_arg), "count": 4 if paused_arg else 0, "at_limit": False, "paused": paused_arg},
              meeting_language=None, meeting_language_label="English", language_hint="Parakeet detects the language itself. This sets the language of answers and notes, over the answer language setting. Norwegian needs Deepgram.",
              languages=[{"code": c, "name": n} for c, n in (("en", "English"), ("pl", "Polish"), ("de", "German"), ("fr", "French"), ("es", "Spanish"))])   # Parakeet's, no Norwegian
+if bar:
+    state.update(paused=False, paused_ms=0, paused_at=0, cloud=False)
 FINISH = [0.0]      # test.new_call: the old meeting is saved until this time; record.start is refused before it
 HANDOFFS = [0]
 MEETINGS = itertools.count(1)   # record.start names the new meeting m-<n>
@@ -197,6 +206,8 @@ DATA = {
 }
 if library:
     DATA["session.list"].append({"id": 3, "kind": "meeting", "title": "Quick sync", "started_at": "2026-10-29 08:00:00", "duration_seconds": 20, "line_count": 3})
+if discard:
+    DATA["session.list"].append({"id": 10, "kind": "meeting", "title": "Short test call", "started_at": "2026-10-29 07:00:00", "duration_seconds": 15, "line_count": 2})
 if locked:
     settings["locked"] = ["chat_provider", "meeting_mode", "text_scale", "export_folder"]
 settings.update(overlay_x=-1, overlay_y=-1, overlay_w=-1, overlay_h=-1)
@@ -712,6 +723,11 @@ class Handler(socketserver.StreamRequestHandler):
         for s in ["Who owns the alert?", "What is the retry policy?", "How do you replay?"]:
             self.send({"event": "suggestion", "turn": turn, "text": s})
 
+    def stream_discard(self):   # one event every 1.5 s: delete, tracked export (absent from session.list), refused, kept
+        for m in (10, 99, 98, 97):
+            time.sleep(1.5)
+            self.send({"event": "meeting.discardable", "meeting": m})
+
     def handle(self):
         try:
             self.serve()
@@ -748,6 +764,39 @@ class Handler(socketserver.StreamRequestHandler):
             if desktop and cmd == "transcript.get":
                 hit = req.get("args", {}).get("around") == "desk-long"
                 self.send({"id": req["id"], "ok": True, "data": {"meeting": "m1", "lines": [{"line": 2, "id": "desk-long", "who": "mic", "speaker": "", "speaker_key": "", "text": "Full saved long line", "t0": 20.0, "t1": 40.0}] if hit else []}})
+                continue
+            if bar and cmd in ("record.pause", "chat.catch_up", "chat.ask_recent", "bookmark.now", "test.bar", "test.answer_done", "test.fail"):
+                a = req.get("args", {})
+                log("payload " + cmd + " " + json.dumps(a, sort_keys=True))
+                now_ms = int(time.time() * 1000)
+                err_text = None
+                if cmd == "record.pause" and not state["recording"]:
+                    err_text = "Not recording"
+                elif BAR_FAIL[0] and cmd in ("chat.catch_up", "chat.ask_recent", "bookmark.now"):
+                    err_text = "Nothing to catch up on yet" if cmd == "chat.catch_up" else "Nothing has been said yet"
+                if err_text:
+                    self.send({"id": req["id"], "ok": False, "error": err_text})
+                    continue
+                data = {}
+                if cmd == "record.pause":
+                    if a.get("on") and not state["paused"]:
+                        state.update(paused=True, paused_at=now_ms)
+                    elif not a.get("on") and state["paused"]:
+                        state.update(paused=False, paused_ms=state["paused_ms"] + now_ms - state["paused_at"], paused_at=0)
+                    data = state
+                elif cmd in ("chat.catch_up", "chat.ask_recent"):
+                    data = {"turn": next(TURNS)}
+                elif cmd == "bookmark.now":
+                    data = {"line": "line-1"}
+                elif cmd == "test.bar":
+                    state.update(a)
+                elif cmd == "test.fail":
+                    BAR_FAIL[0] = a.get("on") is True
+                self.send({"id": req["id"], "ok": True, "data": data})
+                if cmd == "test.answer_done":
+                    cast({"event": "answer.done"})
+                elif cmd in ("record.pause", "test.bar"):
+                    cast({"event": "state", **state})
                 continue
             if cmd == "meeting.language.set":
                 code = req.get("args", {}).get("language") or None
@@ -841,6 +890,8 @@ class Handler(socketserver.StreamRequestHandler):
                 continue
             if cmd == "record.start":
                 state.update(recording=True, since=int(time.time() * 1000), meeting="m-%d" % next(MEETINGS), stopping=None, inactivity_chip=None, handoff=None, handoff_pending=False)
+                if bar:
+                    state.update(paused=False, paused_ms=0, paused_at=0)
                 if iv:
                     state["consent"] = True
                 cast({"event": "state", **state})   # after consent, so the cast carries it
@@ -848,6 +899,8 @@ class Handler(socketserver.StreamRequestHandler):
                     threading.Thread(target=self.stream_iv_call, daemon=True).start()
             elif cmd == "record.stop":
                 state.update(recording=False, stopping=None, inactivity_chip=None)
+                if bar:
+                    state.update(paused=False, paused_ms=0, paused_at=0, cloud=False)
                 cast({"event": "state", **state})
             elif cmd in ("screenshot.capture", "capture.clear", "chat.send"):   # a screenshot waits for the next question
                 state["capture"] = cmd == "screenshot.capture"
@@ -932,6 +985,10 @@ class Handler(socketserver.StreamRequestHandler):
                 data = {"status": "writing", "question": "old?", "answer": "OLD1", "turn": 1, "cite_max": 0, "cite_notes": 0, "sources": [], "provider": PROVIDER["provider"], "model": PROVIDER["model"], "suggestions": []}
             elif drop and cmd == "now.get":
                 data = {"status": "writing" if ANSWER["streaming"] else "ready" if ANSWER["body"] else "idle", "question": ANSWER["question"], "answer": ANSWER["body"], "turn": 1, "cite_max": 0, "cite_notes": 0, "sources": [], "provider": PROVIDER["provider"], "model": PROVIDER["model"], "suggestions": ANSWER["suggestions"]}
+            if discard and cmd == "notes.get":
+                m = str(req.get("args", {}).get("meeting"))
+                log("payload notes.get meeting=" + m)
+                data = {**(data if isinstance(data, dict) else {"text": data}), "discardable": m in ("3", "10", "99")}
             if library and cmd == "notes.get":   # the data is chosen above; only its arrival is late
                 threading.Timer(0.8, self.send, args=({"id": req["id"], "ok": True, "data": data},)).start()
                 continue
@@ -953,6 +1010,20 @@ class Handler(socketserver.StreamRequestHandler):
             if cmd == "voice.delete":
                 VOICE.update(enrolled=False, model="", created=0)
                 self.send({"id": req["id"], "ok": True, "data": {}})
+                continue
+            if discard and cmd == "session.discard":   # 10 is deleted; 3 and 99 have a tracked export; the rest are not discardable
+                args = req.get("args", {})
+                m = str(args.get("id"))
+                if args.get("exports"):   # confirmed in the export dialog: the intent is kept
+                    log("payload session.discard id=" + m + " exports=" + str(args["exports"]) + " token=" + str(args.get("token", "")))
+                    self.send({"id": req["id"], "ok": True, "data": {"deleted": True, "path": "/tmp/meeting-preview"}})
+                    continue
+                log("payload session.discard id=" + m)
+                response = {"ok": True, "data": {}} if m == "10" else {"ok": False, "error": "needs_confirmation: This meeting has an exported file."} if m in ("3", "99") else {"ok": False, "error": "not_discardable: Not a discardable meeting."}
+                self.send({"id": req["id"], **response})
+                continue
+            if discard and cmd == "session.delete.preview":
+                self.send({"id": req["id"], "ok": True, "data": {"path": "/tmp/meeting-preview", "token": "meeting-version"}})
                 continue
             if delete_export and cmd in ("session.delete.preview", "session.delete"):
                 args = req.get("args", {})
@@ -1109,7 +1180,9 @@ class Handler(socketserver.StreamRequestHandler):
                 self.send({"event": "history", "rows": [{"who": "question", "text": "old q"}, {"who": "answer", "text": "old a"}]})
             if cmd == "chat.send":
                 threading.Thread(target=self.reask_tail if reask else self.typed, args=(req["args"].get("text", ""),) if reask else (req["args"].get("text", ""), req["args"].get("line")), daemon=True).start()
-            if cmd == "state.get":
+            if cmd == "state.get" and not bar:   # --bar plays no transcript or answer: the harness drives the events
+                if discard:
+                    threading.Thread(target=self.stream_discard, daemon=True).start()
                 threading.Thread(target=self.stream_desktop if desktop else self.stream_grounded if grounded else self.stream_lines if lines_mode else self.stream_stale if stale else self.stream_resume if reask else self.stream_voice if voice_mode else self.stream_resume if drop and dropped[0] else self.stream_live if live else self.stream, daemon=True).start()
 
 

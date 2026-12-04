@@ -80,10 +80,12 @@ pub fn run() -> Result<(), String> {
         tokio::spawn(signal);
         {
             // Every 5 minutes while idle; the shell also asks on each call change.
+            // While recording, only the signal tick looks at the calendar.
             let daemon = daemon.clone();
             tokio::spawn(async move {
                 loop {
                     daemon.calendar_refresh(true).await;
+                    daemon.calendar_signal_tick().await;
                     tokio::time::sleep(std::time::Duration::from_secs(300)).await;
                 }
             });

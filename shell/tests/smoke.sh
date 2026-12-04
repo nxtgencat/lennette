@@ -329,6 +329,61 @@ if bad:
 print("desktop: copy answer, line, shortened line and notes; notes-ready dismiss, Copy, refused Copy, local flags, Open and keep routing; idle inhibit while recording ok")
 PY
 
+# Bar menu, status chips and key commands (#126): menu per state, plain Start, chip priority, answer-ready, the Library and
+# the answer view, the failure texts in a notification, and a timer that stops while paused.
+ln -sf "$here/tests/harness-bar.qml" "$work/cfg/shell.qml"
+export XDG_RUNTIME_DIR="$work/run-bar"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/bar.log" --bar &
+fake=$!
+sleep 0.5
+timeout 30 quickshell -p "$work/cfg" > "$work/bar.out" 2> "$work/bar.err" || true
+kill "$fake" 2>/dev/null || true
+if grep -aE "$qml_bad" "$work/bar.err" "$work/bar.out"; then echo "FAIL (bar): QML errors above" >&2; exit 1; fi
+python3 - "$work/bar.out" "$work/bar.log" "$work/notify.log" "$here/BarWidget.qml" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "BAR {" in l), None)
+if line is None:
+    sys.exit("FAIL (bar): no harness dump")
+d = json.loads(line[line.index("BAR ") + 4:])
+idle = "Start recording|Open Meeting AI|Meetings|New|Quit Meeting AI…"
+rec = "Stop recording|Pause|Open Meeting AI|Meetings|Quit Meeting AI…"
+want = {
+    "idleMenu": idle, "idleChip": "", "recMenu": rec, "recChip": "",
+    "cloudChip": "Cloud", "micChip": "Mic off", "bothChip": "Mic + Sys off", "sysChip": "Sys off",
+    "answerChip": "Answer ready", "unseen": True, "afterOpenChip": "Cloud", "unseenAfterOpen": False,
+    "libraryAfterMeetings": True, "libraryAfterAsk": False, "libraryAgain": True, "libraryAfterCatchUp": False,
+    "nowOpenAfterAsk": True, "nowOpenAfterCatchUp": True,
+    "pausedChip": "Paused", "pausedMenu": rec.replace("Pause", "Resume"), "timerFrozen": True, "recFrozen": True,
+    "resumedChip": "Cloud", "resumedMenu": rec, "stoppedMenu": idle,
+}
+bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
+log = [l.rstrip("\n") for l in open(sys.argv[2])]
+def count(prefix):
+    return sum(1 for l in log if l == prefix or l.startswith(prefix + " "))
+if "record.start title= reason=user" not in log:
+    bad.append(f"Start must send a plain record.start: {[l for l in log if l.startswith('record.start')]}")
+if "record.stop reason=bar" not in log:
+    bad.append("Stop recording must send record.stop with reason bar")
+pauses = [json.loads(l.split(" ", 2)[2]) for l in log if l.startswith("payload record.pause ")]
+if pauses != [{"on": True}, {"on": False}, {"on": True}]:
+    bad.append(f"record.pause payloads: {pauses}")
+for cmd in ("chat.catch_up", "chat.ask_recent", "bookmark.now"):
+    if count("payload " + cmd) != 2:
+        bad.append(f"{cmd}: want 2 requests, got {count('payload ' + cmd)}")
+notes = open(sys.argv[3], errors="replace").read()
+for text in ("Bookmarked", "Nothing to catch up on yet", "Nothing has been said yet", "Not recording"):
+    if text not in notes:
+        bad.append(f"notification missing {text!r}: {notes!r}")
+if 'confirmText: "Quit"' not in open(sys.argv[4]).read():
+    bad.append("the confirm button must read Quit")
+if bad:
+    for b in bad:
+        print("FAIL (bar):", b, file=sys.stderr)
+    sys.exit(1)
+print("bar: menu per state, plain Start, chip priority, answer-ready, Library and answer view, errors and frozen timer ok")
+PY
+
 # --locked: settings fixed by Nix are never sent (live_provider is free and still is; a locked provider keeps its model), and the Settings page loads.
 ln -sf "$here/tests/harness-locked.qml" "$work/cfg/shell.qml"
 export XDG_RUNTIME_DIR="$work/run-locked"
@@ -935,5 +990,52 @@ expected = {"meetingChoice": True, "meetingKept": True, "candidateKeptEdit": Tru
 if observed != expected:
     sys.exit(f"FAIL (delete export): {observed}")
 print("delete export: database-only default and candidate cleanup outcome passed")
+CHECK
+# Discard offer: the notification, the daemon-guarded command and the Library's notes header.
+ln -sf "$here/tests/harness-discard.qml" "$work/cfg/shell.qml"
+export XDG_RUNTIME_DIR="$work/run-discard"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+: > "$work/notify.log"; rm -f "$work/discard.count"
+# the stub answers the discard offers in order: Discard (10), Discard (99), Discard (98), then Keep (97)
+printf '#!/bin/sh\necho "$@" >> "%s/notify.log"\ncase "$*" in *-A\ discard=*) ;; *) exit 0;; esac\necho x >> "%s/discard.count"\ncase $(wc -l < "%s/discard.count") in 1|2|3) echo discard;; *) echo no;; esac\n' "$work" "$work" "$work" > "$work/bin/notify-send"
+python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/discard.log" --discard &
+fake=$!
+sleep 0.5
+timeout 20 quickshell -p "$work/cfg" > "$work/discard.out" 2> "$work/discard.err" || true
+kill "$fake" 2>/dev/null || true
+if grep -aE "$qml_bad" "$work/discard.err" "$work/discard.out"; then exit 1; fi
+python3 - "$work/discard.out" "$work/discard.log" "$work/notify.log" <<'CHECK'
+import json, sys
+line = next((l for l in open(sys.argv[1]) if "DISCARD " in l), "")
+d = json.loads(line.split("DISCARD ", 1)[1]) if line else {}
+log, notify = open(sys.argv[2]).read(), open(sys.argv[3]).read()
+bad = []
+if d.get("summons") != ['{"meeting":"99"}']:
+    bad.append(f"summons: {d.get('summons')!r}")
+for key in ("openedAbsent", "noDiscardWhenFalse", "discardWhenTrue", "confirmOpened"):
+    if d.get(key) is not True:
+        bad.append(f"{key}: want True, got {d.get(key)!r}")
+offers = [l for l in notify.splitlines() if "-A discard=Discard" in l]
+if len(offers) != 4 or any("-A no=Keep" not in l for l in offers):
+    bad.append(f"offers need discard=Discard and no=Keep: {offers}")
+if "Short test call looks like it wasn't a meeting." not in offers[0] or any("This session looks like it wasn't a meeting." not in l for l in offers[1:]):
+    bad.append(f"offer titles: {offers}")
+if "payload session.discard id=10" not in log or "payload session.discard id=99" not in log or "payload session.discard id=98" not in log:
+    bad.append("the three Discard answers must each send session.discard")
+if "payload session.discard id=97" in log:
+    bad.append("Keep must send nothing")
+if "session.delete.preview" not in log:
+    bad.append("needs_confirmation from the Library must reach the delete preview")
+if any(l.strip() == "session.delete" for l in log.splitlines()):
+    bad.append("a discard must never send session.delete")
+if "payload session.discard id=3 exports=keep token=" not in log:
+    bad.append("confirming the export dialog must send session.discard with exports=keep")
+if "payload notes.get meeting=99" not in log:
+    bad.append("the summon must open meeting 99's notes")
+if bad:
+    for b in bad:
+        print("FAIL (discard):", b, file=sys.stderr)
+    sys.exit(1)
+print("discard: offer, Keep, daemon refusal, confirmation path and notes header passed")
 CHECK
 echo "smoke ok"

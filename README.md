@@ -67,6 +67,9 @@ Add this line to `~/.config/hypr/bindings.lua`:
 pcall(require, "hypr.meetingai-binds")
 ```
 
+Home Manager prints this line once, at activation, while `bindings.lua`
+lacks it.
+
 ### 4. Sign in to a provider
 
 Sign in once with the CLI you want to use (details in [Providers](#providers)):
@@ -90,6 +93,12 @@ service is not running, no provider is ready, speech-to-text is down), a
 3. Ask anything in the composer at the bottom, or let the copilot answer the
    questions the other side asks.
 4. Stop (`SUPER + ALT + SHIFT + R`). The notes are written when you stop.
+
+Click the bar's dot for **Start/Stop recording**, **Pause/Resume**, **Open
+Meeting AI**, **Meetings** (past meetings), **New** and **Quit Meeting AI…**
+(which stops the service, not just the recording). Beside the dot, one chip
+at most says **Paused**, **Mic off** or **Sys off**, that an answer is ready,
+or **Cloud** when chat or speech leaves this machine.
 
 ## Modes
 
@@ -334,6 +343,16 @@ The Library lists a meeting's screenshots beside its notes, where you can previe
 | Toggle microphone | `SUPER + ALT + SHIFT + M` |
 | Toggle system audio | `SUPER + ALT + S` |
 | Region screenshot | `SUPER + ALT + SHIFT + S` |
+| Catch me up on the last 5 minutes | `SUPER + ALT + SHIFT + U` |
+| Ask about what was just said | `SUPER + ALT + SHIFT + Q` |
+| Bookmark this moment | `SUPER + ALT + SHIFT + K` |
+| Past meetings | `SUPER + ALT + SHIFT + L` |
+| Pause or resume recording | `SUPER + ALT + SHIFT + H` |
+
+Catch-up and ask open the overlay at the answer. The catch-up window is
+`settings.catchUpMinutes` (1 to 60). Each key runs
+`omarchy-shell meetingai <catchUp|askRecent|bookmark|meetings|pause>`, and
+any key can be set to null under `keybindings`.
 
 Inside the overlay: `1`, `2`, `3` send a suggestion; `Escape` closes a
 dialog, then a drawer, then the overlay; everything is reachable with `Tab`.
@@ -614,8 +633,12 @@ attribute set of string
 
 
 
-Hyprland keys, written to ` ~/.config/hypr/meetingai-binds.lua `\.
-Load it from bindings\.lua with ` pcall(require, "hypr.meetingai-binds") `\.
+Hyprland keys, written to ` ~/.config/hypr/meetingai-binds.lua `:
+overlay, record, stop, mic, system, screenshot, catchup (catch me up on
+the last minutes), ask (about what was just said), bookmark (this
+moment), meetings (past meetings) and pause (pause or resume)\.
+Load it from bindings\.lua with ` pcall(require, "hypr.meetingai-binds") `;
+activation prints that line once when bindings\.lua lacks it\.
 Set an entry to null to drop it\.
 
 
@@ -629,8 +652,13 @@ attribute set of (null or string)
 
 ```nix
 {
+  ask = "SUPER + ALT + SHIFT + Q";
+  bookmark = "SUPER + ALT + SHIFT + K";
+  catchup = "SUPER + ALT + SHIFT + U";
+  meetings = "SUPER + ALT + SHIFT + L";
   mic = "SUPER + ALT + SHIFT + M";
   overlay = "SUPER + ALT + M";
+  pause = "SUPER + ALT + SHIFT + H";
   record = "SUPER + ALT + R";
   screenshot = "SUPER + ALT + SHIFT + S";
   stop = "SUPER + ALT + SHIFT + R";
@@ -923,6 +951,27 @@ Name sessions from the calendar (read-only, through ` gog `; off by default)\.
 
 *Type:*
 null or boolean
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
+## programs\.nixarchy-meetingai\.settings\.catchUpMinutes
+
+
+
+Minutes of the meeting the catch-up key summarises (default 5)\.
+
+
+
+*Type:*
+null or integer between 1 and 60 (both inclusive)
 
 
 

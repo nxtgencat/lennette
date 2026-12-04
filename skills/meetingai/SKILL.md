@@ -28,6 +28,8 @@ cannot break the shell quoting. Replace `<words>` and `<id>` with the value.
 - **Transcript** (200 lines at a time):
   `nixarchy-meetingai ctl --agent transcript.get "$(jq -nc --arg m '<id>' '{meeting:$m,limit:200}')" | jq 'if .ok then .data else error(.error) end'`;
   for more, add `after_line:<n>` with `n` the last `line` number returned.
+  Rows come in arrival order, so mic and system lines can interleave out of time order: keep
+  the last row's `line` as the cursor, and sort by `t0` when you need time order.
 - **The meeting happening now:**
   `nixarchy-meetingai ctl --agent state.get | jq 'if .ok then .data else error(.error) end'`, and
   `nixarchy-meetingai ctl --agent now.get | jq 'if .ok then .data else error(.error) end'`, and

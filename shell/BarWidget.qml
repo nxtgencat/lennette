@@ -9,7 +9,7 @@ import qs.Ui
 
 // Meeting AI bar indicator: a dot and timer while recording (dim dot = maybe a call, outlined dot =
 // a call nobody is recording, with a "Take notes?" chip). Click opens a small menu
-// (New / Restore / Stop Meeting AI); stopping asks for confirmation.
+// (Start/Stop, Pause, Open, Meetings, New, Quit); quitting asks for confirmation.
 BarWidget {
     id: root
     moduleName: "nixarchy.meetingai"
@@ -20,7 +20,8 @@ BarWidget {
 
     readonly property string timer: {
         if (!client.recording || !client.state.since) return "";
-        var s = Math.max(0, Math.floor((root.now - client.state.since) / 1000));
+        var end = client.state.paused === true && client.state.paused_at ? client.state.paused_at : root.now;   // frozen while paused
+        var s = Math.max(0, Math.floor((end - client.state.since - (Number(client.state.paused_ms) || 0)) / 1000));
         var m = Math.floor(s / 60);
         return m + ":" + (s % 60 < 10 ? "0" : "") + (s % 60);
     }
@@ -37,6 +38,7 @@ BarWidget {
 
     Connections {
         target: client
+        function onAnswerDone() { if (!BarState.overlayOpen) BarState.answerUnseen = true; }
         function onStateChanged() {
             var h = client.state.handoff;
             if (!root.stateSeen) {
@@ -97,8 +99,34 @@ BarWidget {
     function choose(cmd) {
         root.menuOpen = false;
         root.confirmQuit = false;
-        if (cmd === "restore") root.run("omarchy-shell meetingai toggle");
+        if (cmd === "open") root.run("omarchy-shell meetingai toggle");
+        else if (cmd === "meetings") root.run("omarchy-shell meetingai meetings");
+        else if (cmd === "record.stop") client.send(cmd, { reason: "bar" });
+        else if (cmd === "record.pause") client.send(cmd, { on: client.state.paused !== true });
         else client.send(cmd, {});
+    }
+
+    // The menu per state: Start / Stop and Pause only make sense one way round; New only when idle.
+    readonly property var menuModel: {
+        var m = client.recording
+            ? [{ label: "Stop recording", cmd: "record.stop" }, { label: client.state.paused === true ? "Resume" : "Pause", cmd: "record.pause" }]
+            : [{ label: "Start recording", cmd: "record.start" }];
+        m.push({ label: "Open Meeting AI", cmd: "open" }, { label: "Meetings", cmd: "meetings" });
+        if (!client.recording) m.push({ label: "New", cmd: "session.new" });
+        m.push({ label: "Quit Meeting AI\u2026", cmd: "ask-quit" });
+        return m;
+    }
+
+    // At most one small status chip, never beside an action chip. Priority: Paused, Mic/Sys off, Answer ready, Cloud.
+    readonly property bool actionChip: root.stopping !== null || root.inactive !== null || root.offering
+    readonly property string statusText: {
+        if (root.actionChip) return "";
+        var st = client.state;
+        if (client.recording && st.paused === true) return "Paused";
+        if (client.recording && (st.mic === false || st.system === false)) return st.mic === false && st.system === false ? "Mic + Sys off" : st.mic === false ? "Mic off" : "Sys off";
+        if (BarState.answerUnseen) return "Answer ready";
+        if (client.recording && st.cloud === true) return "Cloud";
+        return "";
     }
 
     Row {
@@ -138,6 +166,28 @@ BarWidget {
             font.bold: true
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
+        }
+        Rectangle {   // paused, a source off, an unseen answer, or cloud processing: one at a time
+            objectName: "statusChip"
+            visible: root.statusText !== ""
+            anchors.verticalCenter: parent.verticalCenter
+            width: statusLabel.implicitWidth + Style.spacing.sm * 2
+            height: statusLabel.implicitHeight + Style.spacing.xs * 2
+            radius: height / 2
+            color: "transparent"
+            border.width: 1
+            border.color: Commons.Color.bar.text
+            Accessible.role: Accessible.StaticText
+            Accessible.name: root.statusText
+            Text {
+                id: statusLabel
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: root.statusText
+                color: Commons.Color.bar.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+            }
         }
         Rectangle {   // the daemon is about to stop the notes: click keeps them
             objectName: "stopChip"
@@ -257,7 +307,7 @@ BarWidget {
             spacing: Style.spacing.xs
 
             Repeater {
-                model: [{ label: "New", cmd: "session.new" }, { label: "Restore", cmd: "restore" }, { label: "Stop Meeting AI\u2026", cmd: "ask-quit" }]
+                model: root.menuModel
                 Button {
                     required property var modelData
                     width: col.width
@@ -275,8 +325,8 @@ BarWidget {
             anchors.fill: parent
             opened: root.confirmQuit
             z: 10
-            message: client.recording ? "Stop Meeting AI? The recording in progress is finished first and its notes are written." : "Stop Meeting AI? The daemon exits; nothing is recorded until it starts again."
-            confirmText: "Stop"
+            message: client.recording ? "Quit Meeting AI? The recording in progress is finished first and its notes are written." : "Quit Meeting AI? The daemon exits; nothing is recorded until it starts again."
+            confirmText: "Quit"
             background: Commons.Color.popups.background
             onCanceled: { root.confirmQuit = false; root.menuOpen = false; }
             onConfirmed: root.choose("quit")

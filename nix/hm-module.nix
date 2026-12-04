@@ -54,6 +54,7 @@ let
     smart_follow_ups = smartFollowUps;
     auto_record_on_call = autoRecordOnCall;
     inactivity_stop_minutes = inactivityStopMinutes;
+    catch_up_minutes = catchUpMinutes;
     export_folder = exportFolder;
     calendar_enabled = calendarEnabled;
     speech_provider = speechProvider;
@@ -89,6 +90,20 @@ let
   ) "NIXARCHY_MEETINGAI_DEEPGRAM_KEY_FILE=${cfg.deepgram.keyFile}"
   ++ lib.mapAttrsToList (n: v: "${n}=${v}") cfg.extraEnvironment;
 
+  defaultKeybindings = {
+    overlay = "SUPER + ALT + M";
+    record = "SUPER + ALT + R";
+    stop = "SUPER + ALT + SHIFT + R";
+    mic = "SUPER + ALT + SHIFT + M";
+    system = "SUPER + ALT + S";
+    screenshot = "SUPER + ALT + SHIFT + S";
+    catchup = "SUPER + ALT + SHIFT + U";
+    ask = "SUPER + ALT + SHIFT + Q";
+    bookmark = "SUPER + ALT + SHIFT + K";
+    meetings = "SUPER + ALT + SHIFT + L";
+    pause = "SUPER + ALT + SHIFT + H";
+  };
+
   # option name -> [ description command ]
   keys = {
     overlay = [
@@ -114,6 +129,26 @@ let
     screenshot = [
       "Meeting AI: screenshot"
       "${bin} ctl screenshot.capture '{\"region\":true}'"
+    ];
+    catchup = [
+      "Meeting AI: catch me up"
+      "omarchy-shell meetingai catchUp"
+    ];
+    ask = [
+      "Meeting AI: ask about what was just said"
+      "omarchy-shell meetingai askRecent"
+    ];
+    bookmark = [
+      "Meeting AI: bookmark this moment"
+      "omarchy-shell meetingai bookmark"
+    ];
+    meetings = [
+      "Meeting AI: past meetings"
+      "omarchy-shell meetingai meetings"
+    ];
+    pause = [
+      "Meeting AI: pause or resume recording"
+      "omarchy-shell meetingai pause"
     ];
   };
 
@@ -258,6 +293,7 @@ in
       smartFollowUps = nullable bool "Suggest follow-up questions.";
       autoRecordOnCall = nullable bool "Start recording when a call begins.";
       inactivityStopMinutes = nullable (lib.types.ints.between 0 240) "Stop notes after this many minutes with no sound (0 is off).";
+      catchUpMinutes = nullable (lib.types.ints.between 1 60) "Minutes of the meeting the catch-up key summarises (default 5).";
       exportFolder = nullable str "Folder for exported meeting notes, screenshots and documents (plain files; readable by you only).";
       calendarEnabled = nullable bool "Name sessions from the calendar (read-only, through `gog`; off by default).";
       speechProvider = nullable str "Speech-to-text provider (`parakeet-local` (the default), `deepgram-stt`, or `openai-compatible-stt`).";
@@ -333,17 +369,16 @@ in
 
     keybindings = lib.mkOption {
       type = lib.types.attrsOf (lib.types.nullOr lib.types.str);
-      default = {
-        overlay = "SUPER + ALT + M";
-        record = "SUPER + ALT + R";
-        stop = "SUPER + ALT + SHIFT + R";
-        mic = "SUPER + ALT + SHIFT + M";
-        system = "SUPER + ALT + S";
-        screenshot = "SUPER + ALT + SHIFT + S";
-      };
+      # Merged per key below, so setting one key keeps the others.
+      default = { };
+      defaultText = lib.literalExpression (lib.generators.toPretty { } defaultKeybindings);
       description = ''
-        Hyprland keys, written to {file}`~/.config/hypr/meetingai-binds.lua`.
-        Load it from bindings.lua with `pcall(require, "hypr.meetingai-binds")`.
+        Hyprland keys, written to {file}`~/.config/hypr/meetingai-binds.lua`:
+        overlay, record, stop, mic, system, screenshot, catchup (catch me up on
+        the last minutes), ask (about what was just said), bookmark (this
+        moment), meetings (past meetings) and pause (pause or resume).
+        Load it from bindings.lua with `pcall(require, "hypr.meetingai-binds")`;
+        activation prints that line once when bindings.lua lacks it.
         Set an entry to null to drop it.
       '';
     };
@@ -446,7 +481,17 @@ in
       }
     ];
 
-    programs = lib.optionalAttrs hasPlugins {
+    # Omarchy has no plugin hook for binds, and bindings.lua is the user's file: only say what to add.
+    home.activation.meetingaiBindsHint = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      if [ -f "$HOME/.config/hypr/bindings.lua" ] && ! grep -q 'hypr.meetingai-binds' "$HOME/.config/hypr/bindings.lua"; then
+        echo 'nixarchy-meetingai: add  pcall(require, "hypr.meetingai-binds")  to ~/.config/hypr/bindings.lua for its keys'
+      fi
+    '';
+
+    programs = {
+      nixarchy-meetingai.keybindings = lib.mapAttrs (_: lib.mkDefault) defaultKeybindings;
+    }
+    // lib.optionalAttrs hasPlugins {
       nixarchy.plugins = lib.mkMerge [
         (lib.mkIf cfg.plugin.enable { "nixarchy.meetingai".src = plugin; })
         # Keyed by the id in its manifest, as owners declare it; mkDefault lets their entry win, so it is never added twice.

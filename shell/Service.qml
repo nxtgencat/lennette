@@ -156,6 +156,13 @@ Item {
                 if (r.ok && r.data) client.copy(String(r.data.text));
                 else Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", "These notes stay on this machine; nothing was copied."]);
             });
+        } else if (what === "discard") {
+            client.send("session.discard", { id: meeting }, function(r) {
+                var e = String(r.error || "");
+                if (r.ok || e.indexOf("not_discardable:") === 0) return;   // gone, or the daemon says keep it
+                if (e.indexOf("needs_confirmation:") === 0) { if (root.shell) root.shell.summon("nixarchy.meetingai", JSON.stringify({ meeting: meeting })); return; }
+                Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", e]);
+            });
         }
     }
 
@@ -167,9 +174,17 @@ Item {
         notifier.createObject(root, { command: command, running: true, actions: canCopy ? ["open", "copy"] : ["open"], meeting: meeting });
     }
 
+    // The event carries the id only: the title comes from session.list when the meeting is in its newest rows.
+    function offerDiscard(meeting) {
+        client.send("session.list", {}, function(r) {
+            var row = r.ok && Array.isArray(r.data) ? r.data.find(function(s) { return s.kind === "meeting" && String(s.id) === String(meeting); }) : null;
+            root.offer((row ? String(row.title) : "This session") + " looks like it wasn't a meeting.", "discard", "Discard", 0, meeting);
+        });
+    }
+
     function offer(body, action, label, key, meeting, timeoutMs, handoff) {
         var command = ["notify-send", "-a", "nixarchy-meetingai", "-A", action + "=" + label];
-        if (action !== "no" && action !== "keep") command.push("-A", "no=Not now");
+        if (action !== "no" && action !== "keep") command.push("-A", "no=" + (action === "discard" ? "Keep" : "Not now"));
         if (timeoutMs !== undefined) command.push("-t", String(timeoutMs));
         command.push("nixarchy-meetingai", body);
         var p = notifier.createObject(root, {
@@ -203,6 +218,7 @@ Item {
 
     Connections {
         target: client
+        function onMeetingDiscardable(meeting) { root.offerDiscard(meeting); }
         function onSettingsReadyChanged() {
             if (client.settingsReady && root.waiting) root.react();
         }
@@ -257,6 +273,24 @@ Item {
         }
     }
 
+    function notifyError(text) { Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", String(text)]); }
+    // A key command for the current recording; the answer view opens on success, errors become a notification.
+    function ask(cmd, args) {
+        client.send(cmd, args, function(r) {
+            if (r.ok) { if (root.shell) root.shell.summon("nixarchy.meetingai", "{\"view\":\"answer\"}"); }
+            else root.notifyError(r.error || "request failed");
+        });
+    }
+    function catchUp() { root.ask("chat.catch_up", {}); }
+    function askRecent() { root.ask("chat.ask_recent", {}); }
+    function bookmark() {
+        client.send("bookmark.now", {}, function(r) { root.notifyError(r.ok ? "Bookmarked" : (r.error || "request failed")); });
+    }
+    function meetings() { if (root.shell) root.shell.summon("nixarchy.meetingai", "{\"library\":\"restore\"}"); }
+    function pause() {
+        client.send("record.pause", { on: client.state.paused !== true }, function(r) { if (!r.ok) root.notifyError(r.error || "request failed"); });
+    }
+
     // omarchy-shell meetingai toggle
     IpcHandler {
         target: "meetingai"
@@ -268,6 +302,11 @@ Item {
         function show(): string {
             return root.shell && root.shell.summon("nixarchy.meetingai", "{}") ? "ok" : "unavailable";
         }
+        function catchUp(): string { root.catchUp(); return "ok"; }
+        function askRecent(): string { root.askRecent(); return "ok"; }
+        function bookmark(): string { root.bookmark(); return "ok"; }
+        function meetings(): string { root.meetings(); return "ok"; }
+        function pause(): string { root.pause(); return "ok"; }
         function toggle(): string {
             return root.shell && root.shell.toggle("nixarchy.meetingai", "{}") ? "ok" : "unavailable";
         }
