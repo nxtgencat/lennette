@@ -93,6 +93,8 @@ impl Transition {
 /// Async callers enter through `spawn_blocking`.
 #[derive(Default)]
 pub struct PauseGate {
+    /// Held by a whole `record.pause` command, from its state check until it publishes.
+    pub command: tokio::sync::Mutex<()>,
     /// Mirrors `Transition::paused` for lock-free reads (queue pushes, the capture loop).
     paused: AtomicBool,
     generation: AtomicU64,
@@ -276,6 +278,14 @@ struct CpalWorker {
     worker: Option<JoinHandle<()>>,
     /// Stopped by a pause: read with the worker's health under this worker's lock.
     held: bool,
+}
+
+impl Drop for CpalWorker {
+    /// Whoever drops a worker (its owner, or a reopen that lost a race with teardown) ends its
+    /// stream thread; none outlives its handle.
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl CpalWorker {
@@ -745,6 +755,31 @@ fn pulse_source_names() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_cpal_worker_ends_its_stream_thread() {
+        let gate: Gate = Arc::new((Mutex::new(Phase::Live("fake".into())), Condvar::new()));
+        let ended = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (gate, ended) = (Arc::clone(&gate), Arc::clone(&ended));
+            thread::spawn(move || {
+                let mut phase = lock_phase(&gate);
+                while !matches!(*phase, Phase::Stop) {
+                    phase = gate.1.wait(phase).unwrap_or_else(PoisonError::into_inner);
+                }
+                ended.store(true, Ordering::SeqCst);
+            })
+        };
+        drop(CpalWorker {
+            gate,
+            worker: Some(worker),
+            held: false,
+        });
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "the stream thread outlived its worker"
+        );
+    }
 
     #[test]
     fn queue_evicts_oldest_and_drains_in_order() {

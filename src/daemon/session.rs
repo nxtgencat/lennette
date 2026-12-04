@@ -624,6 +624,9 @@ pub struct Daemon {
     /// Tests: the capture open fails the way a panicked blocking task does.
     #[cfg(test)]
     fail_open: AtomicBool,
+    /// Tests: a pause or resume waits here after changing capture, before publishing.
+    #[cfg(test)]
+    pause_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
     chunk_panic: AtomicBool,
     /// The session's candidate is local-only: only ollama, parakeet-local and a loopback openai-compatible-stt may be used.
@@ -1610,6 +1613,8 @@ impl Daemon {
             #[cfg(test)]
             fail_open: AtomicBool::new(false),
             #[cfg(test)]
+            pause_hold: Mutex::new(None),
+            #[cfg(test)]
             chunk_panic: AtomicBool::new(false),
             local_only: AtomicBool::new(false),
             locked: Mutex::new(Vec::new()),
@@ -2058,11 +2063,25 @@ impl Daemon {
             if !Self::recording_live(&g) {
                 return Err("Not recording".into());
             }
+            g.recording.as_ref().unwrap().pause.clone()
+        };
+        // One pause command per recording at a time, from the state check to publishing it: a
+        // slower earlier command can never publish over a later one.
+        let _command = gate.command.lock().await;
+        {
+            let g = self.inner.lock();
+            if !g
+                .recording
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(&r.pause, &gate))
+                || !Self::recording_live(&g)
+            {
+                return Err("Not recording".into());
+            }
             if on == Self::paused(&g) {
                 return Ok(self.state_value(&g));
             }
-            g.recording.as_ref().unwrap().pause.clone()
-        };
+        }
         // Pause stops capture (the parec process, the microphone stream) and resume starts it
         // afresh; both block, so off the daemon lock and the async runtime. The gate's
         // transition lock serializes them with teardown and source changes.
@@ -2072,6 +2091,13 @@ impl Daemon {
                 .await
                 .map_err(|e| e.to_string())?
         };
+        #[cfg(test)]
+        {
+            let hold = self.pause_hold.lock().take();
+            if let Some(hold) = hold {
+                let _ = hold.await;
+            }
+        }
         let mut g = self.inner.lock();
         // Commit only to the recording whose capture this changed.
         if !g
@@ -4939,9 +4965,7 @@ impl Daemon {
                 if let Some(mut s) = session.take() {
                     // Teardown under the transition lock: waits for a resume in progress, and no
                     // later transition can reopen a source.
-                    if let Some(gate) = pause_gate.clone() {
-                        let _ = tokio::task::spawn_blocking(move || gate.close()).await;
-                    }
+                    Self::close_capture(pause_gate.as_ref()).await;
                     // A pause this tick has not applied yet must still hold back its audio.
                     self.sync_pause(&mut s, &mut pause_seen);
                     events = s.stop();
@@ -4958,6 +4982,7 @@ impl Daemon {
                         }
                         Err(error) => {
                             self.error(format!("Could not change system audio: {error}"));
+                            Self::close_capture(pause_gate.as_ref()).await;
                             // The session is gone; the closing path still drains the transcriber.
                             stop.store(true, Ordering::Relaxed);
                             continue;
@@ -4975,6 +5000,7 @@ impl Daemon {
                         }
                         Err(error) => {
                             self.error(format!("Could not change system audio: {error}"));
+                            Self::close_capture(pause_gate.as_ref()).await;
                             stop.store(true, Ordering::Relaxed);
                             continue;
                         }
@@ -5009,7 +5035,9 @@ impl Daemon {
                                 self.error(error.to_string());
                                 done = true;
                             }
-                            let _ = session.take().map(|mut s| s.stop());
+                            if let Some(s) = session.take() {
+                                let _ = Self::teardown_capture(pause_gate.as_ref(), s).await;
+                            }
                             break;
                         }
                     }
@@ -5040,7 +5068,9 @@ impl Daemon {
                             if !closing {
                                 self.error("The speech stream ended unexpectedly. Recording stopped; start again to reconnect.");
                             }
-                            let _ = session.take().map(|mut s| s.stop());
+                            if let Some(s) = session.take() {
+                                let _ = Self::teardown_capture(pause_gate.as_ref(), s).await;
+                            }
                             done = true;
                             break;
                         }
@@ -5055,8 +5085,29 @@ impl Daemon {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
+        // A stream failure ends the loop with capture still open: tear it down the same way.
+        if let Some(s) = session.take() {
+            let _ = Self::teardown_capture(pause_gate.as_ref(), s).await;
+        }
         drop(live);
         self.finish_recording(&meeting).await;
+    }
+
+    /// Close the recording's pause gate (waiting for a transition in progress), so no pause or
+    /// resume can reopen a source once its owner starts tearing it down.
+    async fn close_capture(gate: Option<&Arc<crate::audio::microphone::PauseGate>>) {
+        if let Some(gate) = gate.cloned() {
+            let _ = tokio::task::spawn_blocking(move || gate.close()).await;
+        }
+    }
+
+    /// Every capture teardown goes through here: close the gate, then stop the devices.
+    async fn teardown_capture(
+        gate: Option<&Arc<crate::audio::microphone::PauseGate>>,
+        mut session: ListenSession,
+    ) -> Vec<SessionEvent> {
+        Self::close_capture(gate).await;
+        session.stop()
     }
 
     /// Bring the capture session up to the daemon's pause state. The generation, not the flag,
@@ -16357,6 +16408,90 @@ cat "$0.json"
             assert!(!g.recording.as_ref().unwrap().pause.paused());
         }
         d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_slow_pause_never_publishes_over_a_later_resume() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let gate = d.inner.lock().recording.as_ref().unwrap().pause.clone();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        *d.pause_hold.lock() = Some(hold);
+        let call = |on: bool| {
+            let d = d.clone();
+            tokio::spawn(async move { d.handle("record.pause", json!({"on": on}), None).await })
+        };
+        // The first Pause stops capture, then is slow to publish.
+        let first = call(true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let second = call(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let resume = call(false);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        release.send(()).unwrap();
+        for task in [first, second, resume] {
+            let _ = task.await.unwrap();
+        }
+        let shown = d.state_value(&d.inner.lock())["paused"].as_bool().unwrap();
+        assert_eq!(
+            shown,
+            gate.paused(),
+            "the bar shows a pause state capture is not in"
+        );
+        assert!(!shown, "the last command was Resume");
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_speech_stream_tears_capture_down_through_the_gate() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(ws); // the speech service goes away mid-recording
+        });
+        let d = daemon();
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate = crate::audio::microphone::PauseGate::new();
+        {
+            let mut g = d.inner.lock();
+            g.meeting_id = Some("dropped".into());
+            g.recording = Some(Recording {
+                started: Instant::now(),
+                since_ms: now_ms(),
+                stop: stop.clone(),
+                speech: None,
+                local: false,
+                for_call: false,
+                call_class: String::new(),
+                call_identity: None,
+                kept: false,
+                handled_since: None,
+                paused_at: None,
+                paused: Duration::ZERO,
+                pause: gate.clone(),
+                signal: false,
+                pre: None,
+            });
+        }
+        let (capture, _queue) = crate::speech::session::ListenSession::with_test_mic(None);
+        let mut speech = ProviderConfig::new("deepgram-stt", "test-key", "nova-3");
+        speech.base_url = format!("http://{address}/v1/listen");
+        let task = tokio::spawn(d.clone().recording_task(
+            Some(capture),
+            Some(speech),
+            stop,
+            "dropped".into(),
+        ));
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .unwrap()
+            .unwrap();
+        peer.await.unwrap();
+        // Closed: no later resume can reopen what the failure tore down.
+        assert!(gate.set(false).is_err() && gate.set(true).is_err());
     }
 
     #[tokio::test]

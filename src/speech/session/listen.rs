@@ -379,7 +379,7 @@ impl ListenSession {
         match SystemAudio::start(self.output_device.as_deref()) {
             Ok(sys_handle) => {
                 if let Some((t, gate)) = lock {
-                    let (queue, hook) = sys_handle.pause_link();
+                    let (queue, hook) = sys_handle.pause_link(gate);
                     t.attach(gate, &queue, hook);
                 }
                 let _ = sys_handle.take(usize::MAX);

@@ -72,6 +72,9 @@ pub struct SystemAudio {
     /// The recorder program and the device it records now (the follower updates it).
     program: String,
     device: Arc<Mutex<String>>,
+    /// The recording's pause gate, once attached: the default-output watcher replaces the
+    /// recorder only under its transition lock.
+    gate: Arc<Mutex<Option<std::sync::Weak<super::microphone::PauseGate>>>>,
 }
 
 fn spawn_recorder(
@@ -218,6 +221,7 @@ impl SystemAudio {
         let stop = Arc::new(AtomicBool::new(false));
         let recorder = Arc::clone(&audio.recorder);
         let recorded = Arc::clone(&audio.device);
+        let gate_slot = Arc::clone(&audio.gate);
         let samples = Arc::clone(&audio.samples);
         let moved = Arc::clone(&audio.moved);
         let swapped = Arc::clone(&audio.swapped);
@@ -234,15 +238,14 @@ impl SystemAudio {
                         break 'watch;
                     }
                 }
-                if recorder.lock().is_ok_and(|recorder| recorder.held) {
-                    continue; // stopped on purpose; resume starts the next recorder
-                }
-                let alive = recorder.lock().is_ok_and(|mut recorder| {
-                    recorder
-                        .child
-                        .try_wait()
-                        .is_ok_and(|status| status.is_none())
-                });
+                let held = recorder.lock().is_ok_and(|recorder| recorder.held);
+                let alive = held
+                    || recorder.lock().is_ok_and(|mut recorder| {
+                        recorder
+                            .child
+                            .try_wait()
+                            .is_ok_and(|status| status.is_none())
+                    });
                 // A dead recorder usually means its sink vanished: ask for the new default at once.
                 let due = !alive || Instant::now() >= next_probe;
                 let selected = if due {
@@ -252,45 +255,84 @@ impl SystemAudio {
                     None
                 };
                 let target = selected.unwrap_or_else(|| current_sink.clone());
+                let follow_paused = |current_sink: &mut String| {
+                    // Paused: follow the default output without recording it; resume opens it.
+                    if target != *current_sink {
+                        *recorded
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            monitor_id(&target);
+                        current_sink.clone_from(&target);
+                    }
+                };
+                if held {
+                    follow_paused(&mut current_sink);
+                    continue;
+                }
                 if alive && target == current_sink {
                     continue;
                 }
-                // Spawning includes a 200 ms wait, so it must stay outside the lock.
-                match spawn_recorder(&program, &monitor_id(&target), Arc::clone(&samples), false) {
-                    Ok(new) => {
-                        // Before the handover, so a slow lookup cannot delay the notice (and its echo-gate reset).
-                        let label = (target != current_sink).then(|| describe(&target));
-                        let live = Arc::clone(&new.live);
-                        let old = {
-                            let mut recorder = recorder
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if recorder.held {
-                                // A pause came while this one started: it must not record.
-                                drop(recorder);
-                                let mut new = new;
-                                new.stop();
-                                continue;
+                let replace = |current_sink: &mut String| -> bool {
+                    match spawn_recorder(
+                        &program,
+                        &monitor_id(&target),
+                        Arc::clone(&samples),
+                        false,
+                    ) {
+                        Ok(new) => {
+                            // Before the handover, so a slow lookup cannot delay the notice (and its echo-gate reset).
+                            let label = (target != *current_sink).then(|| describe(&target));
+                            let live = Arc::clone(&new.live);
+                            let old = {
+                                let mut recorder = recorder
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if recorder.held {
+                                    drop(recorder);
+                                    drop(new); // a paused recorder is never replaced by a live one
+                                    return true;
+                                }
+                                *recorded
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    monitor_id(&target);
+                                std::mem::replace(&mut *recorder, new)
+                            };
+                            drop(old);
+                            if let Some(label) = label {
+                                *moved
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(label);
+                                current_sink.clone_from(&target);
                             }
-                            *recorded
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                monitor_id(&target);
-                            std::mem::replace(&mut *recorder, new)
-                        };
-                        let mut old = old;
-                        old.stop();
-                        if let Some(label) = label {
-                            *moved
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(label);
-                            current_sink = target;
+                            swapped.store(true, Ordering::Release);
+                            live.store(true, Ordering::Release);
+                            true
                         }
-                        swapped.store(true, Ordering::Release);
-                        live.store(true, Ordering::Release);
+                        Err(_) => alive,
                     }
-                    Err(_) if !alive => break,
-                    Err(_) => {}
+                };
+                let gate = gate_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade);
+                // Under the recording's transition lock: a pause cannot complete between this
+                // check and the new recorder starting, and while paused nothing is started.
+                let keep_watching = match gate {
+                    Some(gate) => gate.with_lock(|t| {
+                        if t.paused() || t.closed() {
+                            follow_paused(&mut current_sink);
+                            true
+                        } else {
+                            replace(&mut current_sink)
+                        }
+                    }),
+                    None => replace(&mut current_sink),
+                };
+                if !keep_watching {
+                    break;
                 }
             }
         });
@@ -325,6 +367,7 @@ impl SystemAudio {
             swapped: Arc::new(AtomicBool::new(false)),
             program: program.to_owned(),
             device: Arc::new(Mutex::new(device.to_owned())),
+            gate: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -335,12 +378,19 @@ impl SystemAudio {
 
     /// Let a recording's pause stop this recorder (the process and its pipe) and start a fresh one.
     pub fn attach_pause(&self, gate: &Arc<super::microphone::PauseGate>) {
-        let (queue, hook) = self.pause_link();
+        let (queue, hook) = self.pause_link(gate);
         gate.attach(&queue, hook);
     }
 
     /// This recorder's queue and pause hook, for registering under a held transition lock.
-    pub(crate) fn pause_link(&self) -> (Arc<Mutex<SampleQueue>>, super::microphone::PauseHook) {
+    pub(crate) fn pause_link(
+        &self,
+        gate: &Arc<super::microphone::PauseGate>,
+    ) -> (Arc<Mutex<SampleQueue>>, super::microphone::PauseHook) {
+        *self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(gate));
         let (recorder, queue, device) = (
             Arc::downgrade(&self.recorder),
             Arc::downgrade(&self.samples),
@@ -462,6 +512,7 @@ impl SystemAudio {
             swapped: Arc::new(AtomicBool::new(false)),
             program: "true".to_owned(),
             device: Arc::new(Mutex::new(String::new())),
+            gate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -643,6 +694,35 @@ mod tests {
             .ok()
             .and_then(|t| t.trim().parse().ok())
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn while_paused_the_watcher_follows_the_output_but_starts_nothing() {
+        let (script, args) = fake_parec("pausewatch");
+        let sink = Arc::new(Mutex::new(Some("desk".to_owned())));
+        let audio = following(&script, &sink);
+        let gate = super::super::microphone::PauseGate::new();
+        audio.attach_pause(&gate);
+        wait_until(|| recorded_device(&args).is_some());
+        assert_eq!(recorded_device(&args).as_deref(), Some("desk.monitor"));
+        gate.set(true).unwrap();
+        let _ = std::fs::remove_file(&args);
+        // The default output changes during the pause; the watcher probes every 2 s.
+        *sink.lock().unwrap() = Some("headset".to_owned());
+        thread::sleep(Duration::from_millis(2_800));
+        assert_eq!(
+            recorded_device(&args),
+            None,
+            "a recorder started during the pause"
+        );
+        assert!(audio.is_running());
+        // Resume opens the output that is current now.
+        gate.set(false).unwrap();
+        wait_until(|| recorded_device(&args).is_some());
+        assert_eq!(recorded_device(&args).as_deref(), Some("headset.monitor"));
+        drop(audio);
+        let _ = std::fs::remove_file(script);
+        let _ = std::fs::remove_file(args);
     }
 
     #[test]
