@@ -19,9 +19,9 @@
   },
   "barWidget": {
     "displayName": "Meeting AI",
-    "description": "Dot and timer while notes are being taken. Click for New / Restore / Stop Meeting AI.",
+    "description": "Dot and timer while notes are being taken. Click for Start/Stop, Pause, Open, Meetings, New, Quit.",
     "category": "Productivity",
     "allowMultiple": false,
-    "defaultSection": "center"
+    "defaultSection": "right"
   }
 }

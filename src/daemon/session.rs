@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -144,8 +144,9 @@ const MANAGED_SETTINGS: [&str; 13] = [
     "meeting_context",
 ];
 /// Settings the shell shows as numbers rather than strings.
-const NUMERIC_SETTINGS: [&str; 7] = [
+const NUMERIC_SETTINGS: [&str; 8] = [
     "inactivity_stop_minutes",
+    "catch_up_minutes",
     "capture_delay_seconds",
     "text_scale",
     "overlay_x",
@@ -347,10 +348,41 @@ struct Recording {
     call_identity: Option<String>,
     kept: bool,
     handled_since: Option<f64>,
+    /// The current pause: when it began (wall clock, epoch ms) and the meeting time it began at.
+    paused_at: Option<(Instant, i64, f64)>,
+    /// Completed pauses, in total.
+    paused: Duration,
+    /// Shared with the capture producers, which drop what they read during a pause.
+    pause: Arc<crate::audio::microphone::PauseGate>,
     /// A call app or calendar event was seen at some point; it never goes back.
     signal: bool,
     /// The stored signal before this recording (a new meeting counts as 0); see `finish_recording`.
     pre: Option<i64>,
+}
+
+impl Recording {
+    /// Recording time without the pauses.
+    fn active(&self) -> Duration {
+        let end = self.paused_at.map_or_else(Instant::now, |p| p.0);
+        end.saturating_duration_since(self.started)
+            .saturating_sub(self.paused)
+    }
+}
+
+/// Counts one running turn with a remote destination, until it ends or is aborted.
+struct RemoteTurn(Arc<AtomicUsize>);
+
+impl RemoteTurn {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count.clone())
+    }
+}
+
+impl Drop for RemoteTurn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Calendar lookups for one meeting. While any is pending its row stays NULL (never discardable);
@@ -501,6 +533,8 @@ struct Inner {
     meeting_offset: f64,
     speaker_offset: i64,
     last_elapsed: f64,
+    /// Bumped by pause and resume: a screenshot that spans either is dropped.
+    pause_gen: u64,
     /// `record.tap` copy of the audio the transcriber receives.
     tap: Option<super::tap::Tap>,
     /// Last 30 s of microphone audio; time 0 is the start of the current recording.
@@ -574,6 +608,8 @@ pub struct Daemon {
     send_epoch: AtomicU64,
     autoshots_epoch: AtomicU64,
     elig_gen: AtomicU64,
+    /// Running chat turns whose provider chain can leave the machine: Cloud stays on while any runs.
+    remote_turns: Arc<AtomicUsize>,
     #[cfg(test)]
     auto_capture: Mutex<Option<AutoCapture>>,
     #[cfg(test)]
@@ -588,6 +624,9 @@ pub struct Daemon {
     /// Tests: the capture open fails the way a panicked blocking task does.
     #[cfg(test)]
     fail_open: AtomicBool,
+    /// Tests: a pause or resume waits here after changing capture, before publishing.
+    #[cfg(test)]
+    pause_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
     chunk_panic: AtomicBool,
     /// The session's candidate is local-only: only ollama, parakeet-local and a loopback openai-compatible-stt may be used.
@@ -956,16 +995,41 @@ fn plan_chain(
 /// an ollama cloud model. An empty `base_url` means the provider's default, which is loopback.
 fn stays_local(config: &ProviderConfig) -> bool {
     let loopback = (config.base_url.is_empty() && config.id != "openai-compatible-stt")
-        || reqwest::Url::parse(&config.base_url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .is_some_and(|h| {
-                h.eq_ignore_ascii_case("localhost")
-                    || h.trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            });
-    loopback && config.id != "ollama-cloud" && !config.model.to_lowercase().ends_with("-cloud")
+        || loopback_url(&config.base_url);
+    let model = config.model.to_lowercase();
+    // Ollama runs hosted models through a loopback server: `gpt-oss:120b-cloud`, `glm-4.7:cloud`.
+    loopback
+        && config.id != "ollama-cloud"
+        && !model.ends_with("-cloud")
+        && !model.ends_with(":cloud")
+}
+
+fn loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+/// Whether any provider in a chat chain, fallbacks included, sends text off this machine.
+fn chat_leaves(chain: &[ProviderConfig]) -> bool {
+    chain.iter().any(|c| !local_notes_provider(c))
+}
+
+/// Whether a recording's speech engine sends audio off this machine. `stays_local` alone is not
+/// enough: a streaming custom engine sends to its `stream_url`.
+fn speech_leaves(config: &ProviderConfig) -> bool {
+    let stream_local = config
+        .custom
+        .as_ref()
+        .filter(|c| c.streaming)
+        .is_none_or(|c| loopback_url(&c.stream_url));
+    !(local_speech(&config.id) && stays_local(config) && stream_local)
 }
 
 fn local_notes_provider(config: &ProviderConfig) -> bool {
@@ -1534,6 +1598,7 @@ impl Daemon {
             send_epoch: AtomicU64::new(0),
             autoshots_epoch: AtomicU64::new(0),
             elig_gen: AtomicU64::new(0),
+            remote_turns: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             auto_capture: Mutex::new(None),
             #[cfg(test)]
@@ -1547,6 +1612,8 @@ impl Daemon {
             auto_schedules: Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_open: AtomicBool::new(false),
+            #[cfg(test)]
+            pause_hold: Mutex::new(None),
             #[cfg(test)]
             chunk_panic: AtomicBool::new(false),
             local_only: AtomicBool::new(false),
@@ -1603,6 +1670,7 @@ impl Daemon {
                 handoff_seq: now_ms().max(0) as u64,
                 resume_meeting: None,
                 meeting_offset: 0.0,
+                pause_gen: 0,
                 speaker_offset: 0,
                 last_elapsed: 0.0,
                 tap: None,
@@ -1689,6 +1757,10 @@ impl Daemon {
             // The old transcript is still draining. The shell waits for the handoff token.
             "handoff_pending": g.handoff.as_ref().is_some_and(|h| (g.recording.is_some() || g.finishing_meeting.is_some()) && h.at.elapsed() < Duration::from_secs(120)),
             "since": g.recording.as_ref().map_or(0, |r| r.since_ms),
+            "paused": Self::paused(g),
+            "cloud": self.cloud(g),
+            "paused_ms": g.recording.as_ref().map_or(0, |r| r.paused.as_millis() as u64),
+            "paused_at": g.recording.as_ref().and_then(|r| r.paused_at).map_or(0, |p| p.1),
             "for_call": g.recording.as_ref().is_some_and(|r| r.for_call && !r.stop.load(Ordering::Relaxed)),
             "stopping": g.stopping.as_ref().map(|s| json!({"gen": s.generation, "reason": s.reason, "in_s": s.at.saturating_duration_since(Instant::now()).as_secs().saturating_add(1).min(30) as u32})),
             "inactivity_chip": g.sound.chip.map(|minutes| json!({"minutes": minutes})),
@@ -1868,7 +1940,11 @@ impl Daemon {
     /// The inactivity countdown reason due now, if any. `present == false` is unknown, never "no call".
     fn inactivity_want(g: &Inner, now: Instant) -> Option<&'static str> {
         let limit = Duration::from_secs(u64::from(g.settings.inactivity_stop_minutes) * 60);
-        if limit.is_zero() || !Self::recording_live(g) || !g.sound.frames_live(now) {
+        if limit.is_zero()
+            || !Self::recording_live(g)
+            || Self::paused(g)
+            || !g.sound.frames_live(now)
+        {
             return None;
         }
         let (mic, system) = (g.sound.idle(0, now), g.sound.idle(1, now));
@@ -1877,6 +1953,191 @@ impl Daemon {
             (true, "call") => (mic.min(system) >= limit * 3).then_some("inactivity_call"),
             _ => None,
         }
+    }
+
+    /// While recording: true when any chat provider that may be used, fallbacks included, or the
+    /// recording's speech engine leaves this machine. An empty chain is not cloud.
+    fn cloud(&self, g: &Inner) -> bool {
+        let Some(r) = g.recording.as_ref().filter(|_| Self::recording_live(g)) else {
+            return false;
+        };
+        let local = self.local_now(g);
+        let chat = [false, true]
+            .into_iter()
+            .any(|live| chat_leaves(&self.chain(&g.settings, live, local)));
+        chat || self.remote_turns.load(Ordering::Relaxed) > 0
+            || r.speech.as_ref().is_some_and(speech_leaves)
+    }
+
+    /// The current recording's latest line by start time, for the key commands.
+    fn last_line(g: &Inner, empty: &str) -> Result<String, String> {
+        let meeting = g
+            .meeting_id
+            .as_deref()
+            .filter(|_| Self::recording_live(g))
+            .ok_or_else(|| empty.to_owned())?;
+        g.db.connection()
+            .query_row(
+                "SELECT id FROM meeting_lines WHERE meeting_id=?1 ORDER BY start_time DESC, rowid DESC LIMIT 1",
+                [meeting],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| empty.to_owned())
+    }
+
+    async fn catch_up(self: &Arc<Self>, minutes: Option<u32>) -> Result<Value, String> {
+        const EMPTY: &str = "Nothing to catch up on yet";
+        let (minutes, quoted, bound) = {
+            let g = self.inner.lock();
+            Self::last_line(&g, EMPTY)?;
+            let minutes = minutes.unwrap_or(g.settings.catch_up_minutes).clamp(1, 60);
+            let meeting = g.meeting_id.clone().unwrap();
+            let epoch = self.send_epoch.load(Ordering::Relaxed);
+            let now = g.meeting_offset + g.recording.as_ref().unwrap().active().as_secs_f64();
+            let c = g.db.connection();
+            let mut q = c
+                .prepare(
+                    "SELECT who, text FROM meeting_lines WHERE meeting_id=?1 AND start_time>=?2 ORDER BY start_time, rowid",
+                )
+                .map_err(|e| e.to_string())?;
+            let lines = q
+                .query_map(
+                    rusqlite::params![meeting, now - f64::from(minutes) * 60.0],
+                    |r| {
+                        Ok(format!(
+                            "> {}: {}",
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?
+                        ))
+                    },
+                )
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            if lines.is_empty() {
+                return Err(EMPTY.into());
+            }
+            (minutes, lines.join("\n"), (meeting, epoch))
+        };
+        let text = format!(
+            "Catch me up on the last {minutes} minutes: what was discussed, decided and asked of me?\n\n{quoted}"
+        );
+        self.chat_send(
+            protocol::ChatSend {
+                text,
+                bound: Some(bound),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+    }
+
+    async fn ask_recent(self: &Arc<Self>) -> Result<Value, String> {
+        let line = Self::last_line(&self.inner.lock(), "Nothing has been said yet")?;
+        self.chat_send(
+            protocol::ChatSend {
+                text: "What does this mean, and what should I say?".into(),
+                line: Some(line),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+    }
+
+    fn bookmark_now(&self) -> Result<Value, String> {
+        let line = Self::last_line(&self.inner.lock(), "Nothing has been said yet")?;
+        self.bookmark_set(protocol::BookmarkSet {
+            line: line.clone(),
+            on: true,
+        })?;
+        Ok(json!({"line": line}))
+    }
+
+    async fn record_pause(&self, on: bool) -> Result<Value, String> {
+        let gate = {
+            let g = self.inner.lock();
+            if !Self::recording_live(&g) {
+                return Err("Not recording".into());
+            }
+            g.recording.as_ref().unwrap().pause.clone()
+        };
+        // One pause command per recording at a time, from the state check to publishing it: a
+        // slower earlier command can never publish over a later one.
+        let _command = gate.command.lock().await;
+        {
+            let g = self.inner.lock();
+            if !g
+                .recording
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(&r.pause, &gate))
+                || !Self::recording_live(&g)
+            {
+                return Err("Not recording".into());
+            }
+            if on == Self::paused(&g) {
+                return Ok(self.state_value(&g));
+            }
+        }
+        // Pause stops capture (the parec process, the microphone stream) and resume starts it
+        // afresh; both block, so off the daemon lock and the async runtime. The gate's
+        // transition lock serializes them with teardown and source changes.
+        let applied = {
+            let gate = gate.clone();
+            tokio::task::spawn_blocking(move || gate.set(on))
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        #[cfg(test)]
+        {
+            let hold = self.pause_hold.lock().take();
+            if let Some(hold) = hold {
+                let _ = hold.await;
+            }
+        }
+        let mut g = self.inner.lock();
+        // Commit only to the recording whose capture this changed.
+        if !g
+            .recording
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(&r.pause, &gate))
+        {
+            return Err("The recording changed; nothing was paused or resumed.".into());
+        }
+        if let Err(error) = applied {
+            let message = format!("{error}. The recording stays paused; try Resume again or Stop.");
+            self.error(message.clone());
+            return Err(message);
+        }
+        if !Self::recording_live(&g) || on == Self::paused(&g) {
+            return Ok(self.state_value(&g));
+        }
+        let now = Instant::now();
+        let at = g.meeting_offset + g.recording.as_ref().unwrap().active().as_secs_f64();
+        let r = g.recording.as_mut().unwrap();
+        if on {
+            r.paused_at = Some((now, now_ms(), at));
+        } else if let Some((began, ..)) = r.paused_at.take() {
+            r.paused += now.saturating_duration_since(began);
+        }
+        g.pause_gen += 1;
+        self.elig_gen.fetch_add(1, Ordering::AcqRel);
+        if on {
+            self.clear_inactivity(&mut g, "paused");
+        } else {
+            g.sound.reset(now);
+        }
+        Self::sync_auto_pause(&mut g);
+        tracing::info!(event = if on { "pause" } else { "resume" }, origin = "user");
+        self.emit_state(&g);
+        Ok(self.state_value(&g))
+    }
+
+    fn paused(g: &Inner) -> bool {
+        g.recording.as_ref().is_some_and(|r| r.paused_at.is_some())
     }
 
     fn recording_live(g: &Inner) -> bool {
@@ -1892,6 +2153,7 @@ impl Daemon {
         let limit = Duration::from_secs(u64::from(minutes) * 60);
         (minutes > 0
             && Self::recording_live(g)
+            && !Self::paused(g)
             && g.sound.frames_live(now)
             && !(g.call.present && g.call.call == "none")
             && g.sound.idle(0, now).min(g.sound.idle(1, now)) >= limit)
@@ -2648,6 +2910,7 @@ impl Daemon {
         if let Some(task) = g.follow_up_task.take() {
             task.abort();
         }
+
         if let Some(cancel) = g.cancel.take() {
             let _ = cancel.send(true);
         }
@@ -2675,7 +2938,10 @@ impl Daemon {
         args: protocol::ChatSend,
         agent: bool,
     ) -> Result<Value, String> {
-        let epoch = self.send_epoch.load(Ordering::Relaxed);
+        let epoch = args
+            .bound
+            .as_ref()
+            .map_or_else(|| self.send_epoch.load(Ordering::Relaxed), |(_, e)| *e);
         let cancelled = || Ok(json!({"turn": null, "cancelled": true}));
         let mut question = args.text.trim().to_owned();
         let mut app_request = args.app_request;
@@ -2705,18 +2971,22 @@ impl Daemon {
             };
         }
         // The screenshot is taken before the lock: grim/slurp can wait on the user.
-        let (want_capture, delay) = {
+        let (want_capture, delay, pause_gen) = {
             let mut g = self.inner.lock();
+            if args.screenshot && Self::paused(&g) {
+                return Err("Recording is paused".into());
+            }
             self.sync_profile(&mut g);
             for mut item in imported {
                 item.bytes = Vec::new(); // only candidate_attach needs them
                 context::add(&mut g.sources, item)?;
             }
             let s = &g.settings;
-            let fresh = !agent && (args.screenshot || s.use_image_on_send);
+            let fresh = !agent && (args.screenshot || s.use_image_on_send) && !Self::paused(&g);
             (
                 fresh && g.pending_capture.is_none(),
                 s.capture_delay_seconds.min(60),
+                g.pause_gen,
             )
         };
         if want_capture {
@@ -2732,7 +3002,13 @@ impl Daemon {
                 return cancelled();
             }
             match grabbed {
-                Ok(image) => self.inner.lock().pending_capture = Some(image),
+                Ok(image) => {
+                    let mut g = self.inner.lock();
+                    // A pause or resume during the capture drops it.
+                    if g.pause_gen == pause_gen {
+                        g.pending_capture = Some(image);
+                    }
+                }
                 // A failed capture must not hold up the question.
                 Err(error) => self.error(error),
             }
@@ -2761,7 +3037,7 @@ impl Daemon {
                 match base64::engine::general_purpose::STANDARD.decode(&image.base64) {
                     Ok(bytes) => {
                         let taken_at = g.recording.as_ref().map_or(0.0, |recording| {
-                            g.meeting_offset + recording.started.elapsed().as_secs_f64()
+                            g.meeting_offset + recording.active().as_secs_f64()
                         });
                         if let Err(error) = screenshots::add(
                             g.db.connection(),
@@ -2788,6 +3064,7 @@ impl Daemon {
             Some(epoch),
             app_request,
             agent,
+            args.bound.as_ref().map(|(m, _)| m.as_str()),
         )? {
             Some(turn) => Ok(json!({"turn": turn})),
             None => cancelled(),
@@ -2806,11 +3083,16 @@ impl Daemon {
         epoch: Option<u64>,
         app_request: bool,
         agent: bool,
+        meeting: Option<&str>,
     ) -> Result<Option<u64>, String> {
         let mut guard = self.inner.lock();
         let g = &mut *guard;
         if epoch.is_some_and(|e| e != self.send_epoch.load(Ordering::Relaxed)) {
             return Ok(None);
+        }
+        // Text quoted from one meeting never goes out under another meeting's privacy.
+        if meeting.is_some_and(|m| g.meeting_id.as_deref() != Some(m)) {
+            return Err("The meeting changed; ask again.".into());
         }
         if automatic && g.recording.is_none() {
             return Err("Not recording.".into());
@@ -2964,7 +3246,12 @@ impl Daemon {
         let said = Self::said_now(g);
         let me = self.clone();
         let cancel = Arc::new(cancel_rx);
+        // The turn keeps its own chain: a later settings change must not clear Cloud while it runs.
+        // Owned by the task: dropped only when it ends or its aborted future is dropped, so
+        // Cloud never clears while this turn can still send.
+        let remote = chat_leaves(&chain).then(|| RemoteTurn::new(&self.remote_turns));
         g.request = Some(tokio::spawn(async move {
+            let remote = remote;
             let result = if guarded {
                 // Interviewer answers are held back until the verdict guard has seen them.
                 let text = guard::with_retry(&said, |extra| {
@@ -2991,6 +3278,10 @@ impl Daemon {
                     .map_err(|e| e.to_string())
             };
             me.finish_turn(turn, result, automatic);
+            if remote.is_some() {
+                drop(remote);
+                me.emit_state(&me.inner.lock());
+            }
         }));
         Ok(Some(turn))
     }
@@ -3163,7 +3454,9 @@ impl Daemon {
         let turn = g.turn;
         let guarded = Self::guarded(g);
         let said = Self::said_now(g);
+        let remote = (!local_notes_provider(&config)).then(|| RemoteTurn::new(&self.remote_turns));
         g.follow_up_task = Some(tokio::spawn(async move {
+            let remote = remote;
             let result = tokio::time::timeout(
                 Duration::from_secs(25),
                 engine::stream_chat(
@@ -3186,6 +3479,10 @@ impl Daemon {
                 .filter(|t| !guarded || guard::assessment(t, &said).is_none())
                 .collect();
             me.publish_follow_ups(turn, &generated);
+            if remote.is_some() {
+                drop(remote);
+                me.emit_state(&me.inner.lock());
+            }
         }));
     }
 
@@ -3208,7 +3505,7 @@ impl Daemon {
 
     /// Name the current conversation once it has a real exchange in it.
     fn spawn_conversation_title(self: &Arc<Self>) {
-        let (config, id, body, guarded, said) = {
+        let (config, id, body, guarded, said, remote) = {
             let mut g = self.inner.lock();
             let Some(id) = g.chat.conversation_id().map(str::to_owned) else {
                 return;
@@ -3235,13 +3532,26 @@ impl Daemon {
                 return;
             }
             g.named_conversations.push(id.clone());
-            (config, id, body, Self::guarded(&g), Self::said_now(&g))
+            // The body can quote the meeting (a catch-up question): Cloud stays on while it sends.
+            let remote =
+                (!local_notes_provider(&config)).then(|| RemoteTurn::new(&self.remote_turns));
+            (
+                config,
+                id,
+                body,
+                Self::guarded(&g),
+                Self::said_now(&g),
+                remote,
+            )
         };
         let me = self.clone();
         tokio::spawn(async move {
-            if let Some(title) =
-                titling::request_title(&engine::http_client(), &config, &body).await
-            {
+            let title = titling::request_title(&engine::http_client(), &config, &body).await;
+            if remote.is_some() {
+                drop(remote);
+                me.emit_state(&me.inner.lock());
+            }
+            if let Some(title) = title {
                 let title = neutral_title(title, guarded, &said);
                 let g = me.inner.lock();
                 let _ = conversations::rename(g.db.connection(), &id, &title);
@@ -3324,7 +3634,7 @@ impl Daemon {
         };
         if let Some(question) = question
             && let Err(error) =
-                self.begin_send(question, None, true, false, None, None, false, false)
+                self.begin_send(question, None, true, false, None, None, false, false, None)
         {
             self.error(error);
         }
@@ -3345,6 +3655,11 @@ impl Daemon {
         let g = &mut *guard;
         match event {
             LiveEvent::Transcript(line) => {
+                let pause_point = g.recording.as_ref().and_then(|r| r.paused_at).map(|p| p.2);
+                // Paused: keep only speech that began before the pause.
+                if pause_point.is_some_and(|p| line.start + g.meeting_offset >= p) {
+                    return false;
+                }
                 let mut rolling_meeting = None;
                 let channel = usize::from(line.channel);
                 if channel == 0 {
@@ -3373,13 +3688,17 @@ impl Daemon {
                         {
                             self.cover_question(g);
                         }
-                        if AUTO_PHRASES.iter().any(|phrase| {
-                            line.text.to_lowercase().replace('’', "'").contains(phrase)
-                        }) {
+                        if pause_point.is_none()
+                            && AUTO_PHRASES.iter().any(|phrase| {
+                                line.text.to_lowercase().replace('’', "'").contains(phrase)
+                            })
+                        {
                             self.schedule_auto(g, Duration::from_secs(4));
                             self.schedule_auto(g, Duration::from_secs(10));
                         }
-                        rolling_meeting.clone_from(&g.meeting_id);
+                        if pause_point.is_none() {
+                            rolling_meeting.clone_from(&g.meeting_id);
+                        }
                     }
                     for turn in completed {
                         Self::completed_turn(g, line.channel, Some(turn));
@@ -3519,7 +3838,7 @@ impl Daemon {
                 panic!("test: chunk task panicked");
             }
             let _serial = me.notes.lock().await;
-            let (config, language) = {
+            let (config, language, remote) = {
                 let mut g = me.inner.lock();
                 if g.meeting_id.as_deref() != Some(&meeting) {
                     return;
@@ -3527,13 +3846,21 @@ impl Daemon {
                 let Ok(local) = job.local(&mut g) else {
                     return;
                 };
+                let config = me.chat_config(&g.settings, local);
+                // Taken under the lock that chose the provider: a settings change cannot clear
+                // Cloud in between, and the guard lasts until the job's request returns.
+                let remote = config
+                    .as_ref()
+                    .filter(|c| !local_notes_provider(c))
+                    .map(|_| RemoteTurn::new(&me.remote_turns));
                 (
-                    me.chat_config(&g.settings, local),
+                    config,
                     meeting_answer_language(
                         g.db.connection(),
                         &meeting,
                         &g.settings.response_language,
                     ),
+                    remote,
                 )
             };
             if let Some(config) = config {
@@ -3543,9 +3870,14 @@ impl Daemon {
                     client: Some(recap::meeting_client(local_notes_provider(&config))),
                     authorize: &|| job.authorize(&config),
                 };
-                match recap::maybe_chunk_items_checked(&me.db_path, &meeting, &provider, &language)
-                    .await
-                {
+                let outcome =
+                    recap::maybe_chunk_items_checked(&me.db_path, &meeting, &provider, &language)
+                        .await;
+                if remote.is_some() {
+                    drop(remote);
+                    me.emit_state(&me.inner.lock());
+                }
+                match outcome {
                     Err(error) => tracing::warn!(%error, "could not write a notes chunk"),
                     Ok((made, continued)) => {
                         if made {
@@ -3594,6 +3926,9 @@ impl Daemon {
     }
 
     fn auto_eligible(g: &Inner, target: &Target, present: bool) -> Result<(), &'static str> {
+        if Self::paused(g) {
+            return Err("paused");
+        }
         if !g.call.present || g.call.call != "call" {
             return Err("no_call");
         }
@@ -3970,13 +4305,7 @@ impl Daemon {
         {
             return;
         }
-        let at = g.meeting_offset
-            + g.recording
-                .as_ref()
-                .unwrap()
-                .started
-                .elapsed()
-                .as_secs_f64();
+        let at = g.meeting_offset + g.recording.as_ref().unwrap().active().as_secs_f64();
         if let Err(error) = screenshots::add(
             g.db.connection(),
             meeting,
@@ -4281,6 +4610,9 @@ impl Daemon {
                 call_identity: for_call.then(|| g.call.call_identity.clone()).flatten(),
                 kept: false,
                 handled_since: (for_call && g.call.schema >= 2).then_some(g.call.since),
+                paused_at: None,
+                paused: Duration::ZERO,
+                pause: crate::audio::microphone::PauseGate::new(),
                 // Any call reading counts here, even without a usable `since`; ownership (for_call)
                 // stays strict because it drives the automatic stop.
                 signal: for_call
@@ -4334,12 +4666,19 @@ impl Daemon {
             loaded?;
         }
         let opened = if self.capture {
+            let pause = self
+                .inner
+                .lock()
+                .recording
+                .as_ref()
+                .map(|r| r.pause.clone());
             let config = SessionConfig {
                 device,
                 system_audio: system,
                 output_device,
                 speech: speech.clone(),
                 echo_gate,
+                pause,
             };
             tokio::task::spawn_blocking(move || {
                 let (session, events) = ListenSession::start(&config);
@@ -4607,6 +4946,14 @@ impl Daemon {
         }
         let (mut closing, mut done, mut deadline) = (false, false, None);
         let mut system_on = true;
+        // A new gate starts at generation 0, so a pause made while connecting is seen below.
+        let mut pause_seen = 0;
+        let pause_gate = self
+            .inner
+            .lock()
+            .recording
+            .as_ref()
+            .map(|r| r.pause.clone());
         let mut levels = Levels::default();
         let mut last_tick = Instant::now();
         while !done {
@@ -4616,6 +4963,11 @@ impl Daemon {
                 closing = true;
                 deadline = Some(Instant::now() + Duration::from_secs(15));
                 if let Some(mut s) = session.take() {
+                    // Teardown under the transition lock: waits for a resume in progress, and no
+                    // later transition can reopen a source.
+                    Self::close_capture(pause_gate.as_ref()).await;
+                    // A pause this tick has not applied yet must still hold back its audio.
+                    self.sync_pause(&mut s, &mut pause_seen);
                     events = s.stop();
                 }
             } else if session.is_some() {
@@ -4630,7 +4982,25 @@ impl Daemon {
                         }
                         Err(error) => {
                             self.error(format!("Could not change system audio: {error}"));
+                            Self::close_capture(pause_gate.as_ref()).await;
                             // The session is gone; the closing path still drains the transcriber.
+                            stop.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
+                self.sync_pause(session.as_mut().unwrap(), &mut pause_seen);
+                if session.as_ref().unwrap().system_pending() {
+                    // Turned on during the pause: it opens now that the recording has resumed.
+                    let s = session.take().unwrap();
+                    match off_thread(s, |s| s.set_system_audio(true)).await {
+                        Ok((s, changed)) => {
+                            session = Some(s);
+                            events.extend(changed);
+                        }
+                        Err(error) => {
+                            self.error(format!("Could not change system audio: {error}"));
+                            Self::close_capture(pause_gate.as_ref()).await;
                             stop.store(true, Ordering::Relaxed);
                             continue;
                         }
@@ -4665,7 +5035,9 @@ impl Daemon {
                                 self.error(error.to_string());
                                 done = true;
                             }
-                            let _ = session.take().map(|mut s| s.stop());
+                            if let Some(s) = session.take() {
+                                let _ = Self::teardown_capture(pause_gate.as_ref(), s).await;
+                            }
                             break;
                         }
                     }
@@ -4696,7 +5068,9 @@ impl Daemon {
                             if !closing {
                                 self.error("The speech stream ended unexpectedly. Recording stopped; start again to reconnect.");
                             }
-                            let _ = session.take().map(|mut s| s.stop());
+                            if let Some(s) = session.take() {
+                                let _ = Self::teardown_capture(pause_gate.as_ref(), s).await;
+                            }
                             done = true;
                             break;
                         }
@@ -4711,8 +5085,54 @@ impl Daemon {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
+        // A stream failure ends the loop with capture still open: tear it down the same way.
+        if let Some(s) = session.take() {
+            let _ = Self::teardown_capture(pause_gate.as_ref(), s).await;
+        }
         drop(live);
         self.finish_recording(&meeting).await;
+    }
+
+    /// Close the recording's pause gate (waiting for a transition in progress), so no pause or
+    /// resume can reopen a source once its owner starts tearing it down.
+    async fn close_capture(gate: Option<&Arc<crate::audio::microphone::PauseGate>>) {
+        if let Some(gate) = gate.cloned() {
+            let _ = tokio::task::spawn_blocking(move || gate.close()).await;
+        }
+    }
+
+    /// Every capture teardown goes through here: close the gate, then stop the devices.
+    async fn teardown_capture(
+        gate: Option<&Arc<crate::audio::microphone::PauseGate>>,
+        mut session: ListenSession,
+    ) -> Vec<SessionEvent> {
+        Self::close_capture(gate).await;
+        session.stop()
+    }
+
+    /// Bring the capture session up to the daemon's pause state. The generation, not the flag,
+    /// decides: a pause that began and ended between two polls still discards what it held.
+    fn sync_pause(&self, session: &mut ListenSession, seen: &mut u64) {
+        let Some(gate) = self
+            .inner
+            .lock()
+            .recording
+            .as_ref()
+            .map(|r| r.pause.clone())
+        else {
+            return;
+        };
+        let (generation, paused) = (gate.generation(), gate.paused());
+        if generation != *seen {
+            *seen = generation;
+            if paused || session.is_paused() {
+                session.set_paused(paused);
+            } else {
+                // A whole pause came and went between polls: capture was stopped for it, so
+                // everything queued now is resumed audio. Keep it; only re-anchor the clock.
+                session.reanchor();
+            }
+        }
     }
 
     fn tap_audio(&self, samples: &[f32]) {
@@ -4801,7 +5221,7 @@ impl Daemon {
                 tap.finish();
             }
             if let Some(r) = &g.recording {
-                g.last_elapsed = g.meeting_offset + r.started.elapsed().as_secs_f64();
+                g.last_elapsed = g.meeting_offset + r.active().as_secs_f64();
             }
             self.cancel_countdown(&mut g, "finish_recording");
             g.sound = SoundClock::default();
@@ -8128,6 +8548,10 @@ impl Daemon {
                 self.delete_screenshot(a.id).await
             }
             "record.tap" => self.record_tap(&args),
+            "record.pause" => {
+                self.record_pause(parse::<protocol::RecordPause>(args)?.on)
+                    .await
+            }
             "record.toggle_mic" | "record.toggle_system" => {
                 let mut g = self.inner.lock();
                 let flag = if cmd == "record.toggle_mic" {
@@ -8140,10 +8564,26 @@ impl Daemon {
                 Ok(self.state_value(&g))
             }
             "chat.send" => self.chat_send(parse(args)?, agent).await,
+            "chat.catch_up" => {
+                self.catch_up(parse::<protocol::CatchUp>(args)?.minutes)
+                    .await
+            }
+            "chat.ask_recent" => self.ask_recent().await,
+            "bookmark.now" => self.bookmark_now(),
             "chat.cancel" => {
-                let mut g = self.inner.lock();
-                self.send_epoch.fetch_add(1, Ordering::Relaxed);
-                self.interrupt(&mut g);
+                let tasks = {
+                    let mut g = self.inner.lock();
+                    self.send_epoch.fetch_add(1, Ordering::Relaxed);
+                    let tasks = [g.request.take(), g.follow_up_task.take()];
+                    self.interrupt(&mut g);
+                    tasks
+                };
+                // Cloud may clear only once the aborted tasks (and their remote guards) are gone.
+                for task in tasks.into_iter().flatten() {
+                    task.abort();
+                    let _ = task.await;
+                }
+                self.emit_state(&self.inner.lock());
                 Ok(json!({}))
             }
             "voice.enroll" => self.voice_enroll().await,
@@ -8156,8 +8596,19 @@ impl Daemon {
             "dictate.start" => self.dictate_start(),
             "dictate.stop" => self.dictate_stop().await,
             "screenshot.capture" => {
-                let image = grab_screen(parse::<protocol::RegionArg>(args)?.region).await?;
+                let region = parse::<protocol::RegionArg>(args)?.region;
+                let pause_gen = {
+                    let g = self.inner.lock();
+                    if Self::paused(&g) {
+                        return Err("Recording is paused".into());
+                    }
+                    g.pause_gen
+                };
+                let image = grab_screen(region).await?;
                 let mut g = self.inner.lock();
+                if g.pause_gen != pause_gen {
+                    return Err("Recording is paused".into());
+                }
                 g.pending_capture = Some(image);
                 self.emit_state(&g);
                 Ok(json!({"capture": true}))
@@ -12542,6 +12993,11 @@ cat "$0.json"
             assert!(!stays_local(&cfg(bad, "llama3")), "{bad}");
         }
         assert!(!stays_local(&cfg("", "gpt-oss:120b-cloud")));
+        assert!(!stays_local(&cfg("", "glm-4.7:cloud")));
+        assert!(!stays_local(&cfg(
+            "http://127.0.0.1:11434/v1",
+            "GLM-4.7:Cloud"
+        )));
         let mut cloud = cfg("", "gpt-oss:120b");
         cloud.id = "ollama-cloud".into();
         assert!(!stays_local(&cloud));
@@ -12579,6 +13035,9 @@ cat "$0.json"
             call_identity: None,
             kept: false,
             handled_since: None,
+            paused_at: None,
+            paused: Duration::ZERO,
+            pause: crate::audio::microphone::PauseGate::new(),
             signal: false,
             pre: None,
         });
@@ -13534,6 +13993,7 @@ cat "$0.json"
                 Some(epoch),
                 false,
                 false,
+                None,
             );
             assert_eq!(turn, Ok(None), "{cmd}");
         }
@@ -15387,6 +15847,1018 @@ cat "$0.json"
         ] {
             assert!(!output.contains(secret), "{output}");
         }
+    }
+
+    /// A recording that began `back` seconds ago, now paused.
+    async fn paused_recording(back: u64) -> (Arc<Daemon>, String) {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.inner.lock().recording.as_mut().unwrap().started =
+            Instant::now() - Duration::from_secs(back);
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        let meeting = d.inner.lock().meeting_id.clone().unwrap();
+        (d, meeting)
+    }
+
+    fn spoken(text: &str, start: f64, is_final: bool) -> LiveEvent {
+        LiveEvent::Transcript(TranscriptLine {
+            channel: 1,
+            speaker: None,
+            text: text.into(),
+            is_final,
+            speech_final: is_final,
+            start,
+            end: start + 1.0,
+        })
+    }
+
+    fn line_texts(d: &Arc<Daemon>, meeting: &str) -> Vec<String> {
+        let g = d.inner.lock();
+        let mut q =
+            g.db.connection()
+                .prepare("SELECT text FROM meeting_lines WHERE meeting_id=?1 ORDER BY start_time")
+                .unwrap();
+        q.query_map([meeting], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn drain_names(rx: &mut tokio::sync::broadcast::Receiver<Value>) -> Vec<String> {
+        let mut names = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            names.push(e["event"].as_str().unwrap_or_default().to_owned());
+        }
+        names
+    }
+
+    #[tokio::test]
+    async fn pause_is_refused_when_idle_and_for_agents() {
+        let d = daemon();
+        assert_eq!(
+            d.handle("record.pause", json!({"on": true}), None)
+                .await
+                .unwrap_err(),
+            "Not recording"
+        );
+        d.handle("record.start", json!({}), None).await.unwrap();
+        for origin in ["agent", "mcp"] {
+            assert_eq!(
+                d.handle("record.pause", json!({"on": true}), Some(origin))
+                    .await
+                    .unwrap_err(),
+                "not allowed for agents"
+            );
+        }
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paused_speech_after_the_pause_point_is_dropped_before_it_kept() {
+        let (d, meeting) = paused_recording(60).await;
+        let mut rx = d.subscribe();
+        let state = d.handle("state.get", json!({}), None).await.unwrap();
+        assert_eq!(state["paused"], true);
+        assert!(state["paused_at"].as_i64().unwrap() > 0);
+        // A delayed final for speech before the pause is kept; speech after it is not.
+        d.handle_live_event(spoken("said before the pause", 10.0, true));
+        d.handle_live_event(spoken("said during the pause", 70.0, false));
+        d.handle_live_event(spoken("said during the pause", 70.0, true));
+        assert_eq!(line_texts(&d, &meeting), ["said before the pause"]);
+        let names = drain_names(&mut rx);
+        assert_eq!(
+            names.iter().filter(|n| *n == "transcript.final").count(),
+            1,
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "transcript.partial"),
+            "{names:?}"
+        );
+        // No rolling notes while paused.
+        assert!(d.inner.lock().rolling.is_empty());
+        // Resumed: the same meeting, and new speech is kept again.
+        let state = d
+            .handle("record.pause", json!({"on": false}), None)
+            .await
+            .unwrap();
+        assert_eq!(state["paused"], false);
+        assert_eq!(state["meeting"], meeting.as_str());
+        d.handle_live_event(spoken("said after resuming", 61.0, true));
+        assert_eq!(
+            line_texts(&d, &meeting),
+            ["said before the pause", "said after resuming"]
+        );
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_while_paused_keeps_only_speech_before_the_pause_and_excludes_it_from_duration() {
+        let (d, meeting) = paused_recording(60).await;
+        // Twenty seconds of pause before the stop.
+        {
+            let mut g = d.inner.lock();
+            let r = g.recording.as_mut().unwrap();
+            let p = r.paused_at.as_mut().unwrap();
+            p.0 -= Duration::from_secs(20);
+            r.started -= Duration::from_secs(20);
+        }
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        // Results drained after the stop, while still paused.
+        d.handle_live_event(spoken("last words before the pause", 30.0, true));
+        d.handle_live_event(spoken("words during the pause", 65.0, true));
+        d.finish_recording(&meeting).await;
+        assert_eq!(line_texts(&d, &meeting), ["last words before the pause"]);
+        let duration: i64 = d
+            .inner
+            .lock()
+            .db
+            .connection()
+            .query_row(
+                "SELECT duration_seconds FROM meetings WHERE id=?1",
+                [&meeting],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!((59..=61).contains(&duration), "{duration}");
+    }
+
+    #[tokio::test]
+    async fn pause_clears_inactivity_and_a_call_end_still_stops_with_a_pause_free_duration() {
+        // A call-end countdown running when the pause begins.
+        let d = daemon();
+        d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.inner.lock().recording.as_mut().unwrap().started -= Duration::from_secs(40);
+        d.on_call_reading(call_reading(2, "none", 0.0, "native"));
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        assert_eq!(reason(&d), Some("call_end"));
+        let meeting = d.inner.lock().meeting_id.clone().unwrap();
+        {
+            let mut g = d.inner.lock();
+            let r = g.recording.as_mut().unwrap();
+            r.paused_at.as_mut().unwrap().0 -= Duration::from_secs(30);
+            r.started -= Duration::from_secs(30);
+            g.stopping.as_mut().unwrap().at = Instant::now() - Duration::from_millis(1);
+        }
+        let generation = d.inner.lock().stopping.as_ref().unwrap().generation;
+        d.expire(generation);
+        assert!(
+            d.inner
+                .lock()
+                .recording
+                .as_ref()
+                .unwrap()
+                .stop
+                .load(Ordering::Relaxed)
+        );
+        d.finish_recording(&meeting).await;
+        let duration: i64 = d
+            .inner
+            .lock()
+            .db
+            .connection()
+            .query_row(
+                "SELECT duration_seconds FROM meetings WHERE id=?1",
+                [&meeting],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!((39..=41).contains(&duration), "{duration}");
+
+        // A call that ends during the pause; no inactivity countdown while paused.
+        let d = daemon();
+        d.on_call_reading(call_reading(2, "none", 0.0, "native"));
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let now = Instant::now();
+        {
+            let mut g = d.inner.lock();
+            g.sound.since = Some(now - Duration::from_secs(11 * 60));
+            g.sound.last_frame = Some(now);
+            d.start_countdown(&mut g, "inactivity");
+        }
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        assert_eq!(reason(&d), None);
+        d.inactivity_tick(now);
+        assert_eq!(reason(&d), None);
+        d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
+        d.on_call_reading(call_reading(2, "none", 0.0, "native"));
+        // The call adopted during the pause ends: its countdown still stops the meeting.
+        assert_eq!(reason(&d), Some("call_end"));
+        let generation = {
+            let mut g = d.inner.lock();
+            g.stopping.as_mut().unwrap().at = Instant::now() - Duration::from_millis(1);
+            g.stopping.as_ref().unwrap().generation
+        };
+        d.expire(generation);
+        assert!(
+            d.inner
+                .lock()
+                .recording
+                .as_ref()
+                .unwrap()
+                .stop
+                .load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn no_screenshots_while_paused_and_the_next_one_has_pause_free_time() {
+        let (d, meeting) = paused_recording(100).await;
+        assert_eq!(
+            d.handle("screenshot.capture", json!({}), None)
+                .await
+                .unwrap_err(),
+            "Recording is paused"
+        );
+        assert_eq!(
+            d.handle(
+                "chat.send",
+                json!({"text": "What is shown?", "screenshot": true}),
+                None
+            )
+            .await
+            .unwrap_err(),
+            "Recording is paused"
+        );
+        // Automatic screenshots are not eligible while paused.
+        assert_eq!(
+            Daemon::auto_eligible(&d.inner.lock(), &Target::Window(String::new()), true),
+            Err("paused")
+        );
+        // A chat capture that spans the resume is dropped.
+        let gen_before = d.inner.lock().pause_gen;
+        {
+            let mut g = d.inner.lock();
+            let r = g.recording.as_mut().unwrap();
+            r.paused_at.as_mut().unwrap().0 -= Duration::from_secs(50);
+        }
+        d.handle("record.pause", json!({"on": false}), None)
+            .await
+            .unwrap();
+        assert_ne!(d.inner.lock().pause_gen, gen_before);
+        // Pause-free time: 100 s recorded, 50 s of it paused.
+        let at = {
+            let g = d.inner.lock();
+            g.meeting_offset + g.recording.as_ref().unwrap().active().as_secs_f64()
+        };
+        assert!((49.0..52.0).contains(&at), "{at}");
+        let _ = meeting;
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[test]
+    fn cloud_covers_every_chat_fallback_and_the_actual_speech_destination() {
+        use crate::ai::catalog::custom::CustomProvider;
+        let ollama = ProviderConfig::new("ollama", "", "llama3");
+        let cli = ProviderConfig::new("claude-sub", "", "");
+        let remote = ProviderConfig::new("openai", "", "gpt");
+        assert!(!chat_leaves(&[]), "an empty chain is not cloud");
+        assert!(!chat_leaves(std::slice::from_ref(&ollama)));
+        assert!(chat_leaves(&[cli]), "a subscription CLI leaves the machine");
+        assert!(chat_leaves(&[ollama, remote]), "a remote fallback counts");
+        assert!(!speech_leaves(&ProviderConfig::new(
+            "parakeet-local",
+            "",
+            ""
+        )));
+        assert!(speech_leaves(&ProviderConfig::new(
+            "deepgram-stt",
+            "",
+            "nova-3"
+        )));
+        let stream = |url: &str| {
+            let mut c = ProviderConfig::new("custom-speech", "", "m");
+            c.custom = Some(CustomProvider {
+                streaming: true,
+                stream_url: url.into(),
+                ..CustomProvider::default()
+            });
+            c
+        };
+        assert!(!speech_leaves(&stream("ws://127.0.0.1:9000/listen")));
+        assert!(speech_leaves(&stream("wss://speech.example.com/listen")));
+    }
+
+    #[tokio::test]
+    async fn cloud_stays_on_while_a_turn_holds_a_remote_chain() {
+        let d = daemon();
+        {
+            let mut g = d.inner.lock();
+            g.meeting_id = Some("m".into());
+            g.recording = Some(Recording {
+                started: Instant::now(),
+                since_ms: 0,
+                stop: Arc::new(AtomicBool::new(false)),
+                speech: Some(ProviderConfig::new("parakeet-local", "", "")),
+                local: false,
+                for_call: false,
+                call_class: String::new(),
+                call_identity: None,
+                kept: false,
+                handled_since: None,
+                paused_at: None,
+                paused: Duration::ZERO,
+                pause: crate::audio::microphone::PauseGate::new(),
+                signal: false,
+                pre: None,
+            });
+        }
+        // Local-only now: the settings alone say local.
+        d.local_only.store(true, Ordering::Relaxed);
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], false);
+        let turn = RemoteTurn::new(&d.remote_turns);
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], true);
+        drop(turn);
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], false);
+    }
+
+    #[tokio::test]
+    async fn catch_up_text_never_reaches_another_meeting_or_a_cancelled_epoch() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let meeting = d.inner.lock().meeting_id.clone().unwrap();
+        let epoch = d.send_epoch.load(Ordering::Relaxed);
+        let bound = |m: &str, e: u64| protocol::ChatSend {
+            text: "Catch me up on the last 5 minutes".into(),
+            bound: Some((m.to_owned(), e)),
+            ..Default::default()
+        };
+        assert_eq!(
+            d.chat_send(bound("another-meeting", epoch), false)
+                .await
+                .unwrap_err(),
+            "The meeting changed; ask again."
+        );
+        let cancelled = d
+            .chat_send(bound(&meeting, epoch + 1), false)
+            .await
+            .unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ollama_cloud_tag_is_cloud_and_never_used_local_only() {
+        let hosted = ProviderConfig::new("ollama", "", "glm-4.7:cloud");
+        assert!(!local_notes_provider(&hosted));
+        assert!(chat_leaves(&[hosted]), "the chip shows Cloud");
+        let d = daemon();
+        let mut s = d.inner.lock().settings.clone();
+        s.chat_provider = "ollama".into();
+        s.chat_model = "glm-4.7:cloud".into();
+        for live in [false, true] {
+            assert!(
+                d.chain(&s, live, true)
+                    .iter()
+                    .all(|c| !c.model.ends_with(":cloud")),
+                "a local-only interview must not use a hosted Ollama model"
+            );
+        }
+        assert!(
+            d.chain(&s, false, false)
+                .iter()
+                .any(|c| c.model == "glm-4.7:cloud")
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_is_off_when_idle_and_for_a_local_only_interview() {
+        let d = daemon();
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], false);
+        let recording = |speech: &str| Recording {
+            started: Instant::now(),
+            since_ms: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+            speech: Some(ProviderConfig::new(speech, "", "")),
+            local: false,
+            for_call: false,
+            call_class: String::new(),
+            call_identity: None,
+            kept: false,
+            handled_since: None,
+            paused_at: None,
+            paused: Duration::ZERO,
+            pause: crate::audio::microphone::PauseGate::new(),
+            signal: false,
+            pre: None,
+        };
+        {
+            let mut g = d.inner.lock();
+            g.meeting_id = Some("interview".into());
+            g.recording = Some(recording("parakeet-local"));
+        }
+        // Local-only filters both chains to local providers; its speech is local.
+        d.local_only.store(true, Ordering::Relaxed);
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], false);
+        // The recording's actual speech engine decides, whatever the chat chain.
+        d.inner.lock().recording = Some(recording("deepgram-stt"));
+        assert_eq!(d.state_value(&d.inner.lock())["cloud"], true);
+    }
+
+    #[tokio::test]
+    async fn key_commands_need_a_line_and_refuse_agents() {
+        let d = daemon();
+        for (cmd, text) in [
+            ("chat.catch_up", "Nothing to catch up on yet"),
+            ("chat.ask_recent", "Nothing has been said yet"),
+            ("bookmark.now", "Nothing has been said yet"),
+        ] {
+            assert_eq!(d.handle(cmd, json!({}), None).await.unwrap_err(), text);
+            for origin in ["agent", "mcp"] {
+                assert_eq!(
+                    d.handle(cmd, json!({}), Some(origin)).await.unwrap_err(),
+                    "not allowed for agents"
+                );
+            }
+        }
+        d.handle("record.start", json!({}), None).await.unwrap();
+        assert_eq!(
+            d.handle("bookmark.now", json!({}), None).await.unwrap_err(),
+            "Nothing has been said yet"
+        );
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bookmark_now_and_ask_recent_use_the_latest_line_by_start_time() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.handle_live_event(spoken("the later remark", 20.0, true));
+        // Arrives last but was said earlier.
+        d.handle_live_event(spoken("an earlier remark", 5.0, true));
+        let latest: String = {
+            let g = d.inner.lock();
+            g.db.connection()
+                .query_row(
+                    "SELECT id FROM meeting_lines WHERE text='the later remark'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let reply = d.handle("bookmark.now", json!({}), None).await.unwrap();
+        assert_eq!(reply["line"], latest.as_str());
+        let request = image_test_provider(&d, "What does this mean, and what should I say?").await;
+        d.handle("chat.ask_recent", json!({}), None).await.unwrap();
+        let sent = sent_request(request).await;
+        assert!(sent.contains("the later remark"), "{sent}");
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catch_up_quotes_only_the_window_by_start_time() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.inner.lock().recording.as_mut().unwrap().started -= Duration::from_secs(600);
+        d.handle_live_event(spoken("an old remark", 100.0, true));
+        d.handle_live_event(spoken("a recent remark", 500.0, true));
+        let request = image_test_provider(&d, "Catch me up on the last 3 minutes").await;
+        d.handle("chat.catch_up", json!({"minutes": 3}), None)
+            .await
+            .unwrap();
+        let sent = sent_request(request).await;
+        assert!(
+            sent.contains("what was discussed, decided and asked of me?"),
+            "{sent}"
+        );
+        // The question quotes only the window; the old line is in the usual meeting context only.
+        assert!(sent.contains("> them: a recent remark"), "{sent}");
+        assert!(!sent.contains("> them: an old remark"), "{sent}");
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catch_up_minutes_is_a_numeric_setting_from_1_to_60() {
+        let d = daemon();
+        assert_eq!(d.inner.lock().settings.catch_up_minutes, 5);
+        d.handle(
+            "settings.set",
+            json!({"key": "catch_up_minutes", "value": 90}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(d.inner.lock().settings.catch_up_minutes, 60);
+        let settings = d.handle("settings.get", json!({}), None).await.unwrap();
+        assert!(settings["catch_up_minutes"].is_number(), "{settings}");
+    }
+
+    fn audio_with(events: &[SessionEvent], value: f32) -> bool {
+        events
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Audio(a) if a.contains(&value)))
+    }
+
+    #[tokio::test]
+    async fn a_pause_that_finishes_after_stop_and_start_never_pauses_the_next_recording() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let first = d.inner.lock().recording.as_ref().unwrap().pause.clone();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let queue = Arc::new(std::sync::Mutex::new(
+            crate::audio::microphone::SampleQueue::new(16),
+        ));
+        // Recording A's capture takes its time to stop.
+        first.attach(
+            &queue,
+            Box::new(move |on| {
+                if on {
+                    let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+                Ok(())
+            }),
+        );
+        let pausing = {
+            let d = d.clone();
+            tokio::spawn(async move { d.handle("record.pause", json!({"on": true}), None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Meanwhile A stops and B starts.
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        let mut started = false;
+        for _ in 0..50 {
+            if d.handle("record.start", json!({"new": true}), None)
+                .await
+                .is_ok()
+            {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(started, "recording B did not start");
+        release.send(()).unwrap();
+        let result = pausing.await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        {
+            let g = d.inner.lock();
+            assert_eq!(
+                d.state_value(&g)["paused"],
+                false,
+                "recording B was marked paused"
+            );
+            assert!(!g.recording.as_ref().unwrap().pause.paused());
+        }
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_slow_pause_never_publishes_over_a_later_resume() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let gate = d.inner.lock().recording.as_ref().unwrap().pause.clone();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        *d.pause_hold.lock() = Some(hold);
+        let call = |on: bool| {
+            let d = d.clone();
+            tokio::spawn(async move { d.handle("record.pause", json!({"on": on}), None).await })
+        };
+        // The first Pause stops capture, then is slow to publish.
+        let first = call(true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let second = call(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let resume = call(false);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        release.send(()).unwrap();
+        for task in [first, second, resume] {
+            let _ = task.await.unwrap();
+        }
+        let shown = d.state_value(&d.inner.lock())["paused"].as_bool().unwrap();
+        assert_eq!(
+            shown,
+            gate.paused(),
+            "the bar shows a pause state capture is not in"
+        );
+        assert!(!shown, "the last command was Resume");
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_speech_stream_tears_capture_down_through_the_gate() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(ws); // the speech service goes away mid-recording
+        });
+        let d = daemon();
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate = crate::audio::microphone::PauseGate::new();
+        {
+            let mut g = d.inner.lock();
+            g.meeting_id = Some("dropped".into());
+            g.recording = Some(Recording {
+                started: Instant::now(),
+                since_ms: now_ms(),
+                stop: stop.clone(),
+                speech: None,
+                local: false,
+                for_call: false,
+                call_class: String::new(),
+                call_identity: None,
+                kept: false,
+                handled_since: None,
+                paused_at: None,
+                paused: Duration::ZERO,
+                pause: gate.clone(),
+                signal: false,
+                pre: None,
+            });
+        }
+        let (capture, _queue) = crate::speech::session::ListenSession::with_test_mic(None);
+        let mut speech = ProviderConfig::new("deepgram-stt", "test-key", "nova-3");
+        speech.base_url = format!("http://{address}/v1/listen");
+        let task = tokio::spawn(d.clone().recording_task(
+            Some(capture),
+            Some(speech),
+            stop,
+            "dropped".into(),
+        ));
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .unwrap()
+            .unwrap();
+        peer.await.unwrap();
+        // Closed: no later resume can reopen what the failure tore down.
+        assert!(gate.set(false).is_err() && gate.set(true).is_err());
+    }
+
+    #[tokio::test]
+    async fn two_resumes_at_once_restart_capture_once() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let gate = d.inner.lock().recording.as_ref().unwrap().pause.clone();
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(std::sync::Mutex::new(
+            crate::audio::microphone::SampleQueue::new(16),
+        ));
+        {
+            let restarts = restarts.clone();
+            gate.attach(
+                &queue,
+                Box::new(move |on| {
+                    if !on {
+                        restarts.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Ok(())
+                }),
+            );
+        }
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            d.handle("record.pause", json!({"on": false}), None),
+            d.handle("record.pause", json!({"on": false}), None)
+        );
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            1,
+            "a second capture worker was started"
+        );
+        assert_eq!(d.state_value(&d.inner.lock())["paused"], false);
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_poll_after_a_resume_keeps_the_resumed_audio() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let (mut capture, queue) = crate::speech::session::ListenSession::with_test_mic(None);
+        let mut seen = 0;
+        // Pause and resume, all before the capture loop polls again (it is stuck sending).
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        d.handle("record.pause", json!({"on": false}), None)
+            .await
+            .unwrap();
+        // Fresh capture after the resume, queued before the late poll.
+        queue.lock().unwrap().push(&[0.25; 4_000]);
+        d.sync_pause(&mut capture, &mut seen);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut events = capture.pump();
+        events.extend(capture.stop());
+        assert!(
+            audio_with(&events, 0.25),
+            "the late poll dropped resumed audio"
+        );
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_reopen_keeps_the_meeting_paused_and_stop_still_works() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let gate = d.inner.lock().recording.as_ref().unwrap().pause.clone();
+        let queue = Arc::new(std::sync::Mutex::new(
+            crate::audio::microphone::SampleQueue::new(1 << 16),
+        ));
+        gate.attach(
+            &queue,
+            Box::new(|on| {
+                if on {
+                    Ok(())
+                } else {
+                    Err("the device is gone".into())
+                }
+            }),
+        );
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        let mut rx = d.subscribe();
+        let err = d
+            .handle("record.pause", json!({"on": false}), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("the device is gone") && err.contains("stays paused"),
+            "{err}"
+        );
+        let names = drain_names(&mut rx);
+        assert!(names.iter().any(|n| n == "error"), "{names:?}");
+        assert!(gate.paused());
+        assert_eq!(d.state_value(&d.inner.lock())["paused"], true);
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pause_between_the_state_check_and_the_pump_holds_back_new_audio() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let gate = d.inner.lock().recording.as_ref().unwrap().pause.clone();
+        let (mut capture, queue) =
+            crate::speech::session::ListenSession::with_test_mic(Some(&gate));
+        let mut seen = 0;
+        d.sync_pause(&mut capture, &mut seen); // not paused yet
+        // The pause is acknowledged before the worker pumps again.
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        // A producer still delivering after the acknowledgement is refused.
+        queue.lock().unwrap().push_live(&[0.777; 4_000]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let events = capture.pump();
+        assert!(
+            !audio_with(&events, 0.777),
+            "audio captured after the pause reached the engine"
+        );
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pause_made_while_the_speech_engine_connects_is_applied() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // A slow handshake: the pause happens while the recording is still connecting.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut binary = 0;
+            while let Ok(Some(Ok(m))) =
+                tokio::time::timeout(Duration::from_secs(3), ws.next()).await
+            {
+                if let Message::Binary(_) = m {
+                    binary += 1;
+                }
+            }
+            binary
+        });
+        let d = daemon();
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate = crate::audio::microphone::PauseGate::new();
+        {
+            let mut g = d.inner.lock();
+            g.meeting_id = Some("connecting".into());
+            g.recording = Some(Recording {
+                started: Instant::now(),
+                since_ms: now_ms(),
+                stop: stop.clone(),
+                speech: None,
+                local: false,
+                for_call: false,
+                call_class: String::new(),
+                call_identity: None,
+                kept: false,
+                handled_since: None,
+                paused_at: None,
+                paused: Duration::ZERO,
+                pause: gate.clone(),
+                signal: false,
+                pre: None,
+            });
+        }
+        // Not attached to the gate: this checks the capture loop's own view of the pause.
+        let (capture, queue) = crate::speech::session::ListenSession::with_test_mic(None);
+        let mut speech = ProviderConfig::new("deepgram-stt", "test-key", "nova-3");
+        speech.base_url = format!("http://{address}/v1/listen");
+        let task = tokio::spawn(d.clone().recording_task(
+            Some(capture),
+            Some(speech),
+            stop.clone(),
+            "connecting".into(),
+        ));
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        // Connected by now; the device delivers audio while the user is paused.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        for _ in 0..10 {
+            queue.lock().unwrap().push(&[0.5; 800]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+        let binary = peer.await.unwrap();
+        assert_eq!(
+            binary, 0,
+            "audio was streamed during a pause made while connecting"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_clears_cloud_only_after_the_remote_task_has_ended() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.local_only.store(true, Ordering::Relaxed);
+        let ended = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = d.inner.lock();
+            g.recording.as_mut().unwrap().speech =
+                Some(ProviderConfig::new("parakeet-local", "", ""));
+            // A remote turn still sending.
+            let remote = RemoteTurn::new(&d.remote_turns);
+            let ended = ended.clone();
+            g.request = Some(tokio::spawn(async move {
+                struct Ended(Arc<AtomicBool>);
+                impl Drop for Ended {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _ended = Ended(ended);
+                let _remote = remote;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }));
+            assert_eq!(d.state_value(&g)["cloud"], true);
+        }
+        // Let the turn start sending.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!ended.load(Ordering::SeqCst));
+        let mut rx = d.subscribe();
+        d.handle("chat.cancel", json!({}), None).await.unwrap();
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "cancel returned before the task ended"
+        );
+        let mut cloud = None;
+        while let Ok(e) = rx.try_recv() {
+            if e["event"] == "state" {
+                cloud = Some(e["cloud"].clone());
+            }
+        }
+        assert_eq!(
+            cloud,
+            Some(json!(false)),
+            "no state with Cloud off after the task ended"
+        );
+        d.local_only.store(false, Ordering::Relaxed);
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_title_job_holds_cloud_from_choosing_its_provider() {
+        let d = daemon();
+        let id = d
+            .handle(
+                "providers.add",
+                json!({"preset": "openai", "endpoint": "https://chat.example.com/v1", "api_key": "test-key"}),
+                None,
+            )
+            .await
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        {
+            let mut guard = d.inner.lock();
+            let g = &mut *guard;
+            g.settings.chat_provider = id;
+            g.chat
+                .begin(Some(&g.db), "Catch me up on the last 5 minutes")
+                .unwrap();
+            g.conversation
+                .push(Message::user("Catch me up on the last 5 minutes"));
+        }
+        assert!(d.inner.lock().chat.conversation_id().is_some());
+        d.spawn_conversation_title();
+        // Taken before the task runs: nothing can publish Cloud off in between.
+        assert_eq!(d.remote_turns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_paused_stream_gets_keepalives_and_no_pcm() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<()>();
+        let (send_tx, send_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut before, mut during) = (Vec::new(), Vec::new());
+            let mut paused_rx = paused_rx;
+            let mut send_rx = send_rx;
+            let mut paused = false;
+            loop {
+                tokio::select! {
+                    message = ws.next() => match message {
+                        Some(Ok(m)) => if paused { during.push(m) } else { before.push(m) },
+                        _ => break,
+                    },
+                    _ = &mut paused_rx, if !paused => paused = true,
+                    _ = &mut send_rx => {
+                        for (start, fin) in [(10.0, true), (70.0, false), (70.0, true)] {
+                            let text = format!(r#"{{"channel_index":[1],"start":{start},"duration":0.75,"is_final":{fin},"speech_final":{fin},"channel":{{"alternatives":[{{"transcript":"remark at {start}","words":[]}}]}}}}"#);
+                            ws.send(Message::Text(text.into())).await.unwrap();
+                        }
+                        break;
+                    }
+                }
+            }
+            (before, during)
+        });
+        let mut live = LiveTranscriber::connect_url("test".into(), format!("ws://{address}/"))
+            .await
+            .unwrap();
+        let mut capture = crate::speech::session::ListenSession::for_test(true);
+        let audio = |events: Vec<SessionEvent>| -> Vec<Vec<f32>> {
+            events
+                .into_iter()
+                .filter_map(|e| match e {
+                    SessionEvent::Audio(a) => Some(a),
+                    _ => None,
+                })
+                .collect()
+        };
+        for frame in audio(capture.feed_at(150, &vec![0.1; 3 * 800])) {
+            live.push(&frame).await.unwrap();
+        }
+        let (d, meeting) = paused_recording(60).await;
+        capture.set_paused(true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        paused_tx.send(()).unwrap();
+        // 3.5 s of paused capture: every tick's audio would go to the stream.
+        for tick in 0..70u64 {
+            for frame in audio(capture.feed_at(200 + tick * 50, &vec![0.777; 800])) {
+                live.push(&frame).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        send_tx.send(()).unwrap();
+        let (before, during) = peer.await.unwrap();
+        assert!(before.iter().any(Message::is_binary), "{before:?}");
+        assert!(
+            !during.iter().any(Message::is_binary),
+            "PCM sent while paused: {during:?}"
+        );
+        assert!(
+            during
+                .iter()
+                .any(|m| m.to_text().is_ok_and(|t| t.contains("KeepAlive"))),
+            "{during:?}"
+        );
+        let mut finals = 0;
+        while finals < 2 {
+            let event = tokio::time::timeout(Duration::from_secs(5), live.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(&event, LiveEvent::Transcript(l) if l.is_final) {
+                finals += 1;
+            }
+            d.handle_live_event(event);
+        }
+        assert_eq!(line_texts(&d, &meeting), ["remark at 10"]);
+        d.handle("record.stop", json!({}), None).await.unwrap();
     }
 
     fn stored_signal(d: &Daemon, m: &str) -> Option<i64> {

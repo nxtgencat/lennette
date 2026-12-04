@@ -223,6 +223,8 @@ pub struct Settings {
     pub auto_record_on_call: bool,
     /// Stop notes after this many minutes with no sound; 0 is off.
     pub inactivity_stop_minutes: u32,
+    /// Minutes of the meeting the catch-up key summarises, 1 to 60.
+    pub catch_up_minutes: u32,
     /// Name sessions from the calendar (read-only, through `gog`).
     pub calendar_enabled: bool,
     pub chat_model: String,
@@ -274,6 +276,7 @@ impl Default for Settings {
             recap_prompt_interviewer: RECAP_PROMPT_INTERVIEWER.to_owned(),
             auto_record_on_call: false,
             inactivity_stop_minutes: 10,
+            catch_up_minutes: 5,
             calendar_enabled: false,
             chat_model: "sonnet".into(),
             live_provider: "claude-sub".into(),
@@ -300,6 +303,7 @@ mod keys {
     pub const RECAP_PROMPT_INTERVIEWER: &str = "recap_prompt_interviewer";
     pub const AUTO_RECORD_ON_CALL: &str = "auto_record_on_call";
     pub const INACTIVITY_STOP_MINUTES: &str = "inactivity_stop_minutes";
+    pub const CATCH_UP_MINUTES: &str = "catch_up_minutes";
     pub const CALENDAR_ENABLED: &str = "calendar_enabled";
     pub const CHAT_MODEL: &str = "chat_model";
     pub const MEETING_MODE: &str = "meeting_mode";
@@ -408,6 +412,8 @@ impl Settings {
                 defaults.inactivity_stop_minutes,
             )
             .min(240),
+            catch_up_minutes: number(keys::CATCH_UP_MINUTES, defaults.catch_up_minutes)
+                .clamp(1, 60),
             calendar_enabled: flag(keys::CALENDAR_ENABLED, defaults.calendar_enabled),
             chat_model: text(keys::CHAT_MODEL, &defaults.chat_model),
             live_provider: text("live_provider", &defaults.live_provider),
@@ -427,7 +433,7 @@ impl Settings {
         })
     }
 
-    fn pairs(&self) -> [(&'static str, String); 40] {
+    fn pairs(&self) -> [(&'static str, String); 41] {
         [
             ("chat_provider", self.chat_provider.clone()),
             ("reduce_motion", self.reduce_motion.to_string()),
@@ -484,6 +490,10 @@ impl Settings {
             (
                 keys::INACTIVITY_STOP_MINUTES,
                 self.inactivity_stop_minutes.min(240).to_string(),
+            ),
+            (
+                keys::CATCH_UP_MINUTES,
+                self.catch_up_minutes.clamp(1, 60).to_string(),
             ),
             (keys::CALENDAR_ENABLED, self.calendar_enabled.to_string()),
             (keys::CHAT_MODEL, self.chat_model.clone()),
@@ -640,6 +650,7 @@ mod tests {
             recap_prompt_interviewer: "my interviewer".into(),
             auto_record_on_call: true,
             inactivity_stop_minutes: 25,
+            catch_up_minutes: 12,
             calendar_enabled: true,
             chat_model: "opus".into(),
             live_provider: "agy-sub".into(),

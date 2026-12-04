@@ -296,6 +296,33 @@
               ".gemini/antigravity/skills/meetingai"
             ]
           ) "skills.enable must link all three agent skill directories, and skills.enable = false none";
+          hm-binds =
+            let
+              binds = minimal.xdg.configFile."hypr/meetingai-binds.lua".text;
+              noPause =
+                (evalHm { programs.nixarchy-meetingai.keybindings.pause = null; })
+                .xdg.configFile."hypr/meetingai-binds.lua".text;
+              # One generated line binds the key to the command.
+              has =
+                text: key: fn:
+                lib.any (
+                  l:
+                  lib.hasInfix ''o.bind("SUPER + ALT + SHIFT + ${key}",'' l
+                  && lib.hasSuffix ''"omarchy-shell meetingai ${fn}")'' l
+                ) (lib.splitString "\n" text);
+              five = [
+                [ "U" "catchUp" ]
+                [ "Q" "askRecent" ]
+                [ "K" "bookmark" ]
+                [ "L" "meetings" ]
+                [ "H" "pause" ]
+              ];
+            in
+            assertThat "hm-binds" (
+              lib.all (k: has binds (builtins.elemAt k 0) (builtins.elemAt k 1)) five
+              && !(lib.hasInfix "meetingai pause" noPause)
+              && lib.all (k: has noPause (builtins.elemAt k 0) (builtins.elemAt k 1)) (lib.init five)
+            ) "meetingai-binds.lua must hold the five key-command binds, and a null key must drop only its bind";
           hm-echo-cancel = assertThat "hm-echo-cancel" (
             minimal.xdg.configFile ? ${echoFile}
             && !(echoOff.xdg.configFile ? ${echoFile})

@@ -62,6 +62,10 @@ pub struct ChatSend {
     pub no_context: bool,
     #[serde(default)]
     pub app_request: bool,
+    /// Daemon-built questions only (catch-up): the meeting and cancel epoch the quoted text
+    /// came from. Never read from a request.
+    #[serde(skip)]
+    pub bound: Option<(String, u64)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +205,17 @@ pub struct ScreenshotDelete {
 #[derive(Debug, Deserialize)]
 pub struct MeetingArg {
     pub meeting: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CatchUp {
+    pub minutes: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecordPause {
+    pub on: bool,
 }
 
 #[derive(Debug, Deserialize)]

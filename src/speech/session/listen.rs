@@ -5,6 +5,7 @@
 //! the optional [`EchoGate`].
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -12,7 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::ai::providers::ProviderConfig;
 use crate::audio::echo_gate::{EchoGate, FRAME};
-use crate::audio::microphone::{AudioError, Microphone};
+use crate::audio::microphone::{AudioError, Microphone, PauseGate};
 use crate::audio::system_audio::{SystemAudio, SystemAudioError};
 use crate::audio::{SAMPLE_RATE, rms};
 use crate::speech::transcription::{self, TranscriptLine};
@@ -61,6 +62,8 @@ pub struct SessionConfig {
     pub speech: Option<ProviderConfig>,
     /// Suppress system audio leaking into an un-cancelled microphone.
     pub echo_gate: bool,
+    /// The recording's pause, applied by the capture producers themselves.
+    pub pause: Option<Arc<PauseGate>>,
 }
 
 /// Pairs mono 16 kHz queues from microphone and system audio into stereo frames.
@@ -239,6 +242,10 @@ pub struct ListenSession {
     last_sys_delivery: Instant,
     last_gap_notice: Option<Instant>,
     gap_frames: u64,
+    paused: bool,
+    pause_gate: Option<Arc<PauseGate>>,
+    /// System audio was turned on while paused: it opens on resume, not before.
+    system_wanted: bool,
 }
 
 impl ListenSession {
@@ -284,6 +291,14 @@ impl ListenSession {
             None
         };
 
+        if let Some(gate) = &config.pause {
+            if let Some(mic_handle) = &mic {
+                mic_handle.attach_pause(gate);
+            }
+            if let Some(sys_handle) = &sys {
+                sys_handle.attach_pause(gate);
+            }
+        }
         if let Some(ref mic_handle) = mic {
             let _ = mic_handle.take(usize::MAX);
         }
@@ -306,12 +321,16 @@ impl ListenSession {
             last_sys_delivery: now,
             last_gap_notice: None,
             gap_frames: 0,
+            paused: false,
+            pause_gate: config.pause.clone(),
+            system_wanted: false,
         };
         (session, events)
     }
 
     /// Enable or disable system audio capture while keeping the microphone running.
     pub fn set_system_audio(&mut self, enabled: bool) -> Vec<SessionEvent> {
+        self.system_wanted = false;
         if !enabled {
             let mut events = Vec::new();
             if let Some(flushed) = self.flush_audio() {
@@ -334,9 +353,35 @@ impl ListenSession {
         if self.sys.is_some() {
             return Vec::new();
         }
+        let Some(gate) = self.pause_gate.clone() else {
+            return self.open_system(None);
+        };
+        // Under the transition lock: a pause cannot begin between deciding to open and
+        // registering the new source, and while paused nothing is opened at all.
+        gate.with_lock(|t| {
+            if t.paused() || t.closed() {
+                self.system_wanted = !t.closed();
+                return Vec::new();
+            }
+            self.open_system(Some((t, &gate)))
+        })
+    }
 
+    /// System audio was turned on during a pause and the recording has resumed: open it now.
+    pub fn system_pending(&self) -> bool {
+        self.system_wanted && !self.paused && self.pause_gate.as_ref().is_some_and(|g| !g.paused())
+    }
+
+    fn open_system(
+        &mut self,
+        lock: Option<(&mut crate::audio::microphone::Transition, &Arc<PauseGate>)>,
+    ) -> Vec<SessionEvent> {
         match SystemAudio::start(self.output_device.as_deref()) {
             Ok(sys_handle) => {
+                if let Some((t, gate)) = lock {
+                    let (queue, hook) = sys_handle.pause_link(gate);
+                    t.attach(gate, &queue, hook);
+                }
                 let _ = sys_handle.take(usize::MAX);
                 let sys_name = sys_handle.source().to_owned();
                 self.sys = Some(sys_handle);
@@ -356,6 +401,51 @@ impl ListenSession {
             }
             Err(err) => vec![SessionEvent::Notice(format_mic_only_notice(&err))],
         }
+    }
+
+    /// Pause or resume: while paused, captured audio is dropped here, before the echo gate
+    /// and the assembler, so nothing said during the pause reaches the speech engine.
+    pub fn set_paused(&mut self, on: bool) {
+        self.set_paused_at(on, Instant::now());
+    }
+
+    fn set_paused_at(&mut self, on: bool, now: Instant) {
+        if on == self.paused {
+            return;
+        }
+        self.paused = on;
+        // The device queues are the pause gate's: it empties them when capture stops and starts.
+        if on {
+            self.pending_audio = None;
+            self.assembler.mic_queue.clear();
+            self.assembler.sys_queue.clear();
+            if let Some(gate) = &mut self.echo_gate {
+                gate.reset();
+            }
+        } else {
+            self.reanchor_at(now);
+        }
+    }
+
+    /// Whether this session holds back audio for a pause.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// After a pause this session never saw: keep what was captured since the resume, only
+    /// re-anchor the clock so the gap is not filled with a burst of silence frames.
+    pub fn reanchor(&mut self) {
+        self.reanchor_at(Instant::now());
+    }
+
+    fn reanchor_at(&mut self, now: Instant) {
+        self.emitted_samples = Self::due_samples(now.duration_since(self.started_at));
+        self.last_mic_delivery = now;
+        self.last_sys_delivery = now;
+    }
+
+    fn due_samples(elapsed: Duration) -> usize {
+        (elapsed.as_micros() * u128::from(SAMPLE_RATE) / 1_000_000) as usize
     }
 
     /// True when a microphone handle is present and its capture worker is alive.
@@ -432,8 +522,11 @@ impl ListenSession {
         sys_samples: &[f32],
     ) -> Vec<SessionEvent> {
         let current_elapsed = now.duration_since(self.started_at);
-        let due_samples =
-            (current_elapsed.as_micros() * u128::from(SAMPLE_RATE) / 1_000_000) as usize;
+        if self.paused {
+            self.elapsed = current_elapsed;
+            return Vec::new();
+        }
+        let due_samples = Self::due_samples(current_elapsed);
 
         let mut events = Vec::new();
         while due_samples.saturating_sub(self.emitted_samples) > MAX_CHANNEL_SAMPLES {
@@ -504,7 +597,9 @@ impl ListenSession {
                 .as_ref()
                 .map(|s| s.take(MAX_CHANNEL_SAMPLES))
                 .unwrap_or_default();
-            if !self.assembler.ingest(&rem_mic, &rem_sys) {
+            if self.paused {
+                // Paused: the remaining samples were captured during the pause.
+            } else if !self.assembler.ingest(&rem_mic, &rem_sys) {
                 events.push(SessionEvent::Failed(
                     "Remaining audio at the end of capture exceeded the buffer limit.".to_owned(),
                 ));
@@ -570,6 +665,56 @@ impl ListenSession {
     }
 }
 
+#[cfg(test)]
+impl ListenSession {
+    /// A session with no capture devices, driven by [`ListenSession::feed_at`].
+    pub(crate) fn for_test(echo_gate: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            mic: None,
+            sys: None,
+            output_device: None,
+            assembler: StereoAssembler::new(false),
+            echo_gate: echo_gate.then(EchoGate::default),
+            pending_audio: None,
+            started_at: now,
+            elapsed: Duration::ZERO,
+            emitted_samples: 0,
+            last_mic_delivery: now,
+            last_sys_delivery: now,
+            last_gap_notice: None,
+            gap_frames: 0,
+            paused: false,
+            pause_gate: None,
+            system_wanted: false,
+        }
+    }
+
+    /// A session with a fake microphone whose producer queue is returned, gated by `pause`.
+    pub(crate) fn with_test_mic(
+        pause: Option<&Arc<PauseGate>>,
+    ) -> (
+        Self,
+        Arc<std::sync::Mutex<crate::audio::microphone::SampleQueue>>,
+    ) {
+        let mut session = Self::for_test(false);
+        let mic = Microphone::running_for_test();
+        if let Some(gate) = pause {
+            mic.attach_pause(gate);
+        }
+        session.pause_gate = pause.cloned();
+        let queue = mic.queue_handle_for_test();
+        queue.lock().unwrap().grow_for_test();
+        session.mic = Some(mic);
+        (session, queue)
+    }
+
+    /// Feed microphone samples as if they arrived `ms` after the start.
+    pub(crate) fn feed_at(&mut self, ms: u64, mic: &[f32]) -> Vec<SessionEvent> {
+        self.feed(self.started_at + Duration::from_millis(ms), mic, &[])
+    }
+}
+
 /// Decode a base64 WAV recording and transcribe it with the given provider.
 pub async fn transcribe_utterance(
     config: &ProviderConfig,
@@ -589,22 +734,75 @@ mod tests {
     use super::*;
 
     fn idle_session(echo_gate: bool) -> ListenSession {
-        let now = Instant::now();
-        ListenSession {
-            mic: None,
-            sys: None,
-            output_device: None,
-            assembler: StereoAssembler::new(false),
-            echo_gate: echo_gate.then(EchoGate::default),
-            pending_audio: None,
-            started_at: now,
-            elapsed: Duration::ZERO,
-            emitted_samples: 0,
-            last_mic_delivery: now,
-            last_sys_delivery: now,
-            last_gap_notice: None,
-            gap_frames: 0,
-        }
+        ListenSession::for_test(echo_gate)
+    }
+
+    fn audio(events: &[SessionEvent]) -> Vec<f32> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Audio(a) => Some(a.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn paused_audio_never_reaches_the_engine_and_resume_adds_no_silence_burst() {
+        const PAUSED: f32 = 0.777;
+        let mut session = idle_session(true);
+        let t0 = session.started_at;
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut before = session.feed(at(100), &vec![0.1; 2 * FRAME], &[]);
+        // The frame retained by the echo gate and a partial frame in the assembler,
+        // both captured right at the pause point.
+        before.extend(session.feed(at(150), &vec![PAUSED; FRAME + FRAME / 2], &[]));
+        assert!(session.pending_audio.is_some());
+        session.set_paused_at(true, at(160));
+        let during = session.feed(at(5_000), &vec![PAUSED; 2 * FRAME], &[]);
+        assert!(during.is_empty(), "{during:?}");
+        session.set_paused_at(false, at(10_000));
+        let mut after = session.feed(at(10_100), &vec![0.2; 2 * FRAME], &[]);
+        after.extend(session.flush_audio());
+        let after = audio(&after);
+        assert!(!after.contains(&PAUSED), "paused audio leaked after resume");
+        // Two frames of new audio, not ten seconds of silence.
+        assert!(after.len() <= 2 * FRAME * 2, "{} samples", after.len());
+        assert!(!after.is_empty());
+        let _ = before;
+    }
+
+    #[test]
+    fn system_audio_turned_on_while_paused_opens_nothing_until_resume() {
+        let gate = PauseGate::new();
+        let mut session = idle_session(false);
+        session.pause_gate = Some(Arc::clone(&gate));
+        gate.set(true).unwrap();
+        session.set_paused(true);
+        let events = session.set_system_audio(true);
+        assert!(events.is_empty(), "{events:?}");
+        assert!(session.sys.is_none(), "a source was opened while paused");
+        assert!(!session.system_pending());
+        gate.set(false).unwrap();
+        session.set_paused(false);
+        assert!(session.system_pending(), "resume must open it");
+    }
+
+    #[test]
+    fn stop_while_paused_flushes_nothing_captured_during_the_pause() {
+        let mut session = idle_session(true);
+        session.mic = Some(Microphone::running_for_test());
+        let t0 = session.started_at;
+        session.feed(
+            t0 + Duration::from_millis(100),
+            &vec![0.777; 2 * FRAME],
+            &[],
+        );
+        session.set_paused_at(true, t0 + Duration::from_millis(120));
+        let events = session.stop();
+        assert!(!audio(&events).contains(&0.777), "{events:?}");
+        assert!(matches!(events.last(), Some(SessionEvent::Stopped { .. })));
     }
 
     #[test]

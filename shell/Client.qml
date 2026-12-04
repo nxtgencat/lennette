@@ -34,6 +34,7 @@ Item {
     property string providerNotice: ""   // the daemon's one-time provider notice (e.g. the removed Gemini key); Providers shows it, Service notifies
     property bool libraryOpen: false     // set by the overlay: request failures then go to the Library, not the transcript
     signal libraryError(string message)
+    signal answerDone()
     property real micLevel: 0     // 0..1, from the daemon's levels events
     property real systemLevel: 0
     property var items: []         // items.list rows of the current meeting (team mode)
@@ -377,7 +378,7 @@ Item {
             if (root.now.turn !== ev.turn) { root.archiveNow(); root.now = { turn: ev.turn, question: "", automatic: true, asker: root.lastSpeaker || "Them", provider: "", model: "", body: "" }; }
             root.now = Object.assign({}, root.now, { body: root.now.body + (ev.text || ""), provider: String(ev.provider || root.now.provider), model: String(ev.model || root.now.model) });
             break;
-        case "answer.done": root.answering = false; if (ev.provider) root.now = Object.assign({}, root.now, { provider: String(ev.provider), model: String(ev.model || root.now.model) }); break;
+        case "answer.done": root.answering = false; root.answerDone(); if (ev.provider) root.now = Object.assign({}, root.now, { provider: String(ev.provider), model: String(ev.model || root.now.model) }); break;
         case "answer.error": if (ev.turn === undefined || ev.turn === root.now.turn || root.now.turn === -2) root.answerFailed(String(ev.message || ev.error || "")); break;
         case "suggestion": if (ev.turn === root.now.turn) root.suggestions = root.suggestions.concat([String(ev.text)]).slice(0, 3); break;
         case "speakers.renamed": root.speakerRenamed(ev); break;

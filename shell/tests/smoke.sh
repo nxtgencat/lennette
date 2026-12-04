@@ -255,6 +255,61 @@ if bad:
 print("series: make, earlier, Not now, reopen, Leave, backfill payloads, join and late reply ok")
 PY
 
+# Bar menu, status chips and key commands (#126): menu per state, plain Start, chip priority, answer-ready, the Library and
+# the answer view, the failure texts in a notification, and a timer that stops while paused.
+ln -sf "$here/tests/harness-bar.qml" "$work/cfg/shell.qml"
+export XDG_RUNTIME_DIR="$work/run-bar"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/bar.log" --bar &
+fake=$!
+sleep 0.5
+timeout 30 quickshell -p "$work/cfg" > "$work/bar.out" 2> "$work/bar.err" || true
+kill "$fake" 2>/dev/null || true
+if grep -aE "$qml_bad" "$work/bar.err" "$work/bar.out"; then echo "FAIL (bar): QML errors above" >&2; exit 1; fi
+python3 - "$work/bar.out" "$work/bar.log" "$work/notify.log" "$here/BarWidget.qml" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "BAR {" in l), None)
+if line is None:
+    sys.exit("FAIL (bar): no harness dump")
+d = json.loads(line[line.index("BAR ") + 4:])
+idle = "Start recording|Open Meeting AI|Meetings|New|Quit Meeting AI…"
+rec = "Stop recording|Pause|Open Meeting AI|Meetings|Quit Meeting AI…"
+want = {
+    "idleMenu": idle, "idleChip": "", "recMenu": rec, "recChip": "",
+    "cloudChip": "Cloud", "micChip": "Mic off", "bothChip": "Mic + Sys off", "sysChip": "Sys off",
+    "answerChip": "Answer ready", "unseen": True, "afterOpenChip": "Cloud", "unseenAfterOpen": False,
+    "libraryAfterMeetings": True, "libraryAfterAsk": False, "libraryAgain": True, "libraryAfterCatchUp": False,
+    "nowOpenAfterAsk": True, "nowOpenAfterCatchUp": True,
+    "pausedChip": "Paused", "pausedMenu": rec.replace("Pause", "Resume"), "timerFrozen": True, "recFrozen": True,
+    "resumedChip": "Cloud", "resumedMenu": rec, "stoppedMenu": idle,
+}
+bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
+log = [l.rstrip("\n") for l in open(sys.argv[2])]
+def count(prefix):
+    return sum(1 for l in log if l == prefix or l.startswith(prefix + " "))
+if "record.start title= reason=user" not in log:
+    bad.append(f"Start must send a plain record.start: {[l for l in log if l.startswith('record.start')]}")
+if "record.stop reason=bar" not in log:
+    bad.append("Stop recording must send record.stop with reason bar")
+pauses = [json.loads(l.split(" ", 2)[2]) for l in log if l.startswith("payload record.pause ")]
+if pauses != [{"on": True}, {"on": False}, {"on": True}]:
+    bad.append(f"record.pause payloads: {pauses}")
+for cmd in ("chat.catch_up", "chat.ask_recent", "bookmark.now"):
+    if count("payload " + cmd) != 2:
+        bad.append(f"{cmd}: want 2 requests, got {count('payload ' + cmd)}")
+notes = open(sys.argv[3], errors="replace").read()
+for text in ("Bookmarked", "Nothing to catch up on yet", "Nothing has been said yet", "Not recording"):
+    if text not in notes:
+        bad.append(f"notification missing {text!r}: {notes!r}")
+if 'confirmText: "Quit"' not in open(sys.argv[4]).read():
+    bad.append("the confirm button must read Quit")
+if bad:
+    for b in bad:
+        print("FAIL (bar):", b, file=sys.stderr)
+    sys.exit(1)
+print("bar: menu per state, plain Start, chip priority, answer-ready, Library and answer view, errors and frozen timer ok")
+PY
+
 # --locked: settings fixed by Nix are never sent (live_provider is free and still is; a locked provider keeps its model), and the Settings page loads.
 ln -sf "$here/tests/harness-locked.qml" "$work/cfg/shell.qml"
 export XDG_RUNTIME_DIR="$work/run-locked"

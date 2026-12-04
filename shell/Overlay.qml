@@ -19,6 +19,7 @@ Item {
     property var shell: null
     property var manifest: null
     property bool opened: false
+    onOpenedChanged: { BarState.overlayOpen = root.opened; if (root.opened) BarState.answerUnseen = false; }
     property bool library: false
     property bool setupDismissed: false
     property string seriesError: ""
@@ -46,7 +47,9 @@ Item {
     // popups.background carries the theme alpha; the overlay must not show what is behind it.
     readonly property color solid: Qt.rgba(Commons.Color.popups.background.r, Commons.Color.popups.background.g, Commons.Color.popups.background.b, 1)
     readonly property string elapsed: {
-        var t = Math.max(0, Math.floor((root.now - (backend.state.since || root.now)) / 1000));
+        var st = backend.state;
+        var end = st.paused === true && st.paused_at ? st.paused_at : root.now;   // frozen while paused, like the bar
+        var t = Math.max(0, Math.floor((end - (st.since || end) - (Number(st.paused_ms) || 0)) / 1000));
         var p = function(n) { return (n < 10 ? "0" : "") + n; };
         return Math.floor(t / 3600) + ":" + p(Math.floor(t / 60) % 60) + ":" + p(t % 60);
     }
@@ -121,6 +124,10 @@ Item {
     function open(payloadJson) {
         root.opened = true;
         root.setupDismissed = false;
+        var p = {};
+        try { p = JSON.parse(payloadJson || "{}") || {}; } catch (e) { p = {}; }
+        if (typeof p.library === "string") root.showLibrary(p.library);
+        else if (p.view === "answer") { root.library = false; root.nowOpen = true; }
         root.loadModels();
         var payload = {};
         try { payload = JSON.parse(payloadJson || "{}") || {}; } catch (e) { payload = {}; }
