@@ -2064,11 +2064,23 @@ impl Daemon {
             g.recording.as_ref().unwrap().pause.clone()
         };
         // Pause stops capture (the parec process, the microphone stream) and resume starts it
-        // afresh; both block, so off the daemon lock and the async runtime.
-        let applied = tokio::task::spawn_blocking(move || gate.set(on))
-            .await
-            .map_err(|e| e.to_string())?;
+        // afresh; both block, so off the daemon lock and the async runtime. The gate's
+        // transition lock serializes them with teardown and source changes.
+        let applied = {
+            let gate = gate.clone();
+            tokio::task::spawn_blocking(move || gate.set(on))
+                .await
+                .map_err(|e| e.to_string())?
+        };
         let mut g = self.inner.lock();
+        // Commit only to the recording whose capture this changed.
+        if !g
+            .recording
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(&r.pause, &gate))
+        {
+            return Err("The recording changed; nothing was paused or resumed.".into());
+        }
         if let Err(error) = applied {
             let message = format!("{error}. The recording stays paused; try Resume again or Stop.");
             self.error(message.clone());
@@ -4910,6 +4922,12 @@ impl Daemon {
         let mut system_on = true;
         // A new gate starts at generation 0, so a pause made while connecting is seen below.
         let mut pause_seen = 0;
+        let pause_gate = self
+            .inner
+            .lock()
+            .recording
+            .as_ref()
+            .map(|r| r.pause.clone());
         let mut levels = Levels::default();
         let mut last_tick = Instant::now();
         while !done {
@@ -4919,6 +4937,11 @@ impl Daemon {
                 closing = true;
                 deadline = Some(Instant::now() + Duration::from_secs(15));
                 if let Some(mut s) = session.take() {
+                    // Teardown under the transition lock: waits for a resume in progress, and no
+                    // later transition can reopen a source.
+                    if let Some(gate) = pause_gate.clone() {
+                        let _ = tokio::task::spawn_blocking(move || gate.close()).await;
+                    }
                     // A pause this tick has not applied yet must still hold back its audio.
                     self.sync_pause(&mut s, &mut pause_seen);
                     events = s.stop();
@@ -4942,6 +4965,21 @@ impl Daemon {
                     }
                 }
                 self.sync_pause(session.as_mut().unwrap(), &mut pause_seen);
+                if session.as_ref().unwrap().system_pending() {
+                    // Turned on during the pause: it opens now that the recording has resumed.
+                    let s = session.take().unwrap();
+                    match off_thread(s, |s| s.set_system_audio(true)).await {
+                        Ok((s, changed)) => {
+                            session = Some(s);
+                            events.extend(changed);
+                        }
+                        Err(error) => {
+                            self.error(format!("Could not change system audio: {error}"));
+                            stop.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
                 events.extend(session.as_mut().unwrap().pump());
             }
             for event in events {
@@ -16265,6 +16303,99 @@ cat "$0.json"
         events
             .iter()
             .any(|e| matches!(e, SessionEvent::Audio(a) if a.contains(&value)))
+    }
+
+    #[tokio::test]
+    async fn a_pause_that_finishes_after_stop_and_start_never_pauses_the_next_recording() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let first = d.inner.lock().recording.as_ref().unwrap().pause.clone();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let queue = Arc::new(std::sync::Mutex::new(
+            crate::audio::microphone::SampleQueue::new(16),
+        ));
+        // Recording A's capture takes its time to stop.
+        first.attach(
+            &queue,
+            Box::new(move |on| {
+                if on {
+                    let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+                Ok(())
+            }),
+        );
+        let pausing = {
+            let d = d.clone();
+            tokio::spawn(async move { d.handle("record.pause", json!({"on": true}), None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Meanwhile A stops and B starts.
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        let mut started = false;
+        for _ in 0..50 {
+            if d.handle("record.start", json!({"new": true}), None)
+                .await
+                .is_ok()
+            {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(started, "recording B did not start");
+        release.send(()).unwrap();
+        let result = pausing.await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        {
+            let g = d.inner.lock();
+            assert_eq!(
+                d.state_value(&g)["paused"],
+                false,
+                "recording B was marked paused"
+            );
+            assert!(!g.recording.as_ref().unwrap().pause.paused());
+        }
+        d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_resumes_at_once_restart_capture_once() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let gate = d.inner.lock().recording.as_ref().unwrap().pause.clone();
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(std::sync::Mutex::new(
+            crate::audio::microphone::SampleQueue::new(16),
+        ));
+        {
+            let restarts = restarts.clone();
+            gate.attach(
+                &queue,
+                Box::new(move |on| {
+                    if !on {
+                        restarts.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Ok(())
+                }),
+            );
+        }
+        d.handle("record.pause", json!({"on": true}), None)
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            d.handle("record.pause", json!({"on": false}), None),
+            d.handle("record.pause", json!({"on": false}), None)
+        );
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            1,
+            "a second capture worker was started"
+        );
+        assert_eq!(d.state_value(&d.inner.lock())["paused"], false);
+        d.handle("record.stop", json!({}), None).await.unwrap();
     }
 
     #[tokio::test]

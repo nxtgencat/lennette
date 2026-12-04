@@ -244,6 +244,8 @@ pub struct ListenSession {
     gap_frames: u64,
     paused: bool,
     pause_gate: Option<Arc<PauseGate>>,
+    /// System audio was turned on while paused: it opens on resume, not before.
+    system_wanted: bool,
 }
 
 impl ListenSession {
@@ -321,12 +323,14 @@ impl ListenSession {
             gap_frames: 0,
             paused: false,
             pause_gate: config.pause.clone(),
+            system_wanted: false,
         };
         (session, events)
     }
 
     /// Enable or disable system audio capture while keeping the microphone running.
     pub fn set_system_audio(&mut self, enabled: bool) -> Vec<SessionEvent> {
+        self.system_wanted = false;
         if !enabled {
             let mut events = Vec::new();
             if let Some(flushed) = self.flush_audio() {
@@ -349,11 +353,34 @@ impl ListenSession {
         if self.sys.is_some() {
             return Vec::new();
         }
+        let Some(gate) = self.pause_gate.clone() else {
+            return self.open_system(None);
+        };
+        // Under the transition lock: a pause cannot begin between deciding to open and
+        // registering the new source, and while paused nothing is opened at all.
+        gate.with_lock(|t| {
+            if t.paused() || t.closed() {
+                self.system_wanted = !t.closed();
+                return Vec::new();
+            }
+            self.open_system(Some((t, &gate)))
+        })
+    }
 
+    /// System audio was turned on during a pause and the recording has resumed: open it now.
+    pub fn system_pending(&self) -> bool {
+        self.system_wanted && !self.paused && self.pause_gate.as_ref().is_some_and(|g| !g.paused())
+    }
+
+    fn open_system(
+        &mut self,
+        lock: Option<(&mut crate::audio::microphone::Transition, &Arc<PauseGate>)>,
+    ) -> Vec<SessionEvent> {
         match SystemAudio::start(self.output_device.as_deref()) {
             Ok(sys_handle) => {
-                if let Some(gate) = &self.pause_gate {
-                    sys_handle.attach_pause(gate);
+                if let Some((t, gate)) = lock {
+                    let (queue, hook) = sys_handle.pause_link();
+                    t.attach(gate, &queue, hook);
                 }
                 let _ = sys_handle.take(usize::MAX);
                 let sys_name = sys_handle.source().to_owned();
@@ -659,6 +686,7 @@ impl ListenSession {
             gap_frames: 0,
             paused: false,
             pause_gate: None,
+            system_wanted: false,
         }
     }
 
@@ -743,6 +771,22 @@ mod tests {
         assert!(after.len() <= 2 * FRAME * 2, "{} samples", after.len());
         assert!(!after.is_empty());
         let _ = before;
+    }
+
+    #[test]
+    fn system_audio_turned_on_while_paused_opens_nothing_until_resume() {
+        let gate = PauseGate::new();
+        let mut session = idle_session(false);
+        session.pause_gate = Some(Arc::clone(&gate));
+        gate.set(true).unwrap();
+        session.set_paused(true);
+        let events = session.set_system_audio(true);
+        assert!(events.is_empty(), "{events:?}");
+        assert!(session.sys.is_none(), "a source was opened while paused");
+        assert!(!session.system_pending());
+        gate.set(false).unwrap();
+        session.set_paused(false);
+        assert!(session.system_pending(), "resume must open it");
     }
 
     #[test]

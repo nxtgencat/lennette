@@ -32,6 +32,9 @@ struct Recorder {
     reader: Option<JoinHandle<()>>,
     /// Only the recorder in use feeds the queue; a replacement stays muted until the old one is gone.
     live: Arc<AtomicBool>,
+    /// Stopped by a recording's pause: not a failure, and the follower must not respawn it.
+    /// Read with the child's health under the recorder lock.
+    held: bool,
 }
 
 impl Recorder {
@@ -41,6 +44,13 @@ impl Recorder {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+impl Drop for Recorder {
+    /// No path leaves a `parec` running: whoever drops the last recorder ends its process.
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -62,8 +72,6 @@ pub struct SystemAudio {
     /// The recorder program and the device it records now (the follower updates it).
     program: String,
     device: Arc<Mutex<String>>,
-    /// Stopped by a recording's pause: not a failure, and the follower must not respawn it.
-    paused: Arc<AtomicBool>,
 }
 
 fn spawn_recorder(
@@ -142,6 +150,7 @@ fn spawn_recorder(
             child,
             reader: Some(reader),
             live,
+            held: false,
         }
         .stop();
         return Err(error);
@@ -150,6 +159,7 @@ fn spawn_recorder(
         child,
         reader: Some(reader),
         live,
+        held: false,
     })
 }
 
@@ -207,7 +217,6 @@ impl SystemAudio {
         let mut audio = Self::launch(program, &device, &name)?;
         let stop = Arc::new(AtomicBool::new(false));
         let recorder = Arc::clone(&audio.recorder);
-        let paused = Arc::clone(&audio.paused);
         let recorded = Arc::clone(&audio.device);
         let samples = Arc::clone(&audio.samples);
         let moved = Arc::clone(&audio.moved);
@@ -225,7 +234,7 @@ impl SystemAudio {
                         break 'watch;
                     }
                 }
-                if paused.load(Ordering::SeqCst) {
+                if recorder.lock().is_ok_and(|recorder| recorder.held) {
                     continue; // stopped on purpose; resume starts the next recorder
                 }
                 let alive = recorder.lock().is_ok_and(|mut recorder| {
@@ -256,7 +265,7 @@ impl SystemAudio {
                             let mut recorder = recorder
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if paused.load(Ordering::SeqCst) {
+                            if recorder.held {
                                 // A pause came while this one started: it must not record.
                                 drop(recorder);
                                 let mut new = new;
@@ -316,7 +325,6 @@ impl SystemAudio {
             swapped: Arc::new(AtomicBool::new(false)),
             program: program.to_owned(),
             device: Arc::new(Mutex::new(device.to_owned())),
-            paused: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -327,39 +335,44 @@ impl SystemAudio {
 
     /// Let a recording's pause stop this recorder (the process and its pipe) and start a fresh one.
     pub fn attach_pause(&self, gate: &Arc<super::microphone::PauseGate>) {
-        let (recorder, queue, device, paused) = (
+        let (queue, hook) = self.pause_link();
+        gate.attach(&queue, hook);
+    }
+
+    /// This recorder's queue and pause hook, for registering under a held transition lock.
+    pub(crate) fn pause_link(&self) -> (Arc<Mutex<SampleQueue>>, super::microphone::PauseHook) {
+        let (recorder, queue, device) = (
             Arc::downgrade(&self.recorder),
             Arc::downgrade(&self.samples),
             Arc::clone(&self.device),
-            Arc::clone(&self.paused),
         );
         let program = self.program.clone();
-        gate.attach(
-            &self.samples,
-            Box::new(move |on| {
-                let (Some(recorder), Some(queue)) = (recorder.upgrade(), queue.upgrade()) else {
-                    return Ok(()); // the recorder is gone
-                };
-                let mut current = recorder
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if on {
-                    paused.store(true, Ordering::SeqCst);
-                    current.stop();
-                    return Ok(());
-                }
-                let device = device
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                let fresh = spawn_recorder(&program, &device, queue, true)
-                    .map_err(|e| format!("Could not reopen the speaker recording: {e}"))?;
-                let mut old = std::mem::replace(&mut *current, fresh);
-                old.stop();
-                paused.store(false, Ordering::SeqCst);
-                Ok(())
-            }),
-        );
+        let hook: super::microphone::PauseHook = Box::new(move |on| {
+            let (Some(recorder), Some(queue)) = (recorder.upgrade(), queue.upgrade()) else {
+                return Ok(()); // the recorder is gone
+            };
+            let mut current = recorder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if on {
+                current.held = true;
+                current.stop();
+                return Ok(());
+            }
+            if !current.held {
+                return Ok(()); // already recording: never a second process
+            }
+            let device = device
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let fresh = spawn_recorder(&program, &device, queue, true)
+                .map_err(|e| format!("Could not reopen the speaker recording: {e}"))?;
+            let mut old = std::mem::replace(&mut *current, fresh);
+            old.stop();
+            Ok(())
+        });
+        (Arc::clone(&self.samples), hook)
     }
 
     /// Remove up to `limit` oldest samples.
@@ -369,7 +382,11 @@ impl SystemAudio {
 
     /// Whether the recorder process is still alive.
     pub fn is_running(&self) -> bool {
-        if self.paused.load(Ordering::SeqCst) {
+        let Ok(mut recorder) = self.recorder.lock() else {
+            return false;
+        };
+        // Under the recorder lock: a pause cannot stop the child between these two reads.
+        if recorder.held {
             return true; // stopped by a pause, not failed
         }
         if let Some(follow) = &self.follow {
@@ -381,12 +398,10 @@ impl SystemAudio {
         if self.exited.load(Ordering::Relaxed) {
             return false;
         }
-        let alive = self.recorder.lock().is_ok_and(|mut recorder| {
-            recorder
-                .child
-                .try_wait()
-                .is_ok_and(|status| status.is_none())
-        });
+        let alive = recorder
+            .child
+            .try_wait()
+            .is_ok_and(|status| status.is_none());
         if !alive {
             self.exited.store(true, Ordering::Relaxed);
         }
@@ -439,6 +454,7 @@ impl SystemAudio {
                 child,
                 reader: None,
                 live: Arc::new(AtomicBool::new(true)),
+                held: false,
             })),
             exited: AtomicBool::new(true),
             follow: None,
@@ -446,7 +462,6 @@ impl SystemAudio {
             swapped: Arc::new(AtomicBool::new(false)),
             program: "true".to_owned(),
             device: Arc::new(Mutex::new(String::new())),
-            paused: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -465,6 +480,7 @@ impl SystemAudio {
             child,
             reader: None,
             live: Arc::new(AtomicBool::new(true)),
+            held: false,
         }));
         audio.exited.store(false, Ordering::Relaxed);
         *audio.moved.lock().expect("lock moved") = Some(name.to_owned());
@@ -593,6 +609,11 @@ mod tests {
     /// A recorder that writes 0.75 on its first run and 0.25 on every later run, through its
     /// own pipe and the reader's buffer.
     fn fake_parec_streaming(name: &str) -> PathBuf {
+        fake_parec_counted(name).0
+    }
+
+    /// The streaming fake recorder and the file that counts its runs.
+    fn fake_parec_counted(name: &str) -> (PathBuf, PathBuf) {
         let stem = format!(
             "fake-parec-{name}-{}-{}",
             std::process::id(),
@@ -614,7 +635,66 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        script
+        (script, count)
+    }
+
+    fn runs(count: &std::path::Path) -> u32 {
+        std::fs::read_to_string(count)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn after_teardown_a_resume_starts_no_recorder() {
+        let (script, count) = fake_parec_counted("closed");
+        let audio = retry_busy(|| SystemAudio::launch(script.to_str().unwrap(), "dev", "dev"));
+        let gate = super::super::microphone::PauseGate::new();
+        audio.attach_pause(&gate);
+        wait_until(|| runs(&count) == 1);
+        gate.set(true).unwrap();
+        // Stop wins the race: the recording is torn down before the resume runs.
+        gate.close();
+        assert!(gate.set(false).is_err());
+        assert_eq!(runs(&count), 1, "a recorder was started after teardown");
+        drop(audio);
+        let _ = std::fs::remove_file(script);
+        let _ = std::fs::remove_file(count);
+    }
+
+    #[test]
+    fn a_pause_is_never_seen_as_a_dead_recorder() {
+        let script = fake_parec_streaming("health");
+        let audio = Arc::new(retry_busy(|| {
+            SystemAudio::launch(script.to_str().unwrap(), "dev", "dev")
+        }));
+        let gate = super::super::microphone::PauseGate::new();
+        audio.attach_pause(&gate);
+        wait_until(|| audio.has_samples());
+        let done = Arc::new(AtomicBool::new(false));
+        let toggler = {
+            let (gate, done) = (Arc::clone(&gate), Arc::clone(&done));
+            thread::spawn(move || {
+                for _ in 0..4 {
+                    gate.set(true).unwrap();
+                    thread::sleep(Duration::from_millis(20));
+                    gate.set(false).unwrap();
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        let mut checks = 0;
+        while !done.load(Ordering::SeqCst) {
+            assert!(
+                audio.is_running(),
+                "a pause was reported as a failed recorder"
+            );
+            checks += 1;
+        }
+        toggler.join().unwrap();
+        assert!(checks > 0);
+        drop(audio);
+        let _ = std::fs::remove_file(script);
     }
 
     #[test]

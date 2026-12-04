@@ -31,17 +31,72 @@ pub enum AudioError {
 }
 
 /// Stops or restarts one capture producer; an error on restart leaves it stopped.
-type PauseHook = Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+pub(crate) type PauseHook = Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+
+/// A recording's capture lifecycle, changed only under [`PauseGate`]'s transition lock: pause,
+/// resume, close (teardown), opening a source and registering its hook all run under it, end to
+/// end, so none of them can interleave.
+#[derive(Default)]
+pub struct Transition {
+    paused: bool,
+    closed: bool,
+    hooks: Vec<PauseHook>,
+    queues: Vec<Weak<Mutex<SampleQueue>>>,
+}
+
+impl Transition {
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
+    fn clear(&self) {
+        for queue in self.queues.iter().filter_map(Weak::upgrade) {
+            queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .data
+                .clear();
+        }
+    }
+
+    /// Register a producer: transitions empty its queue and run `hook` to stop or restart it.
+    /// A producer registered while paused or closed is stopped at once.
+    pub(crate) fn attach(
+        &mut self,
+        gate: &Arc<PauseGate>,
+        queue: &Arc<Mutex<SampleQueue>>,
+        hook: PauseHook,
+    ) {
+        self.queues.push(Arc::downgrade(queue));
+        queue.lock().unwrap_or_else(PoisonError::into_inner).gate = Some(Arc::clone(gate));
+        if self.paused || self.closed {
+            let _ = hook(true);
+            queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .data
+                .clear();
+        }
+        self.hooks.push(hook);
+    }
+}
 
 /// A recording's pause, shared with its capture producers. Pausing stops every producer (the
 /// `parec` process, the microphone stream) and empties their queues before it returns; resuming
 /// starts fresh capture, so no pipe or device buffer from the pause survives.
+///
+/// The transition lock is a blocking lock: the hooks stop and start processes and devices.
+/// Async callers enter through `spawn_blocking`.
 #[derive(Default)]
 pub struct PauseGate {
+    /// Mirrors `Transition::paused` for lock-free reads (queue pushes, the capture loop).
     paused: AtomicBool,
     generation: AtomicU64,
-    hooks: Mutex<Vec<PauseHook>>,
-    queues: Mutex<Vec<Weak<Mutex<SampleQueue>>>>,
+    state: Mutex<Transition>,
 }
 
 impl std::fmt::Debug for PauseGate {
@@ -67,65 +122,58 @@ impl PauseGate {
         self.generation.load(Ordering::SeqCst)
     }
 
+    /// Run `f` under the transition lock.
+    pub fn with_lock<R>(&self, f: impl FnOnce(&mut Transition) -> R) -> R {
+        f(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Pause: stop every producer, then empty the queues. Resume: empty the queues, then start
     /// fresh capture; if any producer cannot restart, all stay stopped, the gate stays paused and
-    /// the error is returned. Blocks while processes stop and start.
+    /// the error is returned. Already in that state: nothing happens. Closed: an error.
     pub fn set(&self, on: bool) -> Result<(), String> {
-        let hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut t = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if t.closed {
+            return Err("The recording has ended".into());
+        }
+        if t.paused == on {
+            return Ok(());
+        }
         if on {
             self.paused.store(true, Ordering::SeqCst);
-            for hook in hooks.iter() {
+            t.paused = true;
+            for hook in &t.hooks {
                 let _ = hook(true);
             }
-            self.clear();
+            t.clear();
             self.generation.fetch_add(1, Ordering::SeqCst);
             return Ok(());
         }
-        self.clear();
-        if let Some(error) = hooks.iter().find_map(|hook| hook(false).err()) {
-            for hook in hooks.iter() {
+        t.clear();
+        if let Some(error) = t.hooks.iter().find_map(|hook| hook(false).err()) {
+            for hook in &t.hooks {
                 let _ = hook(true);
             }
-            self.clear();
+            t.clear();
             return Err(error);
         }
+        t.paused = false;
         self.paused.store(false, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    fn clear(&self) {
-        let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
-        for queue in queues.iter().filter_map(Weak::upgrade) {
-            queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .data
-                .clear();
-        }
+    /// Teardown: no transition reopens anything after this. Waits for one in progress; the owner
+    /// then drops its sources, including any that transition started.
+    pub fn close(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
     }
 
-    /// Gate a producer: its queue is emptied by transitions and refuses blocks while paused, and
-    /// `hook` stops or restarts it.
+    /// `Transition::attach` under the lock.
     pub(crate) fn attach(self: &Arc<Self>, queue: &Arc<Mutex<SampleQueue>>, hook: PauseHook) {
-        self.queues
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Arc::downgrade(queue));
-        {
-            let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
-            queue.gate = Some(Arc::clone(self));
-            if self.paused() {
-                queue.data.clear();
-            }
-        }
-        if self.paused() {
-            let _ = hook(true);
-        }
-        self.hooks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(hook);
+        self.with_lock(|t| t.attach(self, queue, hook));
     }
 }
 
@@ -217,7 +265,6 @@ enum Capture {
         /// Replaced on resume: pausing ends the worker and its stream.
         stream: Arc<Mutex<CpalWorker>>,
         requested: Option<String>,
-        paused: Arc<AtomicBool>,
         samples: Arc<Mutex<SampleQueue>>,
         failure: Arc<Mutex<Option<String>>>,
     },
@@ -227,6 +274,8 @@ enum Capture {
 struct CpalWorker {
     gate: Gate,
     worker: Option<JoinHandle<()>>,
+    /// Stopped by a pause: read with the worker's health under this worker's lock.
+    held: bool,
 }
 
 impl CpalWorker {
@@ -275,6 +324,7 @@ impl CpalWorker {
                     Self {
                         gate,
                         worker: Some(worker),
+                        held: false,
                     },
                     name,
                 ))
@@ -294,9 +344,11 @@ impl CpalWorker {
         }
     }
 
+    /// Capturing, or stopped on purpose by a pause; never a failure in that case.
     fn live(&self) -> bool {
-        matches!(*lock_phase(&self.gate), Phase::Live(_))
-            && self.worker.as_ref().is_some_and(|w| !w.is_finished())
+        self.held
+            || (matches!(*lock_phase(&self.gate), Phase::Live(_))
+                && self.worker.as_ref().is_some_and(|w| !w.is_finished()))
     }
 
     /// End the stream; its callbacks have stopped when this returns.
@@ -353,7 +405,6 @@ impl Microphone {
                     capture: Capture::Cpal {
                         stream: Arc::new(Mutex::new(worker)),
                         requested,
-                        paused: Arc::new(AtomicBool::new(false)),
                         samples,
                         failure,
                     },
@@ -371,13 +422,11 @@ impl Microphone {
             Capture::Cpal {
                 stream,
                 requested,
-                paused,
                 samples,
                 failure,
             } => {
-                let (stream, paused, queue, failure) = (
+                let (stream, queue, failure) = (
                     Arc::downgrade(stream),
-                    Arc::clone(paused),
                     Arc::downgrade(samples),
                     Arc::downgrade(failure),
                 );
@@ -392,14 +441,16 @@ impl Microphone {
                         };
                         let mut current = stream.lock().unwrap_or_else(PoisonError::into_inner);
                         if on {
-                            paused.store(true, Ordering::SeqCst);
+                            current.held = true;
                             current.stop();
                             return Ok(());
+                        }
+                        if !current.held {
+                            return Ok(()); // already capturing: never a second stream
                         }
                         let (fresh, _) = CpalWorker::spawn(requested.clone(), queue, failure)
                             .map_err(|e| format!("Could not reopen the microphone: {e}"))?;
                         *current = fresh;
-                        paused.store(false, Ordering::SeqCst);
                         Ok(())
                     }),
                 );
@@ -436,15 +487,11 @@ impl Microphone {
         match &self.capture {
             Capture::Pulse(handle) => handle.is_running(),
             Capture::Cpal {
-                stream,
-                paused,
-                failure,
-                ..
+                stream, failure, ..
             } => {
-                // Stopped by a pause is not a failure.
-                (paused.load(Ordering::SeqCst)
-                    || stream.lock().unwrap_or_else(PoisonError::into_inner).live())
-                    && failure.lock().is_ok_and(|slot| slot.is_none())
+                // One lock: a pause cannot stop the worker between reading `held` and its health.
+                let stream = stream.lock().unwrap_or_else(PoisonError::into_inner);
+                stream.live() && (stream.held || failure.lock().is_ok_and(|slot| slot.is_none()))
             }
         }
     }
