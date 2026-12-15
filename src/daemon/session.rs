@@ -26,6 +26,7 @@ use super::{
     ask, calendar,
     callstate::CallReading,
     protocol::{self, event, parse},
+    watch::Watch,
 };
 use crate::ai::providers::{
     CHAT_PROVIDERS, ChatProvider, ProviderConfig, SttProvider, endpoint_allowed,
@@ -593,6 +594,7 @@ struct Inner {
     conversation_response: Option<(ResponseLength, String)>,
     meeting_language: Option<String>,
     active_profile_id: Option<String>,
+    watch: Watch,
     sources: Vec<Attachment>,
     pending_capture: Option<CapturedImage>,
     autoshots: Option<AutoShots>,
@@ -1927,6 +1929,7 @@ impl Daemon {
                 conversation_response: None,
                 meeting_language: None,
                 active_profile_id,
+                watch: Watch::default(),
                 sources: Vec::new(),
                 pending_capture: None,
                 autoshots: None,
@@ -4666,6 +4669,7 @@ impl Daemon {
                             line.channel,
                             line.speaker.map(|s| s + speaker),
                         );
+                        self.watch_line(g, &line.text, row.as_deref());
                         if line.channel == 0
                             && let Some(row) = row
                         {
@@ -4686,6 +4690,8 @@ impl Daemon {
                         if pause_point.is_none() {
                             rolling_meeting.clone_from(&g.meeting_id);
                         }
+                    } else {
+                        self.watch_line(g, &line.text, None);
                     }
                     for turn in completed {
                         Self::completed_turn(g, line.channel, Some(turn));
@@ -4736,6 +4742,32 @@ impl Daemon {
                 }
                 true
             }
+        }
+    }
+
+    fn watch_line(&self, g: &mut Inner, text: &str, row: Option<&str>) {
+        let c = g.db.connection();
+        let key = c
+            .query_row(
+                "SELECT id, watch_rules FROM context_profiles
+                 WHERE id = (SELECT value FROM app_settings WHERE key = ?1)",
+                [profiles::SELECTED_KEY],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or_default();
+        if g.watch.key != key {
+            g.watch = Watch::new(key);
+        }
+        for alert in g.watch.check(text, Instant::now()) {
+            self.emit(
+                "watch.alert",
+                json!({
+                    "line": row,
+                    "severity": alert.severity,
+                    "message": alert.message,
+                    "suggestion": alert.suggestion,
+                }),
+            );
         }
     }
 
@@ -20319,6 +20351,121 @@ cat "$0.json"
             start,
             end: start + 1.0,
         })
+    }
+
+    async fn watch_profile(d: &Arc<Daemon>) {
+        for cmd in ["profiles.save", "profiles.select"] {
+            d.handle(cmd, json!({"name": "Signal desk"}), None)
+                .await
+                .unwrap();
+        }
+        set_watch_words(d, &["comet", "moon"]).await;
+    }
+
+    async fn set_watch_words(d: &Arc<Daemon>, words: &[&str]) {
+        let rules: Vec<_> = words
+            .iter()
+            .map(|word| {
+                json!({
+                    "words": [word],
+                    "severity": "warning",
+                    "message": format!("Check the {word} signal"),
+                    "suggestion": "Inspect the relay"
+                })
+            })
+            .collect();
+        d.handle(
+            "profiles.set_watch_rules",
+            json!({"name": "Signal desk", "rules": rules}),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn watch_alerts(rx: &mut broadcast::Receiver<Value>) -> Vec<Value> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| event["event"] == "watch.alert")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn watch_final_line_emits_once_and_never_calls_provider() {
+        let d = daemon();
+        watch_profile(&d).await;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/test", listener.local_addr().unwrap());
+        let provider = d
+            .handle(
+                "providers.add",
+                json!({"preset": "lm-studio", "endpoint": endpoint}),
+                None,
+            )
+            .await
+            .unwrap();
+        d.handle(
+            "settings.set",
+            json!({"key": "chat_provider", "value": provider["id"]}),
+            None,
+        )
+        .await
+        .unwrap();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let mut rx = d.subscribe();
+        d.handle_live_event(spoken("A comet is visible.", 1.0, false));
+        assert!(watch_alerts(&mut rx).is_empty());
+        d.handle_live_event(spoken("A comet is visible.", 1.0, true));
+        let alerts = watch_alerts(&mut rx);
+        let row = {
+            let g = d.inner.lock();
+            g.transcript.last().unwrap().id.clone().unwrap()
+        };
+        assert_eq!(
+            alerts,
+            [json!({
+                "event": "watch.alert",
+                "line": row,
+                "severity": "warning",
+                "message": "Check the comet signal",
+                "suggestion": "Inspect the relay"
+            })]
+        );
+        d.handle_live_event(spoken("A second comet is visible.", 3.0, true));
+        assert!(watch_alerts(&mut rx).is_empty());
+        tokio::task::yield_now().await;
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_deselecting_or_deleting_the_profile_clears_rules() {
+        for (cmd, name) in [("profiles.select", ""), ("profiles.delete", "Signal desk")] {
+            let d = daemon();
+            watch_profile(&d).await;
+            let mut rx = d.subscribe();
+            d.handle_live_event(spoken("A comet is visible.", 1.0, true));
+            assert_eq!(watch_alerts(&mut rx).len(), 1);
+            d.handle(cmd, json!({"name": name}), None).await.unwrap();
+            d.handle_live_event(spoken("The moon is visible.", 3.0, true));
+            assert!(watch_alerts(&mut rx).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_edited_rules_apply_to_the_next_line() {
+        let d = daemon();
+        watch_profile(&d).await;
+        let mut rx = d.subscribe();
+        d.handle_live_event(spoken("I see a comet.", 1.0, true));
+        assert_eq!(watch_alerts(&mut rx).len(), 1);
+        set_watch_words(&d, &["planet"]).await;
+        d.handle_live_event(spoken("I see a moon and a planet.", 3.0, true));
+        let alerts = watch_alerts(&mut rx);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0]["message"], "Check the planet signal");
     }
 
     fn line_texts(d: &Arc<Daemon>, meeting: &str) -> Vec<String> {
