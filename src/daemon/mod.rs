@@ -10,6 +10,8 @@ pub mod protocol;
 pub mod server;
 pub mod session;
 pub mod tap;
+pub mod voice_command;
+mod watch;
 
 pub use session::{Daemon, Options};
 

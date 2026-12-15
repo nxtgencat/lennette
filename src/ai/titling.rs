@@ -1,5 +1,9 @@
-use std::sync::Arc;
-use tokio::sync::watch;
+use std::time::Duration;
+
+use crate::ai::{
+    providers::ProviderConfig,
+    recap::{self, Attempted, Authorize},
+};
 
 const TITLE_INSTRUCTION: &str = "Give this conversation a title of two to six plain words. Name its concrete topic using only the supplied text. Reply with the title alone: no label, quotes, or closing punctuation.";
 
@@ -89,21 +93,22 @@ fn title_context() -> crate::ai::engine::TurnContext {
     }
 }
 
-pub async fn request_title(
-    client: &reqwest::Client,
-    config: &crate::ai::providers::ProviderConfig,
+pub(crate) async fn request_title(
+    chain: &[ProviderConfig],
+    authorize: &Authorize<'_>,
     body: &str,
-) -> Option<String> {
-    let (_keep_open, rx) = watch::channel(false);
+) -> Option<Attempted> {
     let context = title_context();
     let messages = [crate::core::domain::Message::user(title_prompt(body))];
-    let call =
-        crate::ai::engine::stream_chat(client, config, &messages, &context, Arc::new(rx), |_| {});
-    let outcome = tokio::select! {
-        r = call => r,
-        () = tokio::time::sleep(std::time::Duration::from_secs(20)) => return None,
-    };
-    clean_title(&outcome.ok()?)
+    let mut outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        recap::attempt_chain(chain.split_first()?, authorize, &messages, &context),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    outcome.text = clean_title(&outcome.text)?;
+    Some(outcome)
 }
 
 #[cfg(test)]

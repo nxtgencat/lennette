@@ -13,6 +13,7 @@ use crate::core::{
     domain::Message,
     settings::{MeetingMode, Settings},
 };
+use crate::daemon::session::{RemoteTurn, local_notes_provider};
 use crate::db::{
     Database,
     items::{self, ItemRecord, NewItem, Scope},
@@ -510,7 +511,7 @@ async fn consolidate_items(
         return Ok(());
     }
     let (system, user) = item_consolidation_prompts(&date, &candidates, &fixed, glossary);
-    let groups = parse_consolidation(&ask(provider, system, user).await?)?;
+    let groups = parse_consolidation(&ask(provider, system, user).await?.text)?;
     let sent: Vec<_> = candidates.into_iter().map(|i| i.id).collect();
     let meeting = id.to_owned();
     db(path, move |db| {
@@ -521,49 +522,111 @@ async fn consolidate_items(
 
 pub(crate) struct NotesProvider<'a> {
     pub config: &'a ProviderConfig,
-    pub client: Option<&'a reqwest::Client>,
-    pub authorize: &'a (dyn Fn() -> Result<(), String> + Sync),
+    pub fallbacks: &'a [ProviderConfig],
+    pub authorize: &'a Authorize<'a>,
+    pub on_fallback: &'a (dyn Fn(&Attempted) + Sync),
+}
+
+pub(crate) type Authorize<'a> =
+    dyn Fn(&ProviderConfig) -> Result<Option<RemoteTurn>, String> + Sync + 'a;
+
+pub(crate) struct Attempted {
+    pub text: String,
+    pub answered: ProviderConfig,
+    pub failed: Vec<(String, String)>,
 }
 
 impl<'a> NotesProvider<'a> {
     fn unchecked(config: &'a ProviderConfig) -> Self {
         Self {
             config,
-            client: None,
-            authorize: &|| Ok(()),
+            fallbacks: &[],
+            authorize: &|_| Ok(None),
+            on_fallback: &|_| {},
         }
     }
 }
 
-async fn ask(provider: &NotesProvider<'_>, system: String, user: String) -> Result<String, String> {
-    (provider.authorize)()?;
-    let config = provider.config;
+async fn ask(
+    provider: &NotesProvider<'_>,
+    system: String,
+    user: String,
+) -> Result<Attempted, String> {
     let context = engine::TurnContext {
         system: Some(system),
         images: Vec::new(),
         research: None,
     };
-    // `_keep` holds the sender but never signals, so this turn only ends by finishing or timing out.
-    let (_keep, cancel) = tokio::sync::watch::channel(false);
-    let client = provider.client.cloned().unwrap_or_else(engine::http_client);
     let history = [Message::user(user)];
-    let turn = engine::stream_chat(
-        &client,
-        config,
-        &history,
-        &context,
-        Arc::new(cancel),
-        |_| {},
-    );
-    match tokio::time::timeout(Duration::from_secs(120), turn).await {
-        Ok(done) => done.map_err(|e| match e {
-            engine::ChatError::Status { status, .. } => {
-                format!("The provider returned HTTP {status}.")
+    let result = tokio::time::timeout(
+        Duration::from_secs(120),
+        attempt_chain(
+            (provider.config, provider.fallbacks),
+            provider.authorize,
+            &history,
+            &context,
+        ),
+    )
+    .await
+    .map_err(|_| "The recap request timed out. You can retry from the saved meeting.")??;
+    if !result.failed.is_empty() {
+        (provider.on_fallback)(&result);
+    }
+    Ok(result)
+}
+
+/// Try providers for an answer that is buffered in full before it is published.
+pub(crate) async fn attempt_chain(
+    (primary, fallbacks): (&ProviderConfig, &[ProviderConfig]),
+    authorize: &Authorize<'_>,
+    history: &[Message],
+    context: &engine::TurnContext,
+) -> Result<Attempted, String> {
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let cancel = Arc::new(cancel);
+    let mut failed = Vec::new();
+    let mut config = primary;
+    let mut fallbacks = fallbacks.iter();
+    loop {
+        let remote = authorize(config)?;
+        let result = engine::stream_chat(
+            meeting_client(local_notes_provider(config)),
+            config,
+            history,
+            context,
+            cancel.clone(),
+            |_| {},
+        )
+        .await;
+        drop(remote);
+        match result {
+            Ok(text) => {
+                return Ok(Attempted {
+                    text,
+                    answered: config.clone(),
+                    failed,
+                });
             }
-            engine::ChatError::Cli(_) => "The provider command failed.".into(),
-            other => other.to_string(),
-        }),
-        Err(_) => Err("The recap request timed out. You can retry from the saved meeting.".into()),
+            Err(error) => {
+                let Some(next) = fallbacks.next().filter(|_| engine::moves_on(&error)) else {
+                    return Err(match error {
+                        engine::ChatError::Status { status, .. } => {
+                            format!("The provider returned HTTP {status}.")
+                        }
+                        engine::ChatError::Cli(_) => "The provider command failed.".into(),
+                        other => other.to_string(),
+                    });
+                };
+                let reason = match error {
+                    engine::ChatError::Status { status, .. } => format!("HTTP {status}"),
+                    engine::ChatError::Cli(_) => "Provider command failed".into(),
+                    engine::ChatError::Request(_) => "Network request failed".into(),
+                    _ => "Provider request failed".into(),
+                };
+                failed.push((config.id.clone(), reason));
+                config = next;
+            }
+        }
     }
 }
 
@@ -573,22 +636,30 @@ pub(crate) fn meeting_client(loopback: bool) -> &'static reqwest::Client {
 
     static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
     static REMOTE: OnceLock<reqwest::Client> = OnceLock::new();
-    (if loopback { &LOCAL } else { &REMOTE }).get_or_init(|| {
-        crate::core::install_tls_provider();
-        let builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(180))
-            .read_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none());
-        let builder = if loopback {
-            builder.no_proxy()
-        } else {
-            builder
-        };
+    (if loopback { &LOCAL } else { &REMOTE })
+        .get_or_init(|| build_meeting_client(loopback, 180, 30))
+}
+
+pub(crate) fn meeting_loading_client() -> &'static reqwest::Client {
+    static LOCAL: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    LOCAL.get_or_init(|| build_meeting_client(true, 600, 300))
+}
+
+fn build_meeting_client(loopback: bool, timeout: u64, read_timeout: u64) -> reqwest::Client {
+    crate::core::install_tls_provider();
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout))
+        .read_timeout(Duration::from_secs(read_timeout))
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = if loopback {
+        builder.no_proxy()
+    } else {
         builder
-            .build()
-            .expect("meeting HTTP client settings are valid")
-    })
+    };
+    builder
+        .build()
+        .expect("meeting HTTP client settings are valid")
 }
 
 /// Run blocking database work off the async runtime.
@@ -641,7 +712,9 @@ pub async fn summarise_slice(
     glossary: &Glossary,
 ) -> Result<String, String> {
     let (system, user) = slice_prompts(lines, language, interview, names, glossary);
-    ask(&NotesProvider::unchecked(config), system, user).await
+    Ok(ask(&NotesProvider::unchecked(config), system, user)
+        .await?
+        .text)
 }
 
 /// Public for examples/glossary_eval.
@@ -786,7 +859,9 @@ pub async fn consolidate(
     glossary: &Glossary,
 ) -> Result<String, String> {
     let (system, user) = consolidate_prompts(notes, prompt, language, glossary);
-    ask(&NotesProvider::unchecked(config), system, user).await
+    Ok(ask(&NotesProvider::unchecked(config), system, user)
+        .await?
+        .text)
 }
 
 /// Split pending rows into arrival-ordered lines and their rowids.
@@ -880,10 +955,10 @@ async fn chunk_pending(
         let (body, extracted) = if team {
             let (system, user) =
                 team_prompts(&slice, &open_items_text(&open), language, &names, glossary);
-            parse_team_chunk(&ask(provider, system, user).await?)
+            parse_team_chunk(&ask(provider, system, user).await?.text)
         } else {
             let (system, user) = slice_prompts(&slice, language, interview, &names, glossary);
-            let body = ask(provider, system, user).await?;
+            let body = ask(provider, system, user).await?.text;
             let hit = interview && guard::assessment(&body, &said).is_some();
             (if hit { WITHHELD_CHUNK.into() } else { body }, Vec::new())
         };
@@ -973,6 +1048,30 @@ async fn chunk_pending(
 /// Characters of project excerpts in the notes prompt (#180).
 const PROJECT_NOTES_CHARS: usize = 16_000;
 
+fn recap_base_prompt(settings: &Settings, mode: MeetingMode) -> &str {
+    match mode {
+        MeetingMode::General => &settings.recap_prompt_general,
+        MeetingMode::Interview => &settings.recap_prompt_interview,
+        MeetingMode::TeamMeeting => &settings.recap_prompt_team,
+        MeetingMode::Interviewer => &settings.recap_prompt_interviewer,
+    }
+}
+
+fn folder_display_name(folder: &str) -> String {
+    Path::new(folder)
+        .file_name()
+        .map_or_else(|| folder.to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+fn selected_project_folder(c: &Connection) -> Option<(String, String)> {
+    let profile = crate::db::repos::profiles::selected(c).ok().flatten()?;
+    let folder = crate::db::repos::profiles::folder(c, &profile.id).ok()?;
+    if folder.is_empty() {
+        return None;
+    }
+    Some((profile.id, folder))
+}
+
 /// Excerpts from the selected profile's project folder for a meeting's notes (#180),
 /// searched with the meeting title and the most frequent words of its partial notes (or
 /// its transcript before any notes). The folder is rescanned first; while the daemon's own
@@ -981,13 +1080,9 @@ async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
     let owned = id.to_owned();
     let found = db(path, move |db| {
         let c = db.connection();
-        let Some(profile) = crate::db::repos::profiles::selected(c)? else {
+        let Some((profile_id, folder)) = selected_project_folder(c) else {
             return Ok(None);
         };
-        let folder = crate::db::repos::profiles::folder(c, &profile.id)?;
-        if folder.is_empty() {
-            return Ok(None);
-        }
         let title = meetings::get(c, &owned)?
             .map(|m| m.title)
             .unwrap_or_default();
@@ -1005,7 +1100,7 @@ async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        Ok(Some((profile.id, folder, title, text)))
+        Ok(Some((profile_id, folder, title, text)))
     })
     .await;
     let Ok(Some((profile, folder, title, text))) = found else {
@@ -1021,9 +1116,7 @@ async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
         let chunks = index
             .search(&profile, &project_words(&title, &text), PROJECT_NOTES_CHARS)
             .ok()?;
-        let name = folder_path
-            .file_name()
-            .map_or(folder.clone(), |n| n.to_string_lossy().into_owned());
+        let name = folder_display_name(&folder);
         let mut block = String::new();
         crate::core::context::append_project(&mut block, &name, &chunks, interviewer);
         Some(block)
@@ -1137,10 +1230,10 @@ pub(crate) async fn refresh_chunks_checked(
         let body = if team {
             let (system, user) =
                 team_prompts(&lines, &open_items_text(&open), language, &names, glossary);
-            parse_team_chunk(&ask(provider, system, user).await?).0
+            parse_team_chunk(&ask(provider, system, user).await?.text).0
         } else {
             let (system, user) = slice_prompts(&lines, language, interview, &names, glossary);
-            let body = ask(provider, system, user).await?;
+            let body = ask(provider, system, user).await?.text;
             if interview && guard::assessment(&body, &said).is_some() {
                 WITHHELD_CHUNK.into()
             } else {
@@ -1188,7 +1281,11 @@ pub(crate) async fn maybe_chunk_items_checked(
 }
 
 /// The interviewer's question bank with status and evidence notes, for the recap prompt.
-fn question_bank(c: &Connection, meeting: &str) -> Result<String, crate::db::DbError> {
+fn question_bank(
+    c: &Connection,
+    meeting: &str,
+    preview: bool,
+) -> Result<String, crate::db::DbError> {
     let mut out = String::from(
         "Question bank (planned questions, status, the interviewer's evidence notes):\n",
     );
@@ -1196,12 +1293,88 @@ fn question_bank(c: &Connection, meeting: &str) -> Result<String, crate::db::DbE
         for q in candidates::questions(c, &candidate.id)? {
             out.push_str(&format!("- [{}] {}", q.status, q.text));
             if let Some(note) = q.note.filter(|n| !n.is_empty()) {
+                let note = if preview { "[notes]" } else { note.as_str() };
                 out.push_str(&format!(" (note: {note})"));
             }
             out.push('\n');
         }
     }
     Ok(out)
+}
+
+pub(crate) async fn preview_prompts(
+    path: &Path,
+    meeting: Option<&str>,
+    language: &str,
+) -> Result<(String, String), String> {
+    let owned = meeting.map(str::to_owned);
+    let (settings, mode, folder, bank, glossary, short, typed) = db(path, move |db| {
+        let c = db.connection();
+        let settings = Settings::load(db).unwrap_or_default();
+        let mode = owned
+            .as_deref()
+            .map_or(settings.meeting_mode, |id| meetings::mode(c, id));
+        let interview = mode == MeetingMode::Interviewer
+            || owned
+                .as_deref()
+                .is_some_and(|id| candidates::for_meeting(c, id).ok().flatten().is_some());
+        let folder = selected_project_folder(c).map(|(_, f)| folder_display_name(&f));
+        let bank = if interview {
+            Some(owned.as_deref().map_or_else(
+                || question_bank(c, "", true),
+                |id| question_bank(c, id, true),
+            )?)
+        } else {
+            None
+        };
+        // Attendee names and transcript corrections are meeting text: keep their count, not their words.
+        let glossary = owned
+            .as_deref()
+            .map_or_else(Glossary::default, |id| glossary::for_meeting(c, id));
+        let glossary = Glossary {
+            names: vec!["[attendee]".to_owned(); glossary.names.len()],
+            fixes: vec![("[heard]".to_owned(), "[corrected]".to_owned()); glossary.fixes.len()],
+            terms: glossary.terms,
+        };
+        // The same branch `notes` takes: a short meeting sends its raw words, typed notes add the notes rule.
+        let (short, typed) = match owned.as_deref() {
+            Some(id) => {
+                let saved = meetings::chunks(c, id)?;
+                let last = saved.last().map_or(0, |c| c.last_line);
+                let rest = unzip(meetings::lines_after(c, id, last)?).1;
+                let typed = crate::db::repos::typed_notes::list(c, id)?;
+                let short = mode != MeetingMode::TeamMeeting
+                    && saved.is_empty()
+                    && slice_len(&rest) == rest.len();
+                (short, typed)
+            }
+            None => (false, Vec::new()),
+        };
+        Ok((settings, mode, folder, bank, glossary, short, typed))
+    })
+    .await?;
+    let typed: Vec<TypedNote> = fitting(&typed)
+        .iter()
+        .map(|n| TypedNote {
+            text: "[notes]".to_owned(),
+            ..n.clone()
+        })
+        .collect();
+    let mut prompt = recap_base_prompt(&settings, mode).to_owned();
+    if let Some(name) = folder {
+        prompt.push_str(&format!("\n\nProject folder: {name}"));
+    }
+    if let Some(bank) = bank {
+        prompt = format!("{prompt}\n\n{bank}\n\n");
+    }
+    let body = [if short { "[transcript]" } else { "[notes]" }.to_owned()];
+    Ok(match (typed.is_empty(), short) {
+        (true, _) => consolidate_prompts(&body, &prompt, language, &glossary),
+        (false, true) => consolidate_prompts_noted(&body, None, &prompt, language, &glossary),
+        (false, false) => {
+            consolidate_prompts_noted(&body, Some(&typed), &prompt, language, &glossary)
+        }
+    })
 }
 
 pub(crate) const NO_RECAP_PROVIDER: &str =
@@ -1265,16 +1438,14 @@ pub(crate) async fn generate_attempt(
             ))
         })
         .await?;
-        let prompt = match mode {
-            MeetingMode::General => &settings.recap_prompt_general,
-            MeetingMode::Interview => &settings.recap_prompt_interview,
-            MeetingMode::TeamMeeting => &settings.recap_prompt_team,
-            MeetingMode::Interviewer => &settings.recap_prompt_interviewer,
-        };
+        let prompt = recap_base_prompt(&settings, mode);
         let prompt = &format!("{prompt}{}", project_excerpts(path, id, interview).await);
         if interview {
             let owned = id.to_owned();
-            let bank = db(path, move |db| question_bank(db.connection(), &owned)).await?;
+            let bank = db(path, move |db| {
+                question_bank(db.connection(), &owned, false)
+            })
+            .await?;
             // The recap is evidence only: retry once, then withhold, if it passes judgement.
             guard::with_retry(&said, |extra| {
                 let prompt = format!("{prompt}\n\n{bank}\n\n{extra}");
@@ -1396,7 +1567,7 @@ async fn notes(
                 language,
                 glossary,
             );
-            return ask(provider, system, user).await;
+            return Ok(ask(provider, system, user).await?.text);
         }
         let (system, user) = consolidate_prompts(
             &[meetings::format_lines(&spoken(&rest), &names)],
@@ -1404,7 +1575,7 @@ async fn notes(
             language,
             glossary,
         );
-        return ask(provider, system, user).await;
+        return Ok(ask(provider, system, user).await?.text);
     }
     // Lines no chunk covers yet are summarised for the first time: keep their items, even on
     // Regenerate. Only re-summarised chunks (`refresh_chunks`) discard extracted items.
@@ -1456,7 +1627,7 @@ async fn notes(
     } else {
         consolidate_prompts_noted(&bodies, Some(typed), prompt, language, glossary)
     };
-    ask(provider, system, user).await
+    Ok(ask(provider, system, user).await?.text)
 }
 
 #[cfg(test)]
@@ -1572,6 +1743,29 @@ mod tests {
         let recap = meetings::recap(db.connection(), &id).unwrap().unwrap();
         assert_eq!(recap.status, "failed");
         assert!(!recap.error.is_empty());
+    }
+
+    #[test]
+    fn the_preview_question_bank_hides_evidence_notes() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = meetings::start(c, "t", "", "en", None, MeetingMode::Interviewer).unwrap();
+        let candidate = candidates::create(c, "Ada").unwrap();
+        candidates::link_meeting(c, &candidate.id, &id).unwrap();
+        let q = candidates::add_question(c, &candidate.id, "Why?", "manual", None).unwrap();
+        let patch = candidates::QuestionPatch {
+            note: Some("Said SENTINEL_NOTE_8890".into()),
+            ..Default::default()
+        };
+        candidates::update_question(c, &q.id, &patch).unwrap();
+        assert!(
+            question_bank(c, &id, false)
+                .unwrap()
+                .contains("SENTINEL_NOTE_8890")
+        );
+        let preview = question_bank(c, &id, true).unwrap();
+        assert!(preview.contains("Why? (note: [notes])"), "{preview}");
+        assert!(!preview.contains("SENTINEL_NOTE_8890"));
     }
 
     #[test]

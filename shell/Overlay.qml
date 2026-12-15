@@ -57,9 +57,21 @@ Item {
     Theme { id: metrics; ts: root.ts }   // the one metric: control height, padding, radius, font sizes
     readonly property bool team: backend.settings.meeting_mode === "team_meeting"
     readonly property bool iv: backend.settings.meeting_mode === "interviewer"
-    readonly property bool panel: root.team || root.iv || root.briefOpen   // the card above NOW: Items (team), Question bank (interviewer) or the brief (#130)
+    readonly property bool panel: root.team || root.iv || root.briefOpen || root.itemsOpen   // the card above NOW: Items (team / voice command), Question bank (interviewer) or the brief (#130)
+    property string itemsFilter: ""
+    property bool itemsOpen: false
+    property string toastText: ""
+    property string voiceCmdError: ""
+    property bool promptPreviewOpen: false
+    property string promptPreviewTitle: ""
+    property string promptPreviewSystem: ""
+    property string promptPreviewUser: ""
+    property string promptPreviewError: ""
+    property bool promptPreviewLoading: false
+    property int promptPreviewSeq: 0
     readonly property string seriesId: String(backend.state.series || "")
     readonly property string meetingId: String(backend.state.meeting || "")
+    readonly property int transcriptCount: backend.transcript.count
     property bool lastOpen: false
     property var lastTime: null   // last_time.get reply for the current series
     function loadLastTime() {
@@ -87,7 +99,7 @@ Item {
     function closeBrief() { root.briefOpen = false; root.brief = null; root.loadLastTime(); }
     onTeamChanged: loadLastTime()
     onSeriesIdChanged: loadLastTime()
-    onMeetingIdChanged: loadLastTime()
+    onMeetingIdChanged: { loadLastTime(); root.itemsFilter = ""; root.itemsOpen = false; }
     property var liveModels: []
     // Compact view (#138): only the Now card, top right, on a card-sized surface that takes no keyboard focus.
     readonly property bool compact: backend.settings.overlay_compact === true
@@ -151,6 +163,32 @@ Item {
     Client { id: backend }
     Timer { running: root.opened && backend.recording; interval: 1000; repeat: true; triggeredOnStart: true; onTriggered: root.now = Date.now() }
     Timer { id: noteClear; interval: 4000; onTriggered: composer.noteStatus = "" }
+    Timer { id: toastTimer; interval: 5000; onTriggered: root.toastText = "" }
+    function showToast(msg) {
+        root.toastText = String(msg || "");
+        if (root.toastText !== "") toastTimer.restart();
+    }
+    function openPromptPreview(kind, recipeId) {
+        var seq = ++root.promptPreviewSeq;
+        root.promptPreviewOpen = true;
+        root.promptPreviewLoading = true;
+        root.promptPreviewError = "";
+        root.promptPreviewSystem = "";
+        root.promptPreviewUser = "";
+        root.promptPreviewTitle = kind === "recap" ? "Recap prompt" : kind === "live" ? "Live prompt" : "Recipe prompt";
+        var args = { kind: String(kind) };
+        if (recipeId !== undefined && recipeId !== null && recipeId !== "") args.recipe = recipeId;
+        backend.send("prompts.preview", args, function(r) {
+            if (seq !== root.promptPreviewSeq) return;
+            root.promptPreviewLoading = false;
+            if (r.ok && r.data) {
+                root.promptPreviewSystem = String(r.data.system || "");
+                root.promptPreviewUser = String(r.data.user || "");
+            } else {
+                root.promptPreviewError = String(r.error || "Could not load prompt.");
+            }
+        });
+    }
 
     function open(payloadJson) {
         var wasOpen = root.opened;
@@ -357,6 +395,26 @@ Item {
         function onRecipesChanged() { root.loadRecipes(); }
         function onProvidersChanged() { root.loadModels(); }
         function onRecordingChanged() { if (backend.recording && root.briefOpen) root.closeBrief(); }
+        function onVoiceCommand(kind, line, meeting) {
+            var label = kind === "bookmark" ? "Bookmarked line" : kind === "actions" ? "Showing Actions" : kind === "decisions" ? "Showing Decisions" : kind === "questions" ? "Showing Questions" : kind === "ask" ? "Sent to Ask" : "Voice command: " + kind;
+            root.showToast(label);
+            var map = { actions: "action", decisions: "decision", questions: "question" };
+            if (map[kind]) {
+                // asking for a surface means the full overlay, as open() does for the library or a meeting
+                if (!root.opened) root.open("{}");
+                if (root.compact) root.setCompact(false);
+                root.itemsFilter = map[kind];
+                root.briefOpen = false;
+                root.itemsOpen = true;
+                root.library = false;
+            }
+        }
+        function onFallbackUsed(work, provider, model, failed, reason) {
+            var w = work === "follow_ups" ? "Follow-ups" : work === "recap" ? "Recap" : work === "title" ? "Title" : work === "notes" ? "Notes" : (work || "AI");
+            var target = model !== "" ? model : provider;
+            var detail = failed !== "" ? failed + (reason !== "" ? ": " + reason : "") : reason;
+            root.showToast(w + " switched to " + target + (detail !== "" ? " (" + detail + ")" : ""));
+        }
     }
 
     PanelWindow { // qmllint disable uncreatable-type
@@ -561,12 +619,87 @@ Item {
                     }
                 }
 
+                BorderSurface {   // watch rule alert (#182): dismissible banner colored by severity
+                    id: watchBanner
+                    objectName: "watchAlertBanner"
+                    visible: backend.watchAlert !== null && !root.library
+                    readonly property string sev: backend.watchAlert ? backend.watchAlert.severity : "info"
+                    readonly property color sevColor: sev === "critical" ? "#e5484d" : sev === "warning" ? "#e5a000" : Commons.Color.accent
+                    width: parent.width
+                    height: watchRow.implicitHeight + metrics.padY * 2
+                    radius: metrics.radius
+                    color: Qt.alpha(sevColor, sev === "critical" ? 0.16 : sev === "warning" ? 0.14 : 0.12)
+                    borderSpec: Border.localOrSurfaceSpec("popups", "border", sevColor, sevColor, Style.normalBorderWidth)
+                    RowLayout {
+                        id: watchRow
+                        x: metrics.padX; y: metrics.padY
+                        width: parent.width - metrics.padX * 2
+                        spacing: metrics.gap
+                        Column {
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignVCenter
+                            spacing: Style.space(2)
+                            UiText {
+                                objectName: "watchAlertMessage"
+                                width: parent.width
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                text: backend.watchAlert ? backend.watchAlert.message : ""
+                                color: Commons.Color.popups.text
+                                font.pixelSize: metrics.body
+                                font.bold: true
+                            }
+                            UiText {
+                                objectName: "watchAlertSuggestion"
+                                visible: backend.watchAlert !== null && backend.watchAlert.suggestion !== ""
+                                width: parent.width
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                text: backend.watchAlert ? backend.watchAlert.suggestion : ""
+                                color: Commons.Color.popups.text
+                                opacity: metrics.dim
+                                font.pixelSize: metrics.caption
+                            }
+                        }
+                        IconButton { objectName: "watchAlertDismiss"; ts: metrics.ts; Layout.alignment: Qt.AlignVCenter; text: "Dismiss"; bordered: true; onClicked: backend.watchAlert = null }
+                    }
+                }
+
+                BorderSurface {   // transient info toast (voice commands, fallback switches)
+                    id: toastBanner
+                    objectName: "toastBanner"
+                    visible: root.toastText !== ""
+                    width: parent.width
+                    height: toastRow.implicitHeight + metrics.padY * 2
+                    radius: metrics.radius
+                    color: Qt.alpha(Commons.Color.accent, 0.12)
+                    borderSpec: Border.localOrSurfaceSpec("popups", "border", Commons.Color.popups.border, Commons.Color.popups.border, Style.normalBorderWidth)
+                    RowLayout {
+                        id: toastRow
+                        x: metrics.padX; y: metrics.padY
+                        width: parent.width - metrics.padX * 2
+                        spacing: metrics.gap
+                        UiText {
+                            objectName: "toastText"
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignVCenter
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: root.toastText
+                            color: Commons.Color.popups.text
+                            font.pixelSize: metrics.body
+                        }
+                        IconButton { objectName: "toastDismiss"; ts: metrics.ts; Layout.alignment: Qt.AlignVCenter; text: "Dismiss"; bordered: true; onClicked: root.toastText = "" }
+                    }
+                }
+
                 Library {
                     id: lib
                     settingsHeader: settingsControls
                     onConfirmRequested: function(message, label, yes, options) { root.ask(message, label, yes, options); }
                     onCloseRequested: root.library = false
                     onPickerShown: function(name, shown) { root.pickerSeen(name, shown); }
+                    onShowPromptRequested: function(kind, recipeId) { root.openPromptPreview(kind, recipeId); }
                     visible: root.library
                     client: backend
                     theme: metrics
@@ -776,7 +909,9 @@ Item {
                         lastOpen: root.lastOpen
                         lastTime: root.lastTime
                         brief: root.briefOpen ? root.brief : null
+                        kindFilter: root.itemsFilter
                         onBriefClosed: root.closeBrief()
+                        onClearFilter: { root.itemsFilter = ""; root.itemsOpen = false; }
                         onLastOpenToggled: root.lastOpen = !root.lastOpen
                         onItemsChanged: root.loadLastTime()
                         onPrepareRequested: root.showLibrary("candidate")
@@ -934,6 +1069,13 @@ Item {
                 }
                 UiText { visible: root.modelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list chat models. " + root.modelsError + root.fix(root.chatProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
                 UiText { visible: root.liveModelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list live answer models. " + root.liveModelsError + root.fix(root.liveProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
+                Flow {
+                    width: parent.width
+                    spacing: metrics.gap
+                    bottomPadding: metrics.gap
+                    IconButton { objectName: "showLivePrompt"; ts: metrics.ts; text: "Show live prompt"; bordered: true; tooltipText: "Preview the full live answer prompt"; onClicked: root.openPromptPreview("live", null) }
+                    IconButton { objectName: "showRecapPrompt"; ts: metrics.ts; text: "Show recap prompt"; bordered: true; tooltipText: "Preview the full recap prompt"; onClicked: root.openPromptPreview("recap", null) }
+                }
                 Column {
                     width: parent.width
                     spacing: Style.spacing.xs
@@ -1022,6 +1164,68 @@ Item {
                         }
                         Item { Layout.fillWidth: true }
                     }
+                    RowLayout {
+                        width: parent.width
+                        height: metrics.ctl
+                        spacing: metrics.gap
+                        UiText {
+                            Layout.alignment: Qt.AlignVCenter
+                            textFormat: Text.PlainText
+                            text: backend.lockedLabel("voice_commands", "Voice commands")
+                            color: Commons.Color.popups.text
+                            font.pixelSize: metrics.body
+                        }
+                        Check {
+                            objectName: "voiceCommandsToggle"
+                            ts: metrics.ts
+                            accessibleName: "Voice commands"
+                            Layout.alignment: Qt.AlignVCenter
+                            enabled: !backend.isLocked("voice_commands") && backend.voice.enrolled === true && !root.voicePaused
+                            checked: backend.settings.voice_commands === true
+                            onToggled: {
+                                var next = backend.settings.voice_commands !== true;
+                                backend.setSetting("voice_commands", next, function(r) {
+                                    root.voiceCmdError = r.ok ? "" : String(r.error || "Could not update voice commands.");
+                                });
+                            }
+                        }
+                        UiText {
+                            Layout.alignment: Qt.AlignVCenter
+                            textFormat: Text.PlainText
+                            text: backend.lockedLabel("voice_command_phrase", "Phrase")
+                            color: Commons.Color.popups.text
+                            font.pixelSize: metrics.body
+                        }
+                        Input {
+                            id: voicePhraseInput
+                            objectName: "voiceCommandPhrase"
+                            accessibleName: "Voice command phrase"
+                            ts: metrics.ts
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignVCenter
+                            enabled: !backend.isLocked("voice_command_phrase")
+                            text: String(backend.settings.voice_command_phrase !== undefined ? backend.settings.voice_command_phrase : "hey meeting")
+                            placeholderText: "hey meeting"
+                            onEditingFinished: {
+                                var cur = String(backend.settings.voice_command_phrase !== undefined ? backend.settings.voice_command_phrase : "hey meeting");
+                                if (text !== cur) backend.setSetting("voice_command_phrase", text);
+                            }
+                        }
+                    }
+                    UiText {
+                        objectName: "voiceCommandReason"
+                        visible: text !== ""
+                        width: parent.width
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        text: {
+                            var reason = !backend.voice.enrolled ? "Enroll your voice before turning on voice commands." : (root.voicePaused ? "Resume the voice check before turning on voice commands." : root.voiceCmdError);
+                            return (reason !== "" ? reason + " " : "") + "Commands need about 1.5 seconds of clear speech. In testing, about 1 in 20 commands from the enrolled speaker were missed.";
+                        }
+                        color: Commons.Color.popups.text
+                        opacity: metrics.dim
+                        font.pixelSize: metrics.caption
+                    }
                 }
                 }
             }
@@ -1048,6 +1252,56 @@ Item {
                     }
                 }
                 IconButton { ts: root.ts; anchors.top: parent.top; anchors.right: parent.right; text: "Close"; tooltipText: "Close the preview"; onClicked: root.previewText = "" }
+            }
+
+            // Read-only scrollable prompt preview dialog (recipes and AI settings).
+            Rectangle {
+                objectName: "promptPreviewDialog"
+                visible: root.promptPreviewOpen && !root.compact
+                anchors.fill: parent
+                anchors.topMargin: Style.space(84)
+                anchors.leftMargin: Style.space(40)
+                anchors.rightMargin: Style.space(40)
+                anchors.bottomMargin: Style.space(40)
+                color: root.solid
+                border.color: Commons.Color.popups.border
+                border.width: Style.normalBorderWidth
+                radius: metrics.radius
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: Style.spacing.md
+                    spacing: Style.spacing.sm
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: metrics.gap
+                        UiText {
+                            objectName: "promptPreviewTitle"
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignVCenter
+                            textFormat: Text.PlainText
+                            text: root.promptPreviewTitle
+                            color: Commons.Color.popups.text
+                            font.pixelSize: metrics.subtitle
+                            font.bold: true
+                        }
+                        IconButton { objectName: "promptPreviewClose"; ts: metrics.ts; Layout.alignment: Qt.AlignVCenter; text: "Close"; tooltipText: "Close prompt preview"; onClicked: root.promptPreviewOpen = false }
+                    }
+                    ScrollView {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        contentWidth: availableWidth
+                        UiText {
+                            objectName: "promptPreviewText"
+                            width: card.width - Style.space(120)
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: root.promptPreviewLoading ? "Loading…" : root.promptPreviewError !== "" ? ("Error: " + root.promptPreviewError) : ("SYSTEM:\n" + root.promptPreviewSystem + "\n\nUSER:\n" + root.promptPreviewUser)
+                            color: Commons.Color.popups.text
+                            font.pixelSize: metrics.body
+                        }
+                    }
+                }
             }
 
             // Resize zones on the edges (6 px) and corners (12 px).

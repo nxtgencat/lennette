@@ -1,5 +1,7 @@
 use crate::db::{self, settings};
+use regex::RegexBuilder;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 pub const SELECTED_KEY: &str = "selected_context_profile";
 const MIGRATED_KEY: &str = "context_profiles_migrated";
@@ -177,6 +179,81 @@ pub fn set_folder(c: &Connection, id: &str, path: &str) -> Result<String, String
     Ok(stored)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchRule {
+    pub words: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    pub severity: WatchSeverity,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WatchSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+pub fn watch_rules(c: &Connection, id: &str) -> Vec<WatchRule> {
+    c.query_row(
+        "SELECT watch_rules FROM context_profiles WHERE id=?1",
+        [id],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|stored| serde_json::from_str(&stored).ok())
+    .unwrap_or_default()
+}
+
+pub fn set_watch_rules(c: &Connection, id: &str, rules: &[WatchRule]) -> Result<(), String> {
+    if rules.len() > 50 {
+        return Err("A profile can have at most 50 watch rules.".into());
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        let number = index + 1;
+        if rule.words.iter().all(|word| word.trim().is_empty())
+            && rule.pattern.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(format!(
+                "Watch rule {number} needs at least one word or a pattern."
+            ));
+        }
+        if let Some(pattern) = &rule.pattern {
+            // An empty regex matches every line.
+            if pattern.trim().is_empty() {
+                return Err(format!("The pattern in watch rule {number} is empty."));
+            }
+            if pattern.chars().count() > 500 {
+                return Err(format!(
+                    "The pattern in watch rule {number} must be at most 500 characters."
+                ));
+            }
+            RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|_| {
+                    format!("The pattern in watch rule {number} is invalid or too complex.")
+                })?;
+        }
+    }
+    let stored = serde_json::to_string(rules).map_err(|_| "Could not save watch rules.")?;
+    let changed = c
+        .execute(
+            "UPDATE context_profiles SET watch_rules=?2,updated_at=datetime('now') WHERE id=?1",
+            params![id, stored],
+        )
+        .map_err(|_| "Could not save watch rules.")?;
+    if changed == 0 {
+        return Err("No such profile.".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Document {
     pub id: i64,
@@ -212,6 +289,121 @@ pub fn remove_document(c: &Connection, profile: &str, id: i64) -> db::Result<boo
 mod tests {
     use super::*;
     use crate::db::Database;
+
+    fn watch_profile() -> Database {
+        let database = Database::in_memory().unwrap();
+        save(
+            database.connection(),
+            &Profile {
+                id: "watch".into(),
+                name: "Watch test".into(),
+                personal_context: String::new(),
+                meeting_context: String::new(),
+            },
+        )
+        .unwrap();
+        database
+    }
+
+    fn example_rule() -> WatchRule {
+        WatchRule {
+            words: vec!["moonstone".into()],
+            pattern: None,
+            severity: WatchSeverity::Warning,
+            message: "Moonstone mentioned.".into(),
+            suggestion: Some("Check the sample box.".into()),
+        }
+    }
+
+    #[test]
+    fn watch_rules_reject_bad_pattern() {
+        let database = watch_profile();
+        let rule = WatchRule {
+            pattern: Some("[".into()),
+            ..example_rule()
+        };
+        assert!(set_watch_rules(database.connection(), "watch", &[rule]).is_err());
+    }
+
+    #[test]
+    fn watch_rules_reject_empty_rule() {
+        let database = watch_profile();
+        let rule = WatchRule {
+            words: vec![],
+            ..example_rule()
+        };
+        assert!(set_watch_rules(database.connection(), "watch", &[rule]).is_err());
+    }
+
+    #[test]
+    fn watch_rules_reject_blank_pattern() {
+        let database = watch_profile();
+        let rule = WatchRule {
+            pattern: Some("  ".into()),
+            ..example_rule()
+        };
+        assert!(set_watch_rules(database.connection(), "watch", &[rule]).is_err());
+    }
+
+    #[test]
+    fn watch_rules_reject_51_rules() {
+        let database = watch_profile();
+        assert!(
+            set_watch_rules(database.connection(), "watch", &vec![example_rule(); 51]).is_err()
+        );
+    }
+
+    #[test]
+    fn watch_rules_reject_501_character_pattern() {
+        let database = watch_profile();
+        let rule = WatchRule {
+            pattern: Some("é".repeat(501)),
+            ..example_rule()
+        };
+        assert!(set_watch_rules(database.connection(), "watch", &[rule]).is_err());
+    }
+
+    #[test]
+    fn watch_rules_round_trip() {
+        let database = watch_profile();
+        let c = database.connection();
+        let rules = [
+            example_rule(),
+            WatchRule {
+                words: vec![],
+                pattern: Some("sample #[0-9]+".into()),
+                suggestion: None,
+                ..example_rule()
+            },
+        ];
+        set_watch_rules(c, "watch", &rules).unwrap();
+        assert_eq!(watch_rules(c, "watch"), rules);
+        set_watch_rules(c, "watch", &[]).unwrap();
+        assert!(watch_rules(c, "watch").is_empty());
+    }
+
+    #[test]
+    fn watch_rules_default_to_empty_for_existing_profile() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(db::schema::SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO context_profiles(id,name) VALUES('watch','Watch test')",
+            [],
+        )
+        .unwrap();
+        let database = Database::prepare(c).unwrap();
+        let c = database.connection();
+        let stored: String = c
+            .query_row(
+                "SELECT watch_rules FROM context_profiles WHERE id='watch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "[]");
+        assert!(watch_rules(c, "watch").is_empty());
+    }
+
     #[test]
     fn project_folder_is_checked_kept_and_cleared() {
         let database = Database::in_memory().unwrap();

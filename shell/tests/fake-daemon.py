@@ -78,10 +78,15 @@ LIB_ITEMS = [{"id": "f1", "meeting_id": 1, "series_id": None, "kind": "action", 
 stopping_arg = next((a.split("=", 1)[1] if "=" in a else "call_end:7:30" for a in sys.argv if a == "--stopping" or a.startswith("--stopping=")), None)
 inactivity_arg = next((int(a.split("=", 1)[1]) if "=" in a else 10 for a in sys.argv if a == "--inactivity" or a.startswith("--inactivity=")), None)
 window_states = "--window-states" in sys.argv
+voice_command_sc = "--voice-command" in sys.argv
+watch_alert_sc = "--watch-alert" in sys.argv
+speakers_sc = "--speakers" in sys.argv
+show_prompt_sc = "--show-prompt" in sys.argv
+fallback_toast_sc = "--fallback-toast" in sys.argv
 call_win_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--call-window=")), "bound:Zoom" if window_states or stopping_arg else "")
 paused_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--autoshots-paused=")), "countdown" if stopping_arg else None)
 for_call = "--for-call" in sys.argv or bool(stopping_arg)
-live = "--live" in sys.argv or compact_arg or k8s or team or iv or err or drop or bool(stopping_arg) or inactivity_arg is not None or window_states
+live = "--live" in sys.argv or compact_arg or k8s or team or iv or err or drop or bool(stopping_arg) or inactivity_arg is not None or window_states or voice_command_sc or watch_alert_sc or speakers_sc or show_prompt_sc or fallback_toast_sc
 scale = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--scale=")), 100)
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 live_ago = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--live-since=")), 754_000)   # --live-since=<ms-ago>: where the recording started
@@ -128,7 +133,7 @@ NOTICED = []
 TURNS = itertools.count(2)
 HANDLERS = set()   # connected clients: --drop's answer goes to whoever is connected, as the real daemon's does
 VOICE = {"enrolled": False, "model": "", "created": 0}
-settings = {"auto_record_on_call": auto, "inactivity_stop_minutes": 10, "reduce_motion": False, "chat_provider": "claude-sub", "chat_model": "sonnet", "live_provider": "claude-sub", "live_model": "haiku", "response_pace": "Balanced", "text_scale": scale, "voice_check_paused": False, "export_meetings": True, "export_folder": ""}
+settings = {"auto_record_on_call": auto, "inactivity_stop_minutes": 10, "reduce_motion": False, "chat_provider": "claude-sub", "chat_model": "sonnet", "live_provider": "claude-sub", "live_model": "haiku", "response_pace": "Balanced", "text_scale": scale, "voice_check_paused": False, "voice_commands": False, "voice_command_phrase": "hey meeting", "export_meetings": True, "export_folder": ""}
 
 
 if voice_mode:
@@ -225,6 +230,9 @@ DATA = {
 }
 if library:
     DATA["session.list"].append({"id": 3, "kind": "meeting", "title": "Quick sync", "started_at": "2026-10-29 08:00:00", "duration_seconds": 20, "line_count": 3})
+if speakers_sc:
+    DATA["session.list"].insert(0, {"id": 2, "kind": "meeting", "title": "Live sync", "started_at": "2026-10-30 10:00:00", "duration_seconds": 157, "line_count": 12})
+    state.update(recording=True, meeting="2", since=int(time.time() * 1000) - 157_000)
 if discard:
     DATA["session.list"].append({"id": 10, "kind": "meeting", "title": "Short test call", "started_at": "2026-10-29 07:00:00", "duration_seconds": 15, "line_count": 2})
 if locked:
@@ -369,8 +377,16 @@ def profile(name):
     return next((p for p in profiles if p["name"] == name), None)
 
 
+WATCH_RULES = {}
+
+
 def profiles_cmd(cmd, a):
     """Returns (ok, data_or_error) for profiles.* and prompts.* commands."""
+    if cmd == "prompts.preview":
+        k = str(a.get("kind", "live"))
+        r = a.get("recipe")
+        sys_txt = f"Preview system prompt ({k})" + (f" recipe={r}" if r is not None else "")
+        return True, {"system": sys_txt, "user": "Preview user prompt [transcript]"}
     if cmd == "profiles.list":
         return True, profiles
     if cmd == "prompts.get":
@@ -410,6 +426,27 @@ def profiles_cmd(cmd, a):
         p.update(files=3 if path else None, partial=False, indexing=False, error=None)
     elif cmd == "profiles.detach":
         p["documents"] = [d for d in p["documents"] if d["id"] != a["id"]]
+    elif cmd == "profiles.watch_rules":
+        return True, list(WATCH_RULES.get(p["name"], []))
+    elif cmd == "profiles.set_watch_rules":
+        rules = a.get("rules", [])
+        if len(rules) > 50:
+            return False, "A profile can have at most 50 watch rules."
+        for idx, rule in enumerate(rules, 1):
+            words = [w for w in rule.get("words", []) if str(w).strip()]
+            pat = rule.get("pattern")
+            if not words and (pat is None or str(pat) == ""):
+                return False, f"Watch rule {idx} needs at least one word or a pattern."
+            if pat is not None:
+                if str(pat).strip() == "":
+                    return False, f"The pattern in watch rule {idx} is empty."
+                if len(str(pat)) > 500:
+                    return False, f"The pattern in watch rule {idx} must be at most 500 characters."
+                try:
+                    re.compile(str(pat))
+                except re.error:
+                    return False, f"The pattern in watch rule {idx} is invalid or too complex."
+        WATCH_RULES[p["name"]] = rules
     return True, {}
 
 
@@ -432,7 +469,7 @@ if iv:
                            ])]}}
     DATA["candidates.list"] = [CANDS["c1"]["row"]]
     DATA["items.list"] = []
-if team:
+if team or voice_command_sc:
     state["series"] = "s1"
     state["meeting"] = "m2"
     DATA["series.list"] = [{"id": "s1", "name": "Weekly platform sync", "created_at": "2026-10-01 09:00:00"}]
@@ -771,6 +808,10 @@ class Handler(socketserver.StreamRequestHandler):
             log(cmd + (" " + str(req.get("args", {}).get("key")) if cmd == "settings.set" else " " + str(req.get("args", {}).get("language")) if cmd == "meeting.language.set" else "") + (" title=" + str(req.get("args", {}).get("title", "")) + (" new" if req.get("args", {}).get("new") else "") + " reason=" + ("call" if req.get("args", {}).get("reason") == "call" else "user") if cmd == "record.start" else "") + (" reason=" + str(req.get("args", {}).get("reason")) if cmd == "record.stop" and req.get("args", {}).get("reason") else "") + (" gen=" + str(req.get("args", {}).get("gen")) if cmd == "record.keep" else "") + (" line=" + str(req.get("args", {}).get("line")) + " text=" + str(req.get("args", {}).get("text", "")) if cmd == "chat.send" and req.get("args", {}).get("line") else " text=" + str(req.get("args", {}).get("text", "")) if cmd == "chat.send" else "") + (" app_request" if cmd == "chat.send" and req.get("args", {}).get("app_request") else ""))
             if grounded and cmd in ("test.ask_error", "test.ask_slow", "test.ask_series"):   # #132
                 ASK[cmd[len("test.ask_"):]] = bool(req.get("args", {}).get("on", True))
+                self.send({"id": req["id"], "ok": True, "data": {}})
+                continue
+            if cmd == "test.cast":
+                cast(req.get("args", {}).get("event", {}))
                 self.send({"id": req["id"], "ok": True, "data": {}})
                 continue
             if desktop and cmd.startswith("test."):
@@ -1230,8 +1271,22 @@ class Handler(socketserver.StreamRequestHandler):
                 self.send({"id": req["id"], "ok": True, "data": {}})
                 self.send({"event": "state", **state})
                 continue
+            if cmd == "meetings.speaker_stats":
+                m = str(req.get("args", {}).get("meeting", ""))
+                log(f"speaker_stats {time.monotonic():.3f} {m}")
+                if m in ("2", "m2"):
+                    stats = [
+                        {"label": "You", "speaker_key": "me", "seconds": 95.0, "turns": 4},
+                        {"label": "Alex", "speaker_key": "0", "seconds": 62.0, "turns": 3},
+                    ]
+                else:
+                    stats = [
+                        {"label": "Sam", "speaker_key": "0", "seconds": 140.0, "turns": 5},
+                    ]
+                self.send({"id": req["id"], "ok": True, "data": stats})
+                continue
             if cmd.startswith(("profiles.", "prompts.")):
-                if cmd == "profiles.folder":
+                if cmd in ("profiles.folder", "profiles.set_watch_rules"):
                     log("payload " + cmd + " " + json.dumps(req.get("args", {}), sort_keys=True))
                 ok, data = profiles_cmd(cmd, req.get("args", {}))
                 self.send({"id": req["id"], "ok": ok, **({"data": data} if ok else {"error": data})})
@@ -1246,6 +1301,13 @@ class Handler(socketserver.StreamRequestHandler):
                 continue
             if cmd == "settings.set":
                 k, val = req["args"]["key"], req["args"].get("value")
+                if k == "voice_commands" and val is True:
+                    if settings.get("voice_check_paused"):
+                        self.send({"id": req["id"], "ok": False, "error": "Resume the voice check before turning on voice commands."})
+                        continue
+                    if not VOICE["enrolled"]:
+                        self.send({"id": req["id"], "ok": False, "error": "Enroll your voice before turning on voice commands."})
+                        continue
                 if k in ("chat_provider", "live_provider", "speech_provider") and isinstance(val, str) and val.startswith("custom-"):
                     want_kind = "speech" if k == "speech_provider" else "chat"
                     if not any(c["id"] == val and c["kind"] == want_kind for c in CUSTOM_PROVIDERS):

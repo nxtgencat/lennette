@@ -62,7 +62,7 @@ pub struct ChatSend {
     pub no_context: bool,
     #[serde(default)]
     pub app_request: bool,
-    /// Daemon-built questions only (catch-up): the meeting and cancel epoch the quoted text
+    /// Daemon-built questions only: the meeting and cancel epoch the question
     /// came from. Never read from a request.
     #[serde(skip)]
     pub bound: Option<(String, u64)>,
@@ -481,6 +481,13 @@ pub struct PromptArg {
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PromptsPreview {
+    pub kind: String,
+    #[serde(default)]
+    pub recipe: Option<i64>,
 }
 
 #[cfg(test)]

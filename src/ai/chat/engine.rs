@@ -36,6 +36,19 @@ pub enum ChatError {
     Cli(String),
 }
 
+/// Whether a failed turn can move on to the next provider before streaming.
+pub fn moves_on(err: &ChatError) -> bool {
+    matches!(
+        err,
+        ChatError::Request(_)
+            | ChatError::Cli(_)
+            | ChatError::Status {
+                status: 402 | 408 | 429 | 500..=599,
+                ..
+            }
+    )
+}
+
 /// Per-turn prompt and image attachments supplied alongside the conversation history.
 #[derive(Debug, Clone, Default)]
 pub struct TurnContext {
@@ -607,6 +620,52 @@ fn public_error(err: ChatError, redactor: &Redactor) -> ChatError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moves_on_not_configured() {
+        assert!(!moves_on(&ChatError::NotConfigured));
+    }
+
+    #[test]
+    fn moves_on_missing_key() {
+        assert!(!moves_on(&ChatError::MissingKey));
+    }
+
+    #[test]
+    fn moves_on_request() {
+        let error = http_client().get("not a URL").build().unwrap_err();
+        assert!(moves_on(&ChatError::Request(error)));
+    }
+
+    #[test]
+    fn moves_on_status() {
+        for (status, expected) in [
+            (400, false),
+            (402, true),
+            (408, true),
+            (429, true),
+            (499, false),
+            (500, true),
+            (599, true),
+            (600, false),
+        ] {
+            let error = ChatError::Status {
+                status,
+                message: String::new(),
+            };
+            assert_eq!(moves_on(&error), expected, "HTTP {status}");
+        }
+    }
+
+    #[test]
+    fn moves_on_protocol() {
+        assert!(!moves_on(&ChatError::Protocol("invalid response".into())));
+    }
+
+    #[test]
+    fn moves_on_cli() {
+        assert!(moves_on(&ChatError::Cli("could not start".into())));
+    }
 
     #[test]
     fn saved_sources_do_not_change_provider_request_body() {
