@@ -14,7 +14,7 @@ let
       nativeBuildInputs = [ bzip2 ];
       src = fetchurl {
         url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${name}.tar.bz2";
-        hash = "sha256-FJXpG1nX/FPdypHzQxdY7Jn4+iU/2w4ehRvg9ysUsPk=";
+        hash = "sha256-orxQhmfhAWAk1KM1YnwfPYZqC55woief7SmbGOdW49E=";
       };
       passthru = {
         encoder = "${self}/encoder.int8.onnx";
