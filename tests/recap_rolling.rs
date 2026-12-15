@@ -149,8 +149,9 @@ async fn failed_recap_retries_keep_search_and_explicit_export_on_the_last_succes
         let phase = phase.clone();
         move |request| {
             let phase = phase.load(Ordering::SeqCst);
+            // Exercise failed regeneration without moving on to another provider.
             if phase == 1 {
-                return Some((502, "private provider response".into()));
+                return Some((400, "private provider response".into()));
             }
             if !request.contains("Recap this finished meeting") {
                 return None;
@@ -165,7 +166,7 @@ async fn failed_recap_retries_keep_search_and_explicit_export_on_the_last_succes
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap();
             Some(if phase == 2 {
-                (503, "private provider response".into())
+                (422, "private provider response".into())
             } else {
                 (200, "Replacement recap".into())
             })
@@ -266,7 +267,7 @@ async fn failed_recap_retries_keep_search_and_explicit_export_on_the_last_succes
             assert_eq!(notes["text"], original.content);
             let error = notes["error"].as_str().unwrap();
             assert!(
-                error.contains(if step == 1 { "refresh" } else { "503" }),
+                error.contains(if step == 1 { "refresh" } else { "422" }),
                 "{error}"
             );
             assert!(!error.contains("private provider response"));

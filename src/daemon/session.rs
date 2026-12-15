@@ -458,7 +458,7 @@ struct SplitPending {
 const SPLIT_KEEP_WINDOW: Duration = Duration::from_secs(600);
 
 /// Counts one running turn with a remote destination, until it ends or is aborted.
-struct RemoteTurn(Arc<AtomicUsize>);
+pub(crate) struct RemoteTurn(Arc<AtomicUsize>);
 
 impl RemoteTurn {
     fn new(count: &Arc<AtomicUsize>) -> Self {
@@ -471,6 +471,11 @@ impl Drop for RemoteTurn {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+struct ChatOrigin {
+    conversation: String,
+    meeting: Option<String>,
 }
 
 /// Calendar lookups for one meeting. While any is pending its row stays NULL (never discardable);
@@ -725,6 +730,9 @@ pub struct Daemon {
     elig_gen: AtomicU64,
     /// Running chat turns whose provider chain can leave the machine: Cloud stays on while any runs.
     remote_turns: Arc<AtomicUsize>,
+    /// Unit tests must opt in before the provider chain can use host CLIs.
+    #[cfg(test)]
+    skip_chat_clis: AtomicBool,
     /// Project folder index (#180); None when its file could not be opened.
     project: Option<Arc<project::Index>>,
     /// Scan state per profile id, kept outside `inner` so a scan never holds the session lock.
@@ -818,11 +826,12 @@ impl NotesJob {
         known.ok_or_else(|| "Could not verify the meeting's privacy settings.".into())
     }
 
-    fn authorize(&self, config: &ProviderConfig) -> Result<(), String> {
-        if self.local(&mut self.daemon.inner.lock())? && !local_notes_provider(config) {
+    fn authorize(&self, config: &ProviderConfig) -> Result<Option<RemoteTurn>, String> {
+        let mut g = self.daemon.inner.lock();
+        if self.local(&mut g)? && !local_notes_provider(config) {
             return Err("This meeting is local-only. Its notes require a local provider.".into());
         }
-        Ok(())
+        Ok((!local_notes_provider(config)).then(|| self.daemon.start_remote_attempt(&g)))
     }
 }
 
@@ -1299,7 +1308,7 @@ fn speech_leaves(config: &ProviderConfig) -> bool {
     !(local_speech(&config.id) && stays_local(config) && stream_local)
 }
 
-fn local_notes_provider(config: &ProviderConfig) -> bool {
+pub(crate) fn local_notes_provider(config: &ProviderConfig) -> bool {
     (config.id == "ollama" || config.id.starts_with("custom-")) && stays_local(config)
 }
 
@@ -1522,6 +1531,10 @@ fn read_key_file(path: Option<std::ffi::OsString>, provider: &str) -> Option<Str
 
 /// The Ollama Cloud key given outside the app: the Nix key file, then `OLLAMA_API_KEY`.
 fn external_ollama_key() -> Option<String> {
+    // Tests never use the host's key: they would send requests to Ollama Cloud.
+    if cfg!(test) {
+        return None;
+    }
     read_key_file(
         std::env::var_os("NIXARCHY_MEETINGAI_OLLAMA_KEY_FILE"),
         "Ollama",
@@ -1875,6 +1888,8 @@ impl Daemon {
             autoshots_epoch: AtomicU64::new(0),
             elig_gen: AtomicU64::new(0),
             remote_turns: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            skip_chat_clis: AtomicBool::new(true),
             project,
             project_scans: Arc::default(),
             #[cfg(test)]
@@ -3384,6 +3399,10 @@ impl Daemon {
             (&s.chat_provider, &s.chat_model)
         };
         let usable = |id: &str| {
+            #[cfg(test)]
+            if self.skip_chat_clis.load(Ordering::Relaxed) && cli_binary(id).is_some() {
+                return false;
+            }
             (!local || id == "ollama" || id.starts_with("custom-"))
                 && cli_binary(id).is_none_or(cli::on_path)
                 && self
@@ -3397,7 +3416,7 @@ impl Daemon {
             .collect()
     }
 
-    /// The configuration non-turn work (titles, notes, follow-ups) uses.
+    /// The configuration for work that only uses the first provider.
     fn chat_config(&self, s: &Settings, local: bool) -> Option<ProviderConfig> {
         self.chain(s, false, local).into_iter().next()
     }
@@ -3432,6 +3451,75 @@ impl Daemon {
                     && (self.local_only.load(Ordering::Relaxed)
                         || g.recording.as_ref().is_some_and(|r| r.local))),
         )
+    }
+
+    fn chat_origin(g: &Inner) -> Option<ChatOrigin> {
+        Some(ChatOrigin {
+            conversation: g.chat.conversation_id()?.to_owned(),
+            meeting: Self::context_meeting(g).map(str::to_owned),
+        })
+    }
+
+    fn conversation_local(&self, g: &Inner, origin: &ChatOrigin) -> db::Result<bool> {
+        let c = g.db.connection();
+        let id = &origin.conversation;
+        conversations::require_conversation(c, id)?;
+        if (g.chat.conversation_id() == Some(id) && self.local_only.load(Ordering::Relaxed))
+            || origin
+                .meeting
+                .as_deref()
+                .is_some_and(|m| self.meeting_privacy(g, m) != Some(false))
+        {
+            return Ok(true);
+        }
+        if let Some(candidate) = candidates::for_conversation(c, id)?
+            && candidates::get(c, &candidate)?.is_none_or(|candidate| candidate.local_only)
+        {
+            return Ok(true);
+        }
+        let mut statement =
+            c.prepare("SELECT meeting_id FROM meeting_conversations WHERE conversation_id=?1")?;
+        for meeting in statement.query_map([id], |row| row.get::<_, String>(0))? {
+            if self.meeting_privacy(g, &meeting?) != Some(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn authorize_chat(
+        &self,
+        origin: &ChatOrigin,
+        config: &ProviderConfig,
+        reservation: Option<RemoteTurn>,
+    ) -> Result<Option<RemoteTurn>, String> {
+        let g = self.inner.lock();
+        let local = self.conversation_local(&g, origin).unwrap_or(true);
+        if local_notes_provider(config) {
+            return Ok(None);
+        }
+        if local {
+            return Err("This conversation is local-only. It requires a local provider.".into());
+        }
+        Ok(Some(
+            reservation.unwrap_or_else(|| self.start_remote_attempt(&g)),
+        ))
+    }
+
+    fn start_remote_attempt(&self, g: &Inner) -> RemoteTurn {
+        let remote = RemoteTurn::new(&self.remote_turns);
+        self.emit_state(g);
+        remote
+    }
+
+    fn emit_fallback(&self, work: &str, result: &recap::Attempted) {
+        if let Some((failed, reason)) = result.failed.last() {
+            self.emit(
+                "fallback.used",
+                json!({"work": work, "provider": result.answered.id, "model": result.answered.model,
+                       "failed": failed, "reason": reason}),
+            );
+        }
     }
 
     fn register_notes(
@@ -3487,12 +3575,14 @@ impl Daemon {
 
     /// [`Self::local_for`] the meeting the session is in.
     fn local_now(&self, g: &Inner) -> bool {
-        let meeting = g
-            .meeting_id
+        self.local_for(g.db.connection(), Self::context_meeting(g))
+    }
+
+    fn context_meeting(g: &Inner) -> Option<&str> {
+        g.meeting_id
             .as_deref()
             .or(g.finishing_meeting.as_deref())
-            .or(g.resume_meeting.as_deref());
-        self.local_for(g.db.connection(), meeting)
+            .or(g.resume_meeting.as_deref())
     }
 
     fn speech_config(&self, s: &Settings, local: bool) -> Option<ProviderConfig> {
@@ -4200,6 +4290,7 @@ impl Daemon {
         g.automatic_inflight = automatic;
         let guarded = Self::guarded(g);
         let said = Self::said_now(g);
+        let origin = Self::chat_origin(g).expect("chat.begin stores a conversation");
         let me = self.clone();
         let cancel = Arc::new(cancel_rx);
         // The turn keeps its own chain: a later settings change must not clear Cloud while it runs.
@@ -4215,8 +4306,9 @@ impl Daemon {
                     context.system = context.system.map(|s| format!("{s}\n\n{extra}"));
                     let (me, chain, history, cancel) =
                         (me.clone(), chain.clone(), history.clone(), cancel.clone());
+                    let origin = &origin;
                     async move {
-                        me.run_chain(&chain, &history, &context, cancel, turn, true)
+                        me.run_chain(&chain, &history, &context, cancel, (turn, origin), true)
                             .await
                             .map_err(|e| e.to_string())
                     }
@@ -4228,7 +4320,7 @@ impl Daemon {
                     }
                 })
             } else {
-                me.run_chain(&chain, &history, &context, cancel, turn, false)
+                me.run_chain(&chain, &history, &context, cancel, (turn, &origin), false)
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -4249,25 +4341,28 @@ impl Daemon {
         history: &[Message],
         context: &TurnContext,
         cancel: Arc<watch::Receiver<bool>>,
-        turn: u64,
+        (turn, origin): (u64, &ChatOrigin),
         quiet: bool,
     ) -> Result<String, engine::ChatError> {
         let last = Mutex::new(Instant::now());
         let streamed = AtomicBool::new(false);
         try_chain(chain, &streamed, |attempt, config| {
-            if attempt > 0 {
-                let mut g = self.inner.lock();
-                g.effective = (config.id.clone(), config.model.clone());
-                g.loading = loopback_ollama(config);
-            }
-            let client = if loopback_ollama(config) {
-                engine::loading_http_client()
-            } else {
-                engine::http_client()
-            };
             let (last, streamed, cancel) = (&last, &streamed, cancel.clone());
             async move {
-                engine::stream_chat_bounded(&client, config, history, context, cancel, |delta| {
+                let _remote = self
+                    .authorize_chat(origin, config, None)
+                    .map_err(engine::ChatError::Protocol)?;
+                if attempt > 0 {
+                    let mut g = self.inner.lock();
+                    g.effective = (config.id.clone(), config.model.clone());
+                    g.loading = loopback_ollama(config);
+                }
+                let client = if loopback_ollama(config) {
+                    recap::meeting_loading_client()
+                } else {
+                    recap::meeting_client(local_notes_provider(config))
+                };
+                engine::stream_chat_bounded(client, config, history, context, cancel, |delta| {
                     let checkpoint = last.lock().elapsed() >= Duration::from_millis(150);
                     if checkpoint {
                         *last.lock() = Instant::now();
@@ -4389,9 +4484,10 @@ impl Daemon {
         {
             return;
         }
-        let Some(config) = self.chat_config(&g.settings, self.local_now(g)) else {
+        let Some(origin) = Self::chat_origin(g) else {
             return;
         };
+        let chain = self.chain(&g.settings, false, self.local_now(g));
         let mut history: Vec<Message> = g
             .conversation
             .messages()
@@ -4429,23 +4525,21 @@ impl Daemon {
         let turn = g.turn;
         let guarded = Self::guarded(g);
         let said = Self::said_now(g);
-        let remote = (!local_notes_provider(&config)).then(|| RemoteTurn::new(&self.remote_turns));
         g.follow_up_task = Some(tokio::spawn(async move {
-            let remote = remote;
+            let Some(providers) = chain.split_first() else {
+                return;
+            };
+            let authorize = |config: &ProviderConfig| me.authorize_chat(&origin, config, None);
             let result = tokio::time::timeout(
                 Duration::from_secs(25),
-                engine::stream_chat(
-                    &engine::http_client(),
-                    &config,
-                    &history,
-                    &context,
-                    Arc::new(watch::channel(false).1),
-                    |_| {},
-                ),
+                recap::attempt_chain(providers, &authorize, &history, &context),
             )
             .await;
             let generated = match result {
-                Ok(Ok(text)) => parse_follow_ups(&text),
+                Ok(Ok(result)) => {
+                    me.emit_fallback("follow_ups", &result);
+                    parse_follow_ups(&result.text)
+                }
                 _ => Vec::new(),
             };
             // An assessment is dropped rather than retried: suggestions are optional.
@@ -4454,8 +4548,7 @@ impl Daemon {
                 .filter(|t| !guarded || guard::assessment(t, &said).is_none())
                 .collect();
             me.publish_follow_ups(turn, &generated);
-            if remote.is_some() {
-                drop(remote);
+            if chat_leaves(&chain) {
                 me.emit_state(&me.inner.lock());
             }
         }));
@@ -4480,13 +4573,13 @@ impl Daemon {
 
     /// Name the current conversation once it has a real exchange in it.
     fn spawn_conversation_title(self: &Arc<Self>) {
-        let (config, id, body, guarded, said, remote) = {
+        let (chain, origin, body, guarded, said, remote) = {
             let mut g = self.inner.lock();
-            let Some(id) = g.chat.conversation_id().map(str::to_owned) else {
+            let Some(origin) = Self::chat_origin(&g) else {
                 return;
             };
             // One title per conversation: only the first finished answer names it.
-            if g.named_conversations.contains(&id) {
+            if g.named_conversations.contains(&origin.conversation) {
                 return;
             }
             let mut body = String::new();
@@ -4500,19 +4593,20 @@ impl Daemon {
                 body.extend(message.content.chars().take(800));
                 body.push('\n');
             }
-            let Some(config) = self.chat_config(&g.settings, self.local_now(&g)) else {
+            let chain = self.chain(&g.settings, false, self.local_now(&g));
+            let Some(config) = chain.first() else {
                 return;
             };
             if body.trim().is_empty() {
                 return;
             }
-            g.named_conversations.push(id.clone());
+            g.named_conversations.push(origin.conversation.clone());
             // The body can quote the meeting (a catch-up question): Cloud stays on while it sends.
             let remote =
-                (!local_notes_provider(&config)).then(|| RemoteTurn::new(&self.remote_turns));
+                (!local_notes_provider(config)).then(|| RemoteTurn::new(&self.remote_turns));
             (
-                config,
-                id,
+                chain,
+                origin,
                 body,
                 Self::guarded(&g),
                 Self::said_now(&g),
@@ -4521,15 +4615,19 @@ impl Daemon {
         };
         let me = self.clone();
         tokio::spawn(async move {
-            let title = titling::request_title(&engine::http_client(), &config, &body).await;
-            if remote.is_some() {
-                drop(remote);
+            let remote = Mutex::new(remote);
+            let authorize =
+                |config: &ProviderConfig| me.authorize_chat(&origin, config, remote.lock().take());
+            let title = titling::request_title(&chain, &authorize, &body).await;
+            drop(remote);
+            if chat_leaves(&chain) {
                 me.emit_state(&me.inner.lock());
             }
-            if let Some(title) = title {
-                let title = neutral_title(title, guarded, &said);
+            if let Some(mut result) = title {
+                let title = neutral_title(std::mem::take(&mut result.text), guarded, &said);
                 let g = me.inner.lock();
-                let _ = conversations::rename(g.db.connection(), &id, &title);
+                let _ = conversations::rename(g.db.connection(), &origin.conversation, &title);
+                me.emit_fallback("title", &result);
             }
         });
     }
@@ -4857,7 +4955,7 @@ impl Daemon {
                 panic!("test: chunk task panicked");
             }
             let _serial = me.notes.lock().await;
-            let (config, language, remote) = {
+            let (chain, language) = {
                 let mut g = me.inner.lock();
                 if g.meeting_id.as_deref() != Some(&meeting) {
                     return;
@@ -4865,35 +4963,27 @@ impl Daemon {
                 let Ok(local) = job.local(&mut g) else {
                     return;
                 };
-                let config = me.chat_config(&g.settings, local);
-                // Taken under the lock that chose the provider: a settings change cannot clear
-                // Cloud in between, and the guard lasts until the job's request returns.
-                let remote = config
-                    .as_ref()
-                    .filter(|c| !local_notes_provider(c))
-                    .map(|_| RemoteTurn::new(&me.remote_turns));
                 (
-                    config,
+                    me.chain(&g.settings, false, local),
                     meeting_answer_language(
                         g.db.connection(),
                         &meeting,
                         &g.settings.response_language,
                     ),
-                    remote,
                 )
             };
-            if let Some(config) = config {
+            if let Some((config, fallbacks)) = chain.split_first() {
                 me.settle_checks(&meeting).await;
                 let provider = recap::NotesProvider {
-                    config: &config,
-                    client: Some(recap::meeting_client(local_notes_provider(&config))),
-                    authorize: &|| job.authorize(&config),
+                    config,
+                    fallbacks,
+                    authorize: &|config: &ProviderConfig| job.authorize(config),
+                    on_fallback: &|result: &recap::Attempted| me.emit_fallback("notes", result),
                 };
                 let outcome =
                     recap::maybe_chunk_items_checked(&me.db_path, &meeting, &provider, &language)
                         .await;
-                if remote.is_some() {
-                    drop(remote);
+                if chat_leaves(&chain) {
                     me.emit_state(&me.inner.lock());
                 }
                 match outcome {
@@ -7048,7 +7138,7 @@ impl Daemon {
         let meeting = job.meeting.as_str();
         let regenerate = job.kind == NotesJobKind::Regenerate;
         let _serial = self.notes.lock().await;
-        let (config, language, body, local, interview, said, original_title) = {
+        let (chain, language, body, local, interview, said, original_title) = {
             let mut g = self.inner.lock();
             let local = job.local(&mut g);
             let c = g.db.connection();
@@ -7057,7 +7147,7 @@ impl Daemon {
                 local
                     .as_ref()
                     .ok()
-                    .and_then(|local| self.chat_config(&g.settings, *local)),
+                    .map_or_else(Vec::new, |local| self.chain(&g.settings, false, *local)),
                 meeting_answer_language(c, meeting, fallback_language),
                 meetings::transcript_excerpt(c, meeting, 6000, &names).unwrap_or_default(),
                 local,
@@ -7098,28 +7188,31 @@ impl Daemon {
                 }
             }
         };
-        let authorize = || job.authorize(config.as_ref().ok_or(recap::NO_RECAP_PROVIDER)?);
-        let provider = config.as_ref().map(|config| recap::NotesProvider {
-            config,
-            client: Some(recap::meeting_client(local_notes_provider(config))),
-            authorize: &authorize,
-        });
+        let authorize = |config: &ProviderConfig| job.authorize(config);
+        let on_fallback = |result: &recap::Attempted| self.emit_fallback("recap", result);
+        let provider = chain
+            .split_first()
+            .map(|(config, fallbacks)| recap::NotesProvider {
+                config,
+                fallbacks,
+                authorize: &authorize,
+                on_fallback: &on_fallback,
+            });
         if !regenerate
             && !named
             && !body.trim().is_empty()
             && let Some((original_title, lines)) = original_title
             && lines >= MIN_TITLE_LINES
-            && let Some(provider) = &provider
-            && let Some(client) = provider.client
-            && authorize().is_ok()
-            && let Some(title) = titling::request_title(client, provider.config, &body).await
+            && !chain.is_empty()
+            && let Some(mut result) = titling::request_title(&chain, &authorize, &body).await
         {
-            let title = neutral_title(title, interview, &said);
+            let title = neutral_title(std::mem::take(&mut result.text), interview, &said);
             let g = self.inner.lock();
             let _ = g.db.connection().execute(
                 "UPDATE meetings SET title=?2 WHERE id=?1 AND title=?3",
                 rusqlite::params![meeting, title, original_title],
             );
+            self.emit_fallback("title", &result);
         }
         let mut saved_status = None;
         let result = recap::generate_attempt(
@@ -7148,6 +7241,9 @@ impl Daemon {
             },
         )
         .await;
+        if chat_leaves(&chain) {
+            self.emit_state(&self.inner.lock());
+        }
         let written = result.is_ok();
         if let Err(error) = result {
             self.meeting_error(
@@ -9028,13 +9124,20 @@ impl Daemon {
 
     /// Readiness of every chat provider with the fix for the ones that are not ready.
     async fn providers_status(&self) -> Value {
-        let rows = CHAT_PROVIDERS.iter().map(|p| {
+        let rows = CHAT_PROVIDERS.iter().map(|p| async move {
+            #[cfg(test)]
+            if self.skip_chat_clis.load(Ordering::Relaxed)
+                && let Some(cli) = cli_binary(p.id)
+            {
+                return json!({"id": p.id, "name": p.name, "state": "not_installed",
+                    "login": crate::ai::chat::status::login_hint(p.id), "cli": cli});
+            }
             let has_key = credentials::load(&self.vault, Kind::Chat, p.id)
                 .ok()
                 .flatten()
                 .is_some_and(|c| !c.api_key.trim().is_empty())
                 || (p.id == "ollama-cloud" && external_ollama_key().is_some());
-            crate::ai::chat::status::status(p.id, p.name, has_key)
+            crate::ai::chat::status::status(p.id, p.name, has_key).await
         });
         json!(futures_util::future::join_all(rows).await)
     }
@@ -12503,6 +12606,394 @@ mod command_tests {
         (url, handle)
     }
 
+    async fn fallback_server(
+        status: u16,
+        reply: &str,
+        streaming: bool,
+        before_reply: impl Fn() + Send + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/test", listener.local_addr().unwrap());
+        let body = if streaming {
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content": reply}}]})
+            )
+        } else {
+            json!({"choices":[{"message":{"content":reply}}]}).to_string()
+        };
+        let response = format!(
+            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        let count = Arc::new(AtomicUsize::new(0));
+        let requests = count.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                requests.fetch_add(1, Ordering::Relaxed);
+                let mut socket = BufReader::new(socket);
+                let mut size = 0;
+                loop {
+                    let mut header = String::new();
+                    if socket.read_line(&mut header).await.unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                if socket.read_exact(&mut vec![0; size]).await.is_ok() {
+                    before_reply();
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            }
+        });
+        (url, count)
+    }
+
+    async fn fallback_providers(
+        d: &Arc<Daemon>,
+        status: u16,
+        reply: &str,
+        before_reply: impl Fn() + Send + 'static,
+    ) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (url, first) = fallback_server(
+            status,
+            "invented provider error detail",
+            false,
+            before_reply,
+        )
+        .await;
+        let primary = local_custom(d, "openai", &url).await;
+        let (url, second) = fallback_server(200, reply, true, || {}).await;
+        // A Cloud provider pointed at a stub still exercises the remote privacy checks.
+        let mut cloud = credentials::Credential::chat("ollama-cloud", "invented-key");
+        cloud.base_url = url;
+        credentials::save(&d.vault, &cloud).unwrap();
+        let mut g = d.inner.lock();
+        g.settings.chat_provider.clone_from(&primary);
+        let chain = d.chain(&g.settings, false, false);
+        assert_eq!(
+            (&chain[0].id, chain[1].id.as_str()),
+            (&primary, "ollama-cloud")
+        );
+        (primary, first, second)
+    }
+
+    async fn wait_for_event(events: &mut broadcast::Receiver<Value>, name: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event["event"] == name {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing {name} event"))
+    }
+
+    async fn fallback_used(events: &mut broadcast::Receiver<Value>, work: &str, primary: &str) {
+        let event = wait_for_event(events, "fallback.used").await;
+        assert_eq!(event["work"], work);
+        assert_eq!(event["provider"], "ollama-cloud");
+        assert_eq!(event["model"], models::default_for("ollama-cloud").unwrap());
+        assert_eq!(event["failed"], primary);
+        assert_eq!(event["reason"], "HTTP 429");
+    }
+
+    fn seed_finished_chat(g: &mut Inner, question: &str) -> String {
+        g.chat.begin(Some(&g.db), question).unwrap();
+        g.chat.finish();
+        g.conversation.push(Message::user(question));
+        g.chat.conversation_id().unwrap().to_owned()
+    }
+
+    async fn fallback_rolling_done(d: &Daemon, meeting: &str) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while d.inner.lock().rolling.contains_key(meeting) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn fallback_rolling_meeting(d: &Daemon) -> String {
+        let mut g = d.inner.lock();
+        let c = g.db.connection();
+        let meeting =
+            meetings::start(c, "Kiln schedule", "", "en", None, Default::default()).unwrap();
+        meetings::add_line(c, &meeting, "me", None, "The dishes go in first.", 0.0, 1.0).unwrap();
+        meetings::add_line(
+            c,
+            &meeting,
+            "me",
+            None,
+            "We can close the kiln.",
+            305.0,
+            306.0,
+        )
+        .unwrap();
+        g.meeting_id = Some(meeting.clone());
+        meeting
+    }
+
+    #[tokio::test]
+    async fn fallback_rolling_notes_on_429() {
+        let d = daemon();
+        let meeting = fallback_rolling_meeting(&d);
+        let (primary, first, second) =
+            fallback_providers(&d, 429, "Load the dishes first.", || {}).await;
+        let mut events = d.subscribe();
+        d.spawn_chunk(meeting.clone());
+        fallback_rolling_done(&d, &meeting).await;
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            second.load(Ordering::Relaxed),
+            1,
+            "rolling notes did not use the fallback"
+        );
+        fallback_used(&mut events, "notes", &primary).await;
+        let g = d.inner.lock();
+        assert_eq!(
+            meetings::chunks(g.db.connection(), &meeting).unwrap()[0].body,
+            "Load the dishes first."
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_rolling_notes_stop_on_400() {
+        let d = daemon();
+        let meeting = fallback_rolling_meeting(&d);
+        let (_, first, second) = fallback_providers(&d, 400, "Load the dishes first.", || {}).await;
+        d.spawn_chunk(meeting.clone());
+        fallback_rolling_done(&d, &meeting).await;
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 0);
+        assert!(
+            meetings::chunks(d.inner.lock().db.connection(), &meeting)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_recap_and_its_title_on_429() {
+        let d = daemon();
+        let meeting = ask_meeting(
+            &d,
+            "Workshop",
+            "2026-01-01 10:00:00",
+            "",
+            &["The kiln is ready.", "Load the dishes.", "Close the kiln."],
+            None,
+        );
+        let (primary, first, second) =
+            fallback_providers(&d, 429, "Ceramic Kiln Schedule", || {}).await;
+        let mut events = d.subscribe();
+        let job = d
+            .register_notes(&mut d.inner.lock(), &meeting, NotesJobKind::Finalize)
+            .unwrap();
+        assert!(
+            d.write_meeting_artifacts(job, false, false, "en").await,
+            "recap did not use the fallback"
+        );
+        assert_eq!(first.load(Ordering::Relaxed), 2);
+        assert_eq!(second.load(Ordering::Relaxed), 2);
+        fallback_used(&mut events, "title", &primary).await;
+        fallback_used(&mut events, "recap", &primary).await;
+        let g = d.inner.lock();
+        let saved = meetings::get(g.db.connection(), &meeting).unwrap().unwrap();
+        assert_eq!(saved.title, "Ceramic Kiln Schedule");
+    }
+
+    #[tokio::test]
+    async fn fallback_conversation_title_on_429() {
+        let d = daemon();
+        let chat = seed_finished_chat(&mut d.inner.lock(), "What went into the ceramic kiln?");
+        let (primary, first, second) =
+            fallback_providers(&d, 429, "Ceramic Kiln Schedule", || {}).await;
+        let mut events = d.subscribe();
+        d.spawn_conversation_title();
+        fallback_used(&mut events, "title", &primary).await;
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 1);
+        let g = d.inner.lock();
+        let title: String =
+            g.db.connection()
+                .query_row(
+                    "SELECT title FROM conversations WHERE id=?1",
+                    [&chat],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(title, "Ceramic Kiln Schedule");
+    }
+
+    #[tokio::test]
+    async fn fallback_follow_ups_on_429() {
+        let d = daemon();
+        seed_finished_chat(&mut d.inner.lock(), "What went into the ceramic kiln?");
+        d.inner.lock().settings.smart_follow_ups = true;
+        let (primary, first, second) =
+            fallback_providers(&d, 429, "When will the dishes cool?", || {}).await;
+        let mut events = d.subscribe();
+        d.spawn_follow_ups();
+        let task = d.inner.lock().follow_up_task.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            second.load(Ordering::Relaxed),
+            1,
+            "follow-ups did not use the fallback"
+        );
+        fallback_used(&mut events, "follow_ups", &primary).await;
+        assert_eq!(
+            wait_for_event(&mut events, "suggestion").await["text"],
+            "When will the dishes cool?"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_ask_on_429() {
+        let d = daemon();
+        let chat = seed_finished_chat(&mut d.inner.lock(), "What went into the ceramic kiln?");
+        let (_, first, second) =
+            fallback_providers(&d, 429, "The dishes cool by noon.", || {}).await;
+        {
+            let mut g = d.inner.lock();
+            g.named_conversations.push(chat);
+            g.settings.smart_follow_ups = false;
+        }
+        let mut events = d.subscribe();
+        d.handle(
+            "chat.send",
+            json!({"text": "When will the dishes cool?"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wait_for_event(&mut events, "answer.done").await["provider"],
+            "ollama-cloud"
+        );
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn fallback_refuses_remote_after_meeting_becomes_local_only() {
+        let d = daemon();
+        let meeting = fallback_rolling_meeting(&d);
+        let candidate = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let candidate = candidates::create(c, "Workshop Guest").unwrap();
+            candidates::link_meeting(c, &candidate.id, &meeting).unwrap();
+            candidate.id
+        };
+        let (_, first, second) = fallback_providers(&d, 429, "Unexpected remote reply", {
+            let d = d.clone();
+            move || {
+                candidates::set_local_only(d.inner.lock().db.connection(), &candidate, true)
+                    .unwrap();
+            }
+        })
+        .await;
+        d.spawn_chunk(meeting.clone());
+        fallback_rolling_done(&d, &meeting).await;
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 0);
+        assert_eq!(d.remote_turns.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_ask_refuses_remote_after_meeting_becomes_local_only() {
+        let d = daemon();
+        let chat = seed_finished_chat(&mut d.inner.lock(), "What went into the ceramic kiln?");
+        let meeting = fallback_rolling_meeting(&d);
+        let candidate = {
+            let mut g = d.inner.lock();
+            g.named_conversations.push(chat);
+            g.settings.smart_follow_ups = false;
+            let c = g.db.connection();
+            let candidate = candidates::create(c, "Workshop Guest").unwrap();
+            candidates::link_meeting(c, &candidate.id, &meeting).unwrap();
+            candidate.id
+        };
+        let (_, first, second) = fallback_providers(&d, 429, "Unexpected remote reply", {
+            let d = d.clone();
+            move || {
+                candidates::set_local_only(d.inner.lock().db.connection(), &candidate, true)
+                    .unwrap();
+            }
+        })
+        .await;
+        d.handle(
+            "chat.send",
+            json!({"text":"When do the dishes cool?"}),
+            None,
+        )
+        .await
+        .unwrap();
+        let task = d.inner.lock().request.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_title_and_follow_ups_refuse_remote_for_cross_link_after_switch() {
+        let d = daemon();
+        let chat = seed_finished_chat(&mut d.inner.lock(), "What went into the ceramic kiln?");
+        let (_, _, remote) = fallback_providers(&d, 429, "Unexpected remote reply", || {}).await;
+        let candidate = {
+            let mut g = d.inner.lock();
+            g.settings.chat_provider = "ollama-cloud".into();
+            g.settings.smart_follow_ups = true;
+            let c = g.db.connection();
+            let ordinary = candidates::create(c, "Workshop Guest").unwrap();
+            let meeting =
+                meetings::start(c, "Workshop", "", "en", None, Default::default()).unwrap();
+            candidates::link_meeting(c, &ordinary.id, &meeting).unwrap();
+            c.execute(
+                "INSERT INTO meeting_conversations VALUES (?1, ?2)",
+                [&meeting, &chat],
+            )
+            .unwrap();
+            let private = candidates::create(c, "Kiln Operator").unwrap();
+            candidates::link_conversation(c, &private.id, &chat).unwrap();
+            private.id
+        };
+        d.spawn_conversation_title();
+        assert_eq!(d.remote_turns.load(Ordering::Relaxed), 1);
+        d.spawn_follow_ups();
+        // Take the task so the session switch cannot cancel it before it checks the old chat.
+        let follow_ups = d.inner.lock().follow_up_task.take().unwrap();
+        candidates::set_local_only(d.inner.lock().db.connection(), &candidate, true).unwrap();
+        d.handle("session.new", json!({}), None).await.unwrap();
+        assert!(!d.local_only.load(Ordering::Relaxed));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            follow_ups.await.unwrap();
+            while d.remote_turns.load(Ordering::Relaxed) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(remote.load(Ordering::Relaxed), 0);
+    }
+
     /// The stub's captured request; a request that never comes fails the test instead of hanging
     /// it (#166). The stub thread stays blocked on `accept` until the process ends.
     async fn sent_request(request: std::thread::JoinHandle<Vec<u8>>) -> String {
@@ -13215,7 +13706,7 @@ mod command_tests {
                     mime: "image/png".into(),
                     truncated: false,
                 });
-                g.conversation.push(Message::user("What next?"));
+                seed_finished_chat(&mut g, "What next?");
             }
             d.spawn_follow_ups();
             let sent = sent_request(request).await;
@@ -13786,8 +14277,7 @@ mod command_tests {
             let mut g = d.inner.lock();
             g.settings.chat_provider = id;
             g.settings.smart_follow_ups = true;
-            g.conversation
-                .push(Message::user("What should I say?".to_owned()));
+            seed_finished_chat(&mut g, "What should I say?");
             g.transcript.push(Entry {
                 text: "Czy możemy to omówić?".into(),
                 who: "them",
@@ -13797,11 +14287,9 @@ mod command_tests {
             });
         }
         d.spawn_follow_ups();
-        let request = tokio::task::spawn_blocking(move || request.join().unwrap())
-            .await
-            .unwrap();
+        let request = sent_request(request).await;
         assert!(
-            String::from_utf8_lossy(&request).contains(APP_REQUEST_LANGUAGE_RULE),
+            request.contains(APP_REQUEST_LANGUAGE_RULE),
             "follow-up prompt lacks app request language rule"
         );
     }
@@ -14911,6 +15399,9 @@ mod command_tests {
                     .contains(&row["state"].as_str().unwrap())
             );
             assert!(!row["login"].as_str().unwrap().is_empty());
+            if row["cli"].is_string() {
+                assert_eq!(row["state"], "not_installed");
+            }
         }
     }
 
@@ -22139,7 +22630,7 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
             "Thanks all, here is the summary."
         );
         assert_eq!(
-            events.recv().await.unwrap(),
+            wait_for_event(&mut events, "notice").await,
             json!({"event": "notice", "text": "Saved as a Gmail draft to 1 people"})
         );
     }
@@ -22157,7 +22648,7 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
         let args = std::fs::read_to_string(gog.with_extension("args")).unwrap();
         assert!(!args.lines().any(|l| l == "--to"), "{args}");
         assert_eq!(
-            events.recv().await.unwrap(),
+            wait_for_event(&mut events, "notice").await,
             json!({"event": "notice", "text": "Saved as a Gmail draft with no recipients"})
         );
     }

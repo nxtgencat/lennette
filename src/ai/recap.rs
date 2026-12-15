@@ -13,6 +13,7 @@ use crate::core::{
     domain::Message,
     settings::{MeetingMode, Settings},
 };
+use crate::daemon::session::{RemoteTurn, local_notes_provider};
 use crate::db::{
     Database,
     items::{self, ItemRecord, NewItem, Scope},
@@ -510,7 +511,7 @@ async fn consolidate_items(
         return Ok(());
     }
     let (system, user) = item_consolidation_prompts(&date, &candidates, &fixed, glossary);
-    let groups = parse_consolidation(&ask(provider, system, user).await?)?;
+    let groups = parse_consolidation(&ask(provider, system, user).await?.text)?;
     let sent: Vec<_> = candidates.into_iter().map(|i| i.id).collect();
     let meeting = id.to_owned();
     db(path, move |db| {
@@ -521,49 +522,111 @@ async fn consolidate_items(
 
 pub(crate) struct NotesProvider<'a> {
     pub config: &'a ProviderConfig,
-    pub client: Option<&'a reqwest::Client>,
-    pub authorize: &'a (dyn Fn() -> Result<(), String> + Sync),
+    pub fallbacks: &'a [ProviderConfig],
+    pub authorize: &'a Authorize<'a>,
+    pub on_fallback: &'a (dyn Fn(&Attempted) + Sync),
+}
+
+pub(crate) type Authorize<'a> =
+    dyn Fn(&ProviderConfig) -> Result<Option<RemoteTurn>, String> + Sync + 'a;
+
+pub(crate) struct Attempted {
+    pub text: String,
+    pub answered: ProviderConfig,
+    pub failed: Vec<(String, String)>,
 }
 
 impl<'a> NotesProvider<'a> {
     fn unchecked(config: &'a ProviderConfig) -> Self {
         Self {
             config,
-            client: None,
-            authorize: &|| Ok(()),
+            fallbacks: &[],
+            authorize: &|_| Ok(None),
+            on_fallback: &|_| {},
         }
     }
 }
 
-async fn ask(provider: &NotesProvider<'_>, system: String, user: String) -> Result<String, String> {
-    (provider.authorize)()?;
-    let config = provider.config;
+async fn ask(
+    provider: &NotesProvider<'_>,
+    system: String,
+    user: String,
+) -> Result<Attempted, String> {
     let context = engine::TurnContext {
         system: Some(system),
         images: Vec::new(),
         research: None,
     };
-    // `_keep` holds the sender but never signals, so this turn only ends by finishing or timing out.
-    let (_keep, cancel) = tokio::sync::watch::channel(false);
-    let client = provider.client.cloned().unwrap_or_else(engine::http_client);
     let history = [Message::user(user)];
-    let turn = engine::stream_chat(
-        &client,
-        config,
-        &history,
-        &context,
-        Arc::new(cancel),
-        |_| {},
-    );
-    match tokio::time::timeout(Duration::from_secs(120), turn).await {
-        Ok(done) => done.map_err(|e| match e {
-            engine::ChatError::Status { status, .. } => {
-                format!("The provider returned HTTP {status}.")
+    let result = tokio::time::timeout(
+        Duration::from_secs(120),
+        attempt_chain(
+            (provider.config, provider.fallbacks),
+            provider.authorize,
+            &history,
+            &context,
+        ),
+    )
+    .await
+    .map_err(|_| "The recap request timed out. You can retry from the saved meeting.")??;
+    if !result.failed.is_empty() {
+        (provider.on_fallback)(&result);
+    }
+    Ok(result)
+}
+
+/// Try providers for an answer that is buffered in full before it is published.
+pub(crate) async fn attempt_chain(
+    (primary, fallbacks): (&ProviderConfig, &[ProviderConfig]),
+    authorize: &Authorize<'_>,
+    history: &[Message],
+    context: &engine::TurnContext,
+) -> Result<Attempted, String> {
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let cancel = Arc::new(cancel);
+    let mut failed = Vec::new();
+    let mut config = primary;
+    let mut fallbacks = fallbacks.iter();
+    loop {
+        let remote = authorize(config)?;
+        let result = engine::stream_chat(
+            meeting_client(local_notes_provider(config)),
+            config,
+            history,
+            context,
+            cancel.clone(),
+            |_| {},
+        )
+        .await;
+        drop(remote);
+        match result {
+            Ok(text) => {
+                return Ok(Attempted {
+                    text,
+                    answered: config.clone(),
+                    failed,
+                });
             }
-            engine::ChatError::Cli(_) => "The provider command failed.".into(),
-            other => other.to_string(),
-        }),
-        Err(_) => Err("The recap request timed out. You can retry from the saved meeting.".into()),
+            Err(error) => {
+                let Some(next) = fallbacks.next().filter(|_| engine::moves_on(&error)) else {
+                    return Err(match error {
+                        engine::ChatError::Status { status, .. } => {
+                            format!("The provider returned HTTP {status}.")
+                        }
+                        engine::ChatError::Cli(_) => "The provider command failed.".into(),
+                        other => other.to_string(),
+                    });
+                };
+                let reason = match error {
+                    engine::ChatError::Status { status, .. } => format!("HTTP {status}"),
+                    engine::ChatError::Cli(_) => "Provider command failed".into(),
+                    engine::ChatError::Request(_) => "Network request failed".into(),
+                    _ => "Provider request failed".into(),
+                };
+                failed.push((config.id.clone(), reason));
+                config = next;
+            }
+        }
     }
 }
 
@@ -573,22 +636,30 @@ pub(crate) fn meeting_client(loopback: bool) -> &'static reqwest::Client {
 
     static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
     static REMOTE: OnceLock<reqwest::Client> = OnceLock::new();
-    (if loopback { &LOCAL } else { &REMOTE }).get_or_init(|| {
-        crate::core::install_tls_provider();
-        let builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(180))
-            .read_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none());
-        let builder = if loopback {
-            builder.no_proxy()
-        } else {
-            builder
-        };
+    (if loopback { &LOCAL } else { &REMOTE })
+        .get_or_init(|| build_meeting_client(loopback, 180, 30))
+}
+
+pub(crate) fn meeting_loading_client() -> &'static reqwest::Client {
+    static LOCAL: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    LOCAL.get_or_init(|| build_meeting_client(true, 600, 300))
+}
+
+fn build_meeting_client(loopback: bool, timeout: u64, read_timeout: u64) -> reqwest::Client {
+    crate::core::install_tls_provider();
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout))
+        .read_timeout(Duration::from_secs(read_timeout))
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = if loopback {
+        builder.no_proxy()
+    } else {
         builder
-            .build()
-            .expect("meeting HTTP client settings are valid")
-    })
+    };
+    builder
+        .build()
+        .expect("meeting HTTP client settings are valid")
 }
 
 /// Run blocking database work off the async runtime.
@@ -641,7 +712,9 @@ pub async fn summarise_slice(
     glossary: &Glossary,
 ) -> Result<String, String> {
     let (system, user) = slice_prompts(lines, language, interview, names, glossary);
-    ask(&NotesProvider::unchecked(config), system, user).await
+    Ok(ask(&NotesProvider::unchecked(config), system, user)
+        .await?
+        .text)
 }
 
 /// Public for examples/glossary_eval.
@@ -786,7 +859,9 @@ pub async fn consolidate(
     glossary: &Glossary,
 ) -> Result<String, String> {
     let (system, user) = consolidate_prompts(notes, prompt, language, glossary);
-    ask(&NotesProvider::unchecked(config), system, user).await
+    Ok(ask(&NotesProvider::unchecked(config), system, user)
+        .await?
+        .text)
 }
 
 /// Split pending rows into arrival-ordered lines and their rowids.
@@ -880,10 +955,10 @@ async fn chunk_pending(
         let (body, extracted) = if team {
             let (system, user) =
                 team_prompts(&slice, &open_items_text(&open), language, &names, glossary);
-            parse_team_chunk(&ask(provider, system, user).await?)
+            parse_team_chunk(&ask(provider, system, user).await?.text)
         } else {
             let (system, user) = slice_prompts(&slice, language, interview, &names, glossary);
-            let body = ask(provider, system, user).await?;
+            let body = ask(provider, system, user).await?.text;
             let hit = interview && guard::assessment(&body, &said).is_some();
             (if hit { WITHHELD_CHUNK.into() } else { body }, Vec::new())
         };
@@ -1137,10 +1212,10 @@ pub(crate) async fn refresh_chunks_checked(
         let body = if team {
             let (system, user) =
                 team_prompts(&lines, &open_items_text(&open), language, &names, glossary);
-            parse_team_chunk(&ask(provider, system, user).await?).0
+            parse_team_chunk(&ask(provider, system, user).await?.text).0
         } else {
             let (system, user) = slice_prompts(&lines, language, interview, &names, glossary);
-            let body = ask(provider, system, user).await?;
+            let body = ask(provider, system, user).await?.text;
             if interview && guard::assessment(&body, &said).is_some() {
                 WITHHELD_CHUNK.into()
             } else {
@@ -1396,7 +1471,7 @@ async fn notes(
                 language,
                 glossary,
             );
-            return ask(provider, system, user).await;
+            return Ok(ask(provider, system, user).await?.text);
         }
         let (system, user) = consolidate_prompts(
             &[meetings::format_lines(&spoken(&rest), &names)],
@@ -1404,7 +1479,7 @@ async fn notes(
             language,
             glossary,
         );
-        return ask(provider, system, user).await;
+        return Ok(ask(provider, system, user).await?.text);
     }
     // Lines no chunk covers yet are summarised for the first time: keep their items, even on
     // Regenerate. Only re-summarised chunks (`refresh_chunks`) discard extracted items.
@@ -1456,7 +1531,7 @@ async fn notes(
     } else {
         consolidate_prompts_noted(&bodies, Some(typed), prompt, language, glossary)
     };
-    ask(provider, system, user).await
+    Ok(ask(provider, system, user).await?.text)
 }
 
 #[cfg(test)]
