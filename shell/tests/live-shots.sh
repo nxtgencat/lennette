@@ -119,7 +119,7 @@ done
 if [ "$scenario" = window-states ]; then sleep 0.4; kill "$qs" 2>/dev/null || true; fi
 wait "$qs" || true
 # QML problems: an ERROR, a binding loop, a TypeError, a ReferenceError, any file.qml:line (our own GEO/PROV/KEY dumps are not problems)
-if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|COMPACT \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE |VOICE_CMD_|WATCH_ALERT |SPEAKERS_|SHOW_PROMPT |FALLBACK_TOAST '; then echo "FAIL: QML problems above" >&2; exit 1; fi
+if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|COMPACT \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE |VOICE_CMD_|WATCH_ALERT |WATCH_SAVED |SPEAKERS_|SHOW_PROMPT |FALLBACK_TOAST '; then echo "FAIL: QML problems above" >&2; exit 1; fi
 case $scenario in
     stopping)
         python3 - "$work/qs.out" "$work/fake.log" <<'PY'
@@ -183,8 +183,13 @@ log = open(sys.argv[2]).read()
 if not line:
     sys.exit("FAIL (watch-alert): no WATCH_ALERT dump")
 d = json.loads(line[line.index("WATCH_ALERT ") + 12:])
-if "payload profiles.set_watch_rules " not in log or "Budget mentioned" not in log:
-    sys.exit(f"FAIL (watch-alert): saved rule not in fake.log: {log!r}")
+sent = [json.loads(l.split("payload profiles.set_watch_rules ", 1)[1]) for l in log.splitlines() if "payload profiles.set_watch_rules " in l]
+want = {"name": "Backend interview", "rules": [{"words": ["budget"], "severity": "warning", "message": "Budget mentioned", "suggestion": "Check Q4 numbers"}]}
+if sent != [want]:
+    sys.exit(f"FAIL (watch-alert): saved request {sent} != {want}")
+saved = next((l for l in open(sys.argv[1], errors="replace") if "WATCH_SAVED " in l), None)
+if not saved or json.loads(saved[saved.index("WATCH_SAVED ") + 12:]).get("saved") != "Saved":
+    sys.exit(f"FAIL (watch-alert): the save did not succeed: {saved!r}")
 if not (d.get("visible") and "Budget mentioned" in d.get("msg", "") and "Check Q4 numbers" in d.get("sug", "")):
     sys.exit(f"FAIL (watch-alert): banner mismatch: {d}")
 print("watch-alert: rule saved and alert banner shown ok")
@@ -207,8 +212,9 @@ for l in open(sys.argv[2]):
         reqs.append((float(ts), mid))
 live_reqs = [t for t, m in reqs if m == "2"]
 past_reqs = [t for t, m in reqs if m == "1"]
-if len(live_reqs) < 2 or (live_reqs[-1] - live_reqs[0]) < 10.0:
-    sys.exit(f"FAIL (speakers): live requests timing invalid: {live_reqs}")
+gaps = [b - a for a, b in zip(live_reqs, live_reqs[1:])]
+if len(live_reqs) < 2 or min(gaps) < 10.0:
+    sys.exit(f"FAIL (speakers): live requests must be at least 10 s apart: {live_reqs}")
 if len(past_reqs) != 1:
     sys.exit(f"FAIL (speakers): expected 1 past request, got {len(past_reqs)}: {past_reqs}")
 if not ("You" in dl.get("text", "") and "1:35" in dl.get("text", "") and "4 turns" in dl.get("text", "")):

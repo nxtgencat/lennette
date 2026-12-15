@@ -1281,7 +1281,11 @@ pub(crate) async fn maybe_chunk_items_checked(
 }
 
 /// The interviewer's question bank with status and evidence notes, for the recap prompt.
-fn question_bank(c: &Connection, meeting: &str) -> Result<String, crate::db::DbError> {
+fn question_bank(
+    c: &Connection,
+    meeting: &str,
+    preview: bool,
+) -> Result<String, crate::db::DbError> {
     let mut out = String::from(
         "Question bank (planned questions, status, the interviewer's evidence notes):\n",
     );
@@ -1289,6 +1293,7 @@ fn question_bank(c: &Connection, meeting: &str) -> Result<String, crate::db::DbE
         for q in candidates::questions(c, &candidate.id)? {
             out.push_str(&format!("- [{}] {}", q.status, q.text));
             if let Some(note) = q.note.filter(|n| !n.is_empty()) {
+                let note = if preview { "[notes]" } else { note.as_str() };
                 out.push_str(&format!(" (note: {note})"));
             }
             out.push('\n');
@@ -1303,7 +1308,7 @@ pub(crate) async fn preview_prompts(
     language: &str,
 ) -> Result<(String, String), String> {
     let owned = meeting.map(str::to_owned);
-    let (settings, mode, folder, bank, glossary) = db(path, move |db| {
+    let (settings, mode, folder, bank, glossary, short, typed) = db(path, move |db| {
         let c = db.connection();
         let settings = Settings::load(db).unwrap_or_default();
         let mode = owned
@@ -1315,20 +1320,46 @@ pub(crate) async fn preview_prompts(
                 .is_some_and(|id| candidates::for_meeting(c, id).ok().flatten().is_some());
         let folder = selected_project_folder(c).map(|(_, f)| folder_display_name(&f));
         let bank = if interview {
-            Some(
-                owned
-                    .as_deref()
-                    .map_or_else(|| question_bank(c, ""), |id| question_bank(c, id))?,
-            )
+            Some(owned.as_deref().map_or_else(
+                || question_bank(c, "", true),
+                |id| question_bank(c, id, true),
+            )?)
         } else {
             None
         };
+        // Attendee names and transcript corrections are meeting text: keep their count, not their words.
         let glossary = owned
             .as_deref()
             .map_or_else(Glossary::default, |id| glossary::for_meeting(c, id));
-        Ok((settings, mode, folder, bank, glossary))
+        let glossary = Glossary {
+            names: vec!["[attendee]".to_owned(); glossary.names.len()],
+            fixes: vec![("[heard]".to_owned(), "[corrected]".to_owned()); glossary.fixes.len()],
+            terms: glossary.terms,
+        };
+        // The same branch `notes` takes: a short meeting sends its raw words, typed notes add the notes rule.
+        let (short, typed) = match owned.as_deref() {
+            Some(id) => {
+                let saved = meetings::chunks(c, id)?;
+                let last = saved.last().map_or(0, |c| c.last_line);
+                let rest = unzip(meetings::lines_after(c, id, last)?).1;
+                let typed = crate::db::repos::typed_notes::list(c, id)?;
+                let short = mode != MeetingMode::TeamMeeting
+                    && saved.is_empty()
+                    && slice_len(&rest) == rest.len();
+                (short, typed)
+            }
+            None => (false, Vec::new()),
+        };
+        Ok((settings, mode, folder, bank, glossary, short, typed))
     })
     .await?;
+    let typed: Vec<TypedNote> = fitting(&typed)
+        .iter()
+        .map(|n| TypedNote {
+            text: "[notes]".to_owned(),
+            ..n.clone()
+        })
+        .collect();
     let mut prompt = recap_base_prompt(&settings, mode).to_owned();
     if let Some(name) = folder {
         prompt.push_str(&format!("\n\nProject folder: {name}"));
@@ -1336,12 +1367,14 @@ pub(crate) async fn preview_prompts(
     if let Some(bank) = bank {
         prompt = format!("{prompt}\n\n{bank}\n\n");
     }
-    Ok(consolidate_prompts(
-        &["[notes]".to_owned()],
-        &prompt,
-        language,
-        &glossary,
-    ))
+    let body = [if short { "[transcript]" } else { "[notes]" }.to_owned()];
+    Ok(match (typed.is_empty(), short) {
+        (true, _) => consolidate_prompts(&body, &prompt, language, &glossary),
+        (false, true) => consolidate_prompts_noted(&body, None, &prompt, language, &glossary),
+        (false, false) => {
+            consolidate_prompts_noted(&body, Some(&typed), &prompt, language, &glossary)
+        }
+    })
 }
 
 pub(crate) const NO_RECAP_PROVIDER: &str =
@@ -1409,7 +1442,10 @@ pub(crate) async fn generate_attempt(
         let prompt = &format!("{prompt}{}", project_excerpts(path, id, interview).await);
         if interview {
             let owned = id.to_owned();
-            let bank = db(path, move |db| question_bank(db.connection(), &owned)).await?;
+            let bank = db(path, move |db| {
+                question_bank(db.connection(), &owned, false)
+            })
+            .await?;
             // The recap is evidence only: retry once, then withhold, if it passes judgement.
             guard::with_retry(&said, |extra| {
                 let prompt = format!("{prompt}\n\n{bank}\n\n{extra}");
@@ -1707,6 +1743,29 @@ mod tests {
         let recap = meetings::recap(db.connection(), &id).unwrap().unwrap();
         assert_eq!(recap.status, "failed");
         assert!(!recap.error.is_empty());
+    }
+
+    #[test]
+    fn the_preview_question_bank_hides_evidence_notes() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = meetings::start(c, "t", "", "en", None, MeetingMode::Interviewer).unwrap();
+        let candidate = candidates::create(c, "Ada").unwrap();
+        candidates::link_meeting(c, &candidate.id, &id).unwrap();
+        let q = candidates::add_question(c, &candidate.id, "Why?", "manual", None).unwrap();
+        let patch = candidates::QuestionPatch {
+            note: Some("Said SENTINEL_NOTE_8890".into()),
+            ..Default::default()
+        };
+        candidates::update_question(c, &q.id, &patch).unwrap();
+        assert!(
+            question_bank(c, &id, false)
+                .unwrap()
+                .contains("SENTINEL_NOTE_8890")
+        );
+        let preview = question_bank(c, &id, true).unwrap();
+        assert!(preview.contains("Why? (note: [notes])"), "{preview}");
+        assert!(!preview.contains("SENTINEL_NOTE_8890"));
     }
 
     #[test]

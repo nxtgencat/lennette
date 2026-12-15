@@ -128,6 +128,7 @@ Item {
     property string watchLoadedFor: ""
     property string watchError: ""
     property string watchSaved: ""
+    property bool watchReady: false   // the current profile's rules arrived: until then nothing can be edited or saved under its name
     onCurChanged: {
         aboutText.text = cur ? String(cur.personal_context || "") : "";
         briefText.text = cur ? String(cur.meeting_context || "") : "";
@@ -138,10 +139,13 @@ Item {
     function loadWatchRules(name) {
         root.watchError = "";
         root.watchSaved = "";
-        if (!name) { root.watchRules = []; return; }
+        root.watchReady = false;
+        root.watchRules = [];
+        if (!name) return;
         root.client.send("profiles.watch_rules", { name: name }, function(r) {
             if (!root.cur || root.cur.name !== name) return;
-            if (r.ok) root.watchRules = (r.data || []).map(function(rule) {
+            if (!r.ok) { root.watchError = "Could not load watch rules: " + String(r.error || "unknown error"); return; }
+            root.watchRules = (r.data || []).map(function(rule) {
                 return {
                     words: Array.isArray(rule.words) ? rule.words.join(", ") : String(rule.words || ""),
                     pattern: String(rule.pattern || ""),
@@ -150,7 +154,7 @@ Item {
                     suggestion: String(rule.suggestion || "")
                 };
             });
-            else root.watchRules = [];
+            root.watchReady = true;
         });
     }
     function updateWatchRule(idx, field, val) {
@@ -163,7 +167,7 @@ Item {
         root.watchRules = next;
     }
     function saveWatchRules() {
-        if (!root.cur) return;
+        if (!root.cur || !root.watchReady) return;
         var name = root.cur.name;
         var payload = root.watchRules.map(function(rule) {
             var words = String(rule.words || "").split(",").map(function(w) { return w.trim(); }).filter(function(w) { return w.length > 0; });
@@ -1901,6 +1905,7 @@ Item {
                         IconButton {
                             objectName: "watchAdd"
                             ts: root.theme.ts
+                            enabled: root.watchReady
                             text: "Add rule"
                             onClicked: {
                                 var next = root.watchRules.slice();
@@ -1911,6 +1916,7 @@ Item {
                         IconButton {
                             objectName: "watchSave"
                             ts: root.theme.ts
+                            enabled: root.watchReady
                             text: "Save rules"
                             onClicked: root.saveWatchRules()
                         }
@@ -2037,7 +2043,7 @@ Item {
                 width: parent.width
                 spacing: Style.spacing.xs
                 IconButton { ts: root.theme.ts; text: "Save"; onClicked: root.client.send("prompts.set", { mode: root.promptMode, kind: root.promptKind, text: promptText.text }) }
-                IconButton { objectName: "promptShowPreview"; ts: root.theme.ts; text: "Show prompt"; onClicked: root.showPromptRequested(root.promptKind === "recap" ? "recap" : "live", null) }
+                IconButton { objectName: "promptShowPreview"; ts: root.theme.ts; text: "Show prompt"; visible: (root.promptKind === "live_answer" || root.promptKind === "recap") && root.promptMode === String(root.client.settings.meeting_mode || "general"); tooltipText: "The full prompt as the current meeting mode sends it"; onClicked: root.showPromptRequested(root.promptKind === "recap" ? "recap" : "live", null) }
                 IconButton { ts: root.theme.ts; text: "Reset to default"; onClicked: root.client.send("prompts.reset", { mode: root.promptMode, kind: root.promptKind }, function() { root.loadPrompt(); }) }
             }
         }

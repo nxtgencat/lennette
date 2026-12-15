@@ -139,6 +139,13 @@ ShellRoot {
             root.click(root.find(card, "watchSave"));
         }
     }
+    Timer {   // the save's reply, while the profile page is still shown
+        interval: 2700; running: root.scenario === "watch-alert"
+        onTriggered: {
+            var card = overlay.geometryRoot();
+            console.log("WATCH_SAVED " + JSON.stringify({ saved: root.texts(root.find(card, "watchSaved")), error: root.texts(root.find(card, "watchError")) }));
+        }
+    }
     Timer {
         interval: 2900; running: root.scenario === "watch-alert"
         onTriggered: overlay.open('{"view":"answer"}')
@@ -168,8 +175,11 @@ ShellRoot {
         onTriggered: {
             var card = overlay.geometryRoot();
             console.log("SPEAKERS_PAST " + JSON.stringify({ text: root.texts(root.find(card, "speakersCard")) }));
-            Qt.quit();
         }
+    }
+    Timer {   // a full polling interval (10.2 s) after opening the past meeting: it must not be polled
+        interval: 24000; running: root.scenario === "speakers"
+        onTriggered: Qt.quit()
     }
     Timer {   // show-prompt: open settings, click Show live prompt, inspect dialog
         interval: 1000; running: root.scenario === "show-prompt"

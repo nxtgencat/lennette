@@ -400,6 +400,9 @@ Item {
             root.showToast(label);
             var map = { actions: "action", decisions: "decision", questions: "question" };
             if (map[kind]) {
+                // asking for a surface means the full overlay, as open() does for the library or a meeting
+                if (!root.opened) root.open("{}");
+                if (root.compact) root.setCompact(false);
                 root.itemsFilter = map[kind];
                 root.briefOpen = false;
                 root.itemsOpen = true;

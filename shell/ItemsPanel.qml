@@ -19,6 +19,7 @@ Rectangle {
     property var brief: null         // the pre-meeting brief (#130): brief.get's reply, {} while it loads, or null
     property string kindFilter: ""   // when non-empty, show only this item kind ("action", "decision", "question")
     readonly property bool briefing: root.brief !== null
+    readonly property bool bank: root.iv && !root.briefing && root.kindFilter === ""   // a spoken item filter shows items, even in interviewer mode
 
     signal lastOpenToggled()
     signal prepareRequested()   // the empty question bank: open the Candidate tab
@@ -35,7 +36,7 @@ Rectangle {
     readonly property string iDecision: String.fromCodePoint(0xf023b)
     readonly property string iQuestion: String.fromCodePoint(0xf02d7)
     readonly property var kinds: [{ kind: "action", title: "Actions", glyph: root.iAction }, { kind: "decision", title: "Decisions", glyph: root.iDecision }, { kind: "question", title: "Questions", glyph: root.iQuestion }]
-    readonly property real want: (root.iv && !root.briefing ? qbank : icol).implicitHeight + root.theme.padY * 2
+    readonly property real want: (root.bank ? qbank : icol).implicitHeight + root.theme.padY * 2
 
     radius: root.theme.radius
     color: Qt.alpha(Commons.Color.accent, 0.12)
@@ -44,19 +45,19 @@ Rectangle {
         x: root.theme.padX; y: root.theme.padY
         width: parent.width - root.theme.padX * 2
         height: parent.height - root.theme.padY * 2
-        contentHeight: (root.iv && !root.briefing ? qbank : icol).implicitHeight
+        contentHeight: (root.bank ? qbank : icol).implicitHeight
         clip: true
         QuestionBankPanel {
             id: qbank
             theme: root.theme
             daemon: root.daemon
             onPrepareRequested: root.prepareRequested()
-            visible: root.iv && !root.briefing
+            visible: root.bank
             width: parent.width
         }
         Column {
             id: icol
-            visible: !root.iv || root.briefing
+            visible: !root.bank
             width: parent.width
             spacing: Style.space(8)
             Column {   // the pre-meeting brief (#130): who and when, above the Last time drawer
