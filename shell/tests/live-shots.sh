@@ -77,6 +77,11 @@ case $scenario in
     stopping) frames="1-overlay:0.5 2-bar:0.3" ;;
     inactivity) frames="1-overlay:0.5 2-bar:0.3" ;;
     window-states) frames="1-bound:0.5 2-ambiguous:0.5 3-none:0.5" ;;
+    voice-command) frames="1-voice-command:0.2" ;;
+    watch-alert) frames="1-watch-alert:0.2" ;;
+    speakers) frames="1-speakers-live:8.5 2-speakers-past:1.6" ;;
+    show-prompt) frames="1-show-prompt:0.2" ;;
+    fallback-toast) frames="1-fallback-toast:0.2" ;;
     *) frames="1-question:1 2-answering:2.4 3-suggestions:3 4-you-speaking:2.2 5-asked:2.4 6-settings:4 7-mode:2 8-bar:0.3" ;;
 esac
 for f in $frames; do
@@ -97,12 +102,24 @@ for f in $frames; do
             3-none) python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"{\"id\":1,\"cmd\":\"test.window\",\"args\":{\"state\":\"none\",\"class\":\"\"},\"origin\":\"shell\"}\n"); s.recv(4096)' "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock"; sleep 0.5 ;;
         esac
     fi
+    if [ "$scenario" = voice-command ]; then
+        python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"{\"id\":1,\"cmd\":\"test.cast\",\"args\":{\"event\":{\"event\":\"voice.command\",\"kind\":\"decisions\",\"line\":\"l1\",\"meeting\":\"other-meeting\"}},\"origin\":\"shell\"}\n"); s.recv(4096); time.sleep(1.5); s.sendall(b"{\"id\":2,\"cmd\":\"test.cast\",\"args\":{\"event\":{\"event\":\"voice.command\",\"kind\":\"actions\",\"line\":\"l1\",\"meeting\":\"m2\"}},\"origin\":\"shell\"}\n"); s.recv(4096)' "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock"
+        sleep 0.5
+    fi
+    if [ "$scenario" = watch-alert ]; then
+        python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"{\"id\":1,\"cmd\":\"test.cast\",\"args\":{\"event\":{\"event\":\"watch.alert\",\"line\":\"l1\",\"severity\":\"warning\",\"message\":\"Budget mentioned\",\"suggestion\":\"Check Q4 numbers\"}},\"origin\":\"shell\"}\n"); s.recv(4096)' "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock"
+        sleep 0.5
+    fi
+    if [ "$scenario" = fallback-toast ]; then
+        python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"{\"id\":1,\"cmd\":\"test.cast\",\"args\":{\"event\":{\"event\":\"fallback.used\",\"work\":\"recap\",\"provider\":\"openai\",\"model\":\"gpt-4o-mini\",\"failed\":\"anthropic\",\"reason\":\"HTTP 429\"}},\"origin\":\"shell\"}\n"); s.recv(4096)' "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock"
+        sleep 0.5
+    fi
     grim -g "$region" "$out/crop-${f%:*}.png"
 done
 if [ "$scenario" = window-states ]; then sleep 0.4; kill "$qs" 2>/dev/null || true; fi
 wait "$qs" || true
 # QML problems: an ERROR, a binding loop, a TypeError, a ReferenceError, any file.qml:line (our own GEO/PROV/KEY dumps are not problems)
-if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|COMPACT \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE '; then echo "FAIL: QML problems above" >&2; exit 1; fi
+if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|COMPACT \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE |VOICE_CMD_|WATCH_ALERT |SPEAKERS_|SHOW_PROMPT |FALLBACK_TOAST '; then echo "FAIL: QML problems above" >&2; exit 1; fi
 case $scenario in
     stopping)
         python3 - "$work/qs.out" "$work/fake.log" <<'PY'
@@ -139,6 +156,90 @@ tips = [d.get("tip", "").split(" · ", 2)[2] if d.get("tip", "").count(" · ") >
 if views != ["Meeting window · Zoom", "Several possible windows", "No meeting window"] or tips != ["Meeting window · Zoom", "several possible windows", "no meeting window"]:
     sys.exit(f"FAIL (window-states): views={views} tips={tips}")
 print("window-states: bound, ambiguous and none in tooltip and meeting view ok")
+PY
+        ;;
+    voice-command)
+        python3 - "$work/qs.out" <<'PY'
+import json, sys
+out = open(sys.argv[1], errors="replace").read().splitlines()
+seen = [json.loads(l[l.index("VOICE_CMD_SEEN ") + 15:]) for l in out if "VOICE_CMD_SEEN " in l]
+match = next((l for l in out if "VOICE_CMD_MATCH " in l), None)
+if not match:
+    sys.exit("FAIL (voice-command): no VOICE_CMD_MATCH dump")
+dm = json.loads(match[match.index("VOICE_CMD_MATCH ") + 16:])
+# the other meeting's event is "decisions": it must never reach the toast or the filter
+if any("Decisions" in d["toast"] or d["filter"] == "decision" for d in seen):
+    sys.exit(f"FAIL (voice-command): other-meeting event changed UI: {seen}")
+if not (dm.get("toast") and "Showing Actions" in dm.get("toastText", "") and dm.get("items") and "Pad the migration by two days" in dm.get("itemsText", "") and "Ship next Tuesday if QA signs off" not in dm.get("itemsText", "")):
+    sys.exit(f"FAIL (voice-command): matching event did not filter items or toast: {dm}")
+print("voice-command: toast, filtered items, and other-meeting ignore ok")
+PY
+        ;;
+    watch-alert)
+        python3 - "$work/qs.out" "$work/fake.log" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "WATCH_ALERT " in l), None)
+log = open(sys.argv[2]).read()
+if not line:
+    sys.exit("FAIL (watch-alert): no WATCH_ALERT dump")
+d = json.loads(line[line.index("WATCH_ALERT ") + 12:])
+if "payload profiles.set_watch_rules " not in log or "Budget mentioned" not in log:
+    sys.exit(f"FAIL (watch-alert): saved rule not in fake.log: {log!r}")
+if not (d.get("visible") and "Budget mentioned" in d.get("msg", "") and "Check Q4 numbers" in d.get("sug", "")):
+    sys.exit(f"FAIL (watch-alert): banner mismatch: {d}")
+print("watch-alert: rule saved and alert banner shown ok")
+PY
+        ;;
+    speakers)
+        python3 - "$work/qs.out" "$work/fake.log" <<'PY'
+import json, sys
+out = open(sys.argv[1], errors="replace").read().splitlines()
+live = next((l for l in out if "SPEAKERS_LIVE " in l), None)
+past = next((l for l in out if "SPEAKERS_PAST " in l), None)
+if not live or not past:
+    sys.exit(f"FAIL (speakers): missing dumps live={live!r} past={past!r}")
+dl = json.loads(live[live.index("SPEAKERS_LIVE ") + 14:])
+dp = json.loads(past[past.index("SPEAKERS_PAST ") + 14:])
+reqs = []
+for l in open(sys.argv[2]):
+    if l.startswith("speaker_stats "):
+        _, ts, mid = l.strip().split(None, 2)
+        reqs.append((float(ts), mid))
+live_reqs = [t for t, m in reqs if m == "2"]
+past_reqs = [t for t, m in reqs if m == "1"]
+if len(live_reqs) < 2 or (live_reqs[-1] - live_reqs[0]) < 10.0:
+    sys.exit(f"FAIL (speakers): live requests timing invalid: {live_reqs}")
+if len(past_reqs) != 1:
+    sys.exit(f"FAIL (speakers): expected 1 past request, got {len(past_reqs)}: {past_reqs}")
+if not ("You" in dl.get("text", "") and "1:35" in dl.get("text", "") and "4 turns" in dl.get("text", "")):
+    sys.exit(f"FAIL (speakers): live card text missing fields: {dl}")
+if not ("Sam" in dp.get("text", "") and "2:20" in dp.get("text", "") and "5 turns" in dp.get("text", "")):
+    sys.exit(f"FAIL (speakers): past card text missing fields: {dp}")
+print("speakers: >=10s live interval, 1 past request, and rendered cards ok")
+PY
+        ;;
+    show-prompt)
+        python3 - "$work/qs.out" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "SHOW_PROMPT " in l), None)
+if not line:
+    sys.exit("FAIL (show-prompt): no SHOW_PROMPT dump")
+d = json.loads(line[line.index("SHOW_PROMPT ") + 12:])
+if not (d.get("visible") and "Preview system prompt (live)" in d.get("text", "") and "Preview user prompt [transcript]" in d.get("text", "")):
+    sys.exit(f"FAIL (show-prompt): dialog mismatch: {d}")
+print("show-prompt: dialog opened with returned prompt ok")
+PY
+        ;;
+    fallback-toast)
+        python3 - "$work/qs.out" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "FALLBACK_TOAST " in l), None)
+if not line:
+    sys.exit("FAIL (fallback-toast): no FALLBACK_TOAST dump")
+d = json.loads(line[line.index("FALLBACK_TOAST ") + 15:])
+if not (d.get("toast") and "Recap" in d.get("text", "") and "gpt-4o-mini" in d.get("text", "") and d.get("before", -1) >= 0 and d.get("after") == d.get("before")):
+    sys.exit(f"FAIL (fallback-toast): {d}")
+print("fallback-toast: toast shown with no transcript line added ok")
 PY
         ;;
 esac

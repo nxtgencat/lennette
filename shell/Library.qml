@@ -56,6 +56,9 @@ Item {
     readonly property var minorItems: meetingItems.filter(function(i) { return i.minor === true; })
     property bool minorOpen: false    // the "Mentioned (n)" group of minor actions
     property var meetingBookmarks: [] // bookmarks.list of the selected meeting
+    property var meetingSpeakerStats: [] // meetings.speaker_stats of the selected meeting
+    property string statsLoadedFor: ""
+    property double lastStatsAt: 0
     property var meetingShots: []     // screenshots.list of the selected meeting (no image data)
     property string shotOpen: ""      // the screenshot being previewed
     property string shotData: ""      // its base64 image
@@ -121,7 +124,64 @@ Item {
         m = root.profiles.filter(function(p) { return p.selected; });
         return m.length ? m[0] : (root.profiles.length ? root.profiles[0] : null);
     }
-    onCurChanged: { aboutText.text = cur ? String(cur.personal_context || "") : ""; briefText.text = cur ? String(cur.meeting_context || "") : ""; nameField.text = cur ? cur.name : ""; }
+    property var watchRules: []
+    property string watchLoadedFor: ""
+    property string watchError: ""
+    property string watchSaved: ""
+    onCurChanged: {
+        aboutText.text = cur ? String(cur.personal_context || "") : "";
+        briefText.text = cur ? String(cur.meeting_context || "") : "";
+        nameField.text = cur ? cur.name : "";
+        var n = cur ? cur.name : "";
+        if (n !== root.watchLoadedFor) { root.watchLoadedFor = n; root.loadWatchRules(n); }
+    }
+    function loadWatchRules(name) {
+        root.watchError = "";
+        root.watchSaved = "";
+        if (!name) { root.watchRules = []; return; }
+        root.client.send("profiles.watch_rules", { name: name }, function(r) {
+            if (!root.cur || root.cur.name !== name) return;
+            if (r.ok) root.watchRules = (r.data || []).map(function(rule) {
+                return {
+                    words: Array.isArray(rule.words) ? rule.words.join(", ") : String(rule.words || ""),
+                    pattern: String(rule.pattern || ""),
+                    severity: String(rule.severity || "info"),
+                    message: String(rule.message || ""),
+                    suggestion: String(rule.suggestion || "")
+                };
+            });
+            else root.watchRules = [];
+        });
+    }
+    function updateWatchRule(idx, field, val) {
+        // text fields edit in place: a new array rebuilds the Repeater and the field loses focus mid-word
+        if (field !== "severity") { root.watchRules[idx][field] = val; return; }
+        var next = root.watchRules.slice();
+        var item = Object.assign({}, next[idx]);
+        item[field] = val;
+        next[idx] = item;
+        root.watchRules = next;
+    }
+    function saveWatchRules() {
+        if (!root.cur) return;
+        var name = root.cur.name;
+        var payload = root.watchRules.map(function(rule) {
+            var words = String(rule.words || "").split(",").map(function(w) { return w.trim(); }).filter(function(w) { return w.length > 0; });
+            var obj = {
+                words: words,
+                severity: String(rule.severity || "info"),
+                message: String(rule.message || "")
+            };
+            if (String(rule.pattern || "") !== "") obj.pattern = String(rule.pattern);
+            if (String(rule.suggestion || "").trim() !== "") obj.suggestion = String(rule.suggestion).trim();
+            return obj;
+        });
+        root.client.send("profiles.set_watch_rules", { name: name, rules: payload }, function(r) {
+            if (!root.cur || root.cur.name !== name) return;
+            if (r.ok) { root.watchError = ""; root.watchSaved = "Saved"; }
+            else { root.watchSaved = ""; root.watchError = String(r.error || "Could not save watch rules."); }
+        });
+    }
     function reload() { root.client.refreshProfiles(); }
     // The project folder row (#180): the path and how far the index got.
     function folderText(p) {
@@ -149,6 +209,7 @@ Item {
     }
     property string promptKind: "answer"
     signal confirmRequested(string message, string label, var yes, var options)
+    signal showPromptRequested(string kind, var recipeId)
     function candidateHook(what) { candTab.hook(what); }
     function exportMeeting(id) {
         root.notesMeeting = id;
@@ -265,13 +326,14 @@ Item {
         root.notesProcessing = false;
         root.askSeries = false;
         root.seriesInfo = null; root.seriesOffer = null; root.seriesHidden = false; root.seriesBackfill = true; root.seriesError = ""; root.seriesRequest++;
-        root.notesChunks = []; root.meetingItems = []; root.minorOpen = false; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
+        root.notesChunks = []; root.meetingItems = []; root.minorOpen = false; root.meetingBookmarks = []; root.meetingSpeakerStats = []; root.statsLoadedFor = ""; root.lastStatsAt = 0; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
         if (s.kind !== "meeting") { root.notesPhase = ""; return; }
         if (!root.wideNotes) notesBack.forceActiveFocus();
         root.notesMeeting = s.id;   // an export.done for the meeting being read shows its status line
         root.notesPhase = "loading";
         root.fetchNotes(s.id);
         root.fetchMeetingView(s.id);
+        root.fetchSpeakerStats(s.id);
         root.fetchSeries(s.id);
     }
     // As with the notes, a reply lands only while that meeting is still selected and the request is the latest.
@@ -398,6 +460,17 @@ Item {
             onPreviewError: function(err) { root.exportStatus = err; },
             onError: function(err) { root.exportStatus = err; },
             onSuccess: deleted
+        });
+    }
+    function fetchSpeakerStats(meeting) {
+        var id = String(meeting);
+        if (id === "") return;
+        var now = Date.now();
+        if (root.statsLoadedFor === id && now - root.lastStatsAt < 10000) return;
+        root.statsLoadedFor = id;
+        root.lastStatsAt = now;
+        root.client.send("meetings.speaker_stats", { meeting: meeting }, function(r) {
+            if (r.ok && root.selectedId === id) root.meetingSpeakerStats = r.data || [];
         });
     }
     function fetchMeetingView(meeting) {
@@ -614,6 +687,13 @@ Item {
     Component.onCompleted: root.load()
 
     Timer { id: linesTimer; interval: 300; onTriggered: root.searchLines() }
+    Timer {
+        id: speakerStatsTimer
+        interval: 10200
+        repeat: true
+        running: root.visible && root.tab === "restore" && root.client.recording && root.selectedId !== "" && root.selectedId === root.client.currentMeeting
+        onTriggered: root.fetchSpeakerStats(root.selectedId)
+    }
 
     Connections {
         target: root.client
@@ -1489,6 +1569,50 @@ Item {
                                 UiText { width: parent.width - x - Style.spacing.xs; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: (String(brow.modelData.speaker || "") !== "" ? brow.modelData.speaker + ": " : "") + brow.modelData.text; color: Commons.Color.popups.text; font.pixelSize: root.theme.body }
                             }
                         }
+                        BorderSurface {
+                            objectName: "speakersCard"
+                            visible: root.selectedId !== "" && root.meetingSpeakerStats.length > 0
+                            width: notesText.width
+                            height: spkCol.implicitHeight + root.theme.padY * 2
+                            radius: root.theme.radius
+                            color: Qt.alpha(Commons.Color.accent, 0.12)
+                            borderSpec: Border.localOrSurfaceSpec("popups", "border", Commons.Color.popups.border, Commons.Color.popups.border, Style.normalBorderWidth)
+                            Column {
+                                id: spkCol
+                                x: root.theme.padX; y: root.theme.padY
+                                width: parent.width - root.theme.padX * 2
+                                spacing: Style.space(4)
+                                UiText { textFormat: Text.PlainText; text: "Speakers"; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption; font.bold: true }
+                                Repeater {
+                                    model: root.meetingSpeakerStats
+                                    RowLayout {
+                                        id: spkRow
+                                        required property var modelData
+                                        required property int index
+                                        objectName: "speakerStat" + index
+                                        width: parent.width
+                                        spacing: root.theme.gap
+                                        UiText {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            elide: Text.ElideRight
+                                            mayCut: true
+                                            text: String(spkRow.modelData.label || spkRow.modelData.speaker_key || "Speaker")
+                                            color: Commons.Color.popups.text
+                                            font.pixelSize: root.theme.body
+                                            font.bold: true
+                                        }
+                                        UiText {
+                                            textFormat: Text.PlainText
+                                            text: root.client.fmtTime(spkRow.modelData.seconds) + " \u00b7 " + Number(spkRow.modelData.turns || 0) + (Number(spkRow.modelData.turns || 0) === 1 ? " turn" : " turns")
+                                            color: Commons.Color.popups.text
+                                            opacity: root.theme.dim
+                                            font.pixelSize: root.theme.caption
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Heading { visible: (root.notesPhase === "ready" || root.notesPhase === "empty") && root.meetingShots.length > 0; text: "Screenshots" }
                         Repeater {
                             model: (root.notesPhase === "ready" || root.notesPhase === "empty") ? root.meetingShots : []
@@ -1685,6 +1809,114 @@ Item {
                         IconButton { objectName: "chooseProjectFolder"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Choose…"; onClicked: projectFolderDialog.open() }
                         IconButton { objectName: "clearProjectFolder"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; visible: !!(root.cur && root.cur.project_folder); text: "Clear"; onClicked: root.setProjectFolder("") }
                     }
+                    UiText { textFormat: Text.PlainText; text: "Watch rules"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body; topPadding: Style.spacing.xs }
+                    Hint { text: "Alert locally when a transcript line matches words or a regex (no AI call)." }
+                    Repeater {
+                        model: root.watchRules
+                        BorderSurface {
+                            id: wrule
+                            required property var modelData
+                            required property int index
+                            objectName: "watchRule" + index
+                            width: editor.availableWidth
+                            height: wcol.implicitHeight + root.theme.padY * 2
+                            radius: root.theme.radius
+                            color: Qt.alpha(Commons.Color.foreground, 0.06)
+                            borderSpec: Border.localOrSurfaceSpec("popups", "border", Commons.Color.popups.border, Commons.Color.popups.border, Style.normalBorderWidth)
+                            Column {
+                                id: wcol
+                                x: root.theme.padX; y: root.theme.padY
+                                width: parent.width - root.theme.padX * 2
+                                spacing: Style.spacing.xs
+                                RowLayout {
+                                    width: parent.width
+                                    spacing: root.theme.gap
+                                    Input {
+                                        objectName: "watchWords" + wrule.index
+                                        accessibleName: "Watch words"
+                                        ts: root.theme.ts
+                                        Layout.fillWidth: true
+                                        placeholderText: "Words (comma-separated)"
+                                        text: String(wrule.modelData.words || "")
+                                        onTextChanged: if (text !== String(wrule.modelData.words || "")) root.updateWatchRule(wrule.index, "words", text)
+                                    }
+                                    IconButton {
+                                        objectName: "watchRemove" + wrule.index
+                                        ts: root.theme.ts
+                                        text: "Remove"
+                                        onClicked: {
+                                            var next = root.watchRules.slice();
+                                            next.splice(wrule.index, 1);
+                                            root.watchRules = next;
+                                        }
+                                    }
+                                }
+                                Input {
+                                    objectName: "watchPattern" + wrule.index
+                                    accessibleName: "Watch pattern"
+                                    ts: root.theme.ts
+                                    width: parent.width
+                                    placeholderText: "Regex pattern (optional)"
+                                    text: String(wrule.modelData.pattern || "")
+                                    onTextChanged: if (text !== String(wrule.modelData.pattern || "")) root.updateWatchRule(wrule.index, "pattern", text)
+                                }
+                                Flow {
+                                    width: parent.width
+                                    spacing: Style.spacing.xs
+                                    Repeater {
+                                        model: ["info", "warning", "critical"]
+                                        IconButton {
+                                            required property string modelData
+                                            objectName: "watchSeverity" + wrule.index + "_" + modelData
+                                            ts: root.theme.ts
+                                            text: modelData
+                                            active: String(wrule.modelData.severity || "info") === modelData
+                                            onClicked: root.updateWatchRule(wrule.index, "severity", modelData)
+                                        }
+                                    }
+                                }
+                                Input {
+                                    objectName: "watchMessage" + wrule.index
+                                    accessibleName: "Alert message"
+                                    ts: root.theme.ts
+                                    width: parent.width
+                                    placeholderText: "Alert message"
+                                    text: String(wrule.modelData.message || "")
+                                    onTextChanged: if (text !== String(wrule.modelData.message || "")) root.updateWatchRule(wrule.index, "message", text)
+                                }
+                                Input {
+                                    objectName: "watchSuggestion" + wrule.index
+                                    accessibleName: "Alert suggestion"
+                                    ts: root.theme.ts
+                                    width: parent.width
+                                    placeholderText: "Suggestion (optional)"
+                                    text: String(wrule.modelData.suggestion || "")
+                                    onTextChanged: if (text !== String(wrule.modelData.suggestion || "")) root.updateWatchRule(wrule.index, "suggestion", text)
+                                }
+                            }
+                        }
+                    }
+                    Row {
+                        spacing: Style.spacing.xs
+                        IconButton {
+                            objectName: "watchAdd"
+                            ts: root.theme.ts
+                            text: "Add rule"
+                            onClicked: {
+                                var next = root.watchRules.slice();
+                                next.push({ words: "", pattern: "", severity: "info", message: "", suggestion: "" });
+                                root.watchRules = next;
+                            }
+                        }
+                        IconButton {
+                            objectName: "watchSave"
+                            ts: root.theme.ts
+                            text: "Save rules"
+                            onClicked: root.saveWatchRules()
+                        }
+                    }
+                    UiText { objectName: "watchError"; visible: root.watchError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.watchError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
+                    UiText { objectName: "watchSaved"; visible: root.watchSaved !== ""; width: parent.width; textFormat: Text.PlainText; text: root.watchSaved; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption }
                 }
             }
             FolderDialog {
@@ -1765,6 +1997,7 @@ Item {
                         width: parent.width
                         spacing: Style.spacing.xs
                         IconButton { objectName: "recipeSave"; ts: root.theme.ts; text: "Save"; onClicked: root.recipeSend("recipes.save", root.recipeSel >= 0 ? { id: root.recipeSel, name: recipeName.text, prompt: recipePrompt.text } : { name: recipeName.text, prompt: recipePrompt.text }, function(d) { if (d && d.id !== undefined) root.recipeSel = d.id; }) }
+                        IconButton { objectName: "recipeShowPrompt"; ts: root.theme.ts; text: "Show prompt"; visible: root.recipeSel >= 0; onClicked: root.showPromptRequested("recipe", root.recipeSel) }
                         IconButton { objectName: "recipeDelete"; ts: root.theme.ts; text: "Delete"; visible: root.recipeSel >= 0; onClicked: root.recipeSend("recipes.delete", { id: root.recipeSel }, function() { root.editRecipe(null); }) }
                         IconButton { objectName: "recipesReset"; ts: root.theme.ts; text: "Restore defaults"; tooltipText: "Put back the shipped recipes; your own stay"; onClicked: root.recipeSend("recipes.reset", {}, function() { root.editRecipe(null); }) }   // the editor may hold text the reset replaced
                     }
@@ -1804,6 +2037,7 @@ Item {
                 width: parent.width
                 spacing: Style.spacing.xs
                 IconButton { ts: root.theme.ts; text: "Save"; onClicked: root.client.send("prompts.set", { mode: root.promptMode, kind: root.promptKind, text: promptText.text }) }
+                IconButton { objectName: "promptShowPreview"; ts: root.theme.ts; text: "Show prompt"; onClicked: root.showPromptRequested(root.promptKind === "recap" ? "recap" : "live", null) }
                 IconButton { ts: root.theme.ts; text: "Reset to default"; onClicked: root.client.send("prompts.reset", { mode: root.promptMode, kind: root.promptKind }, function() { root.loadPrompt(); }) }
             }
         }
@@ -2219,7 +2453,7 @@ Item {
                         objectName: srow.modelData.key === "export_meetings" ? "exportMeetingsToggle" : srow.modelData.key === "keep_audio" ? "keepAudioToggle" : "settingToggle"
                         ts: root.theme.ts
                         accessibleName: String(srow.modelData.label || srow.modelData.key)
-                        enabled: !root.client.isLocked(srow.modelData.key)
+                        enabled: !root.client.isLocked(srow.modelData.key) && (srow.modelData.key !== "voice_commands" || (root.client.voice.enrolled === true && root.client.voice.paused !== true))
                         visible: typeof srow.modelData.value === "boolean"
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter

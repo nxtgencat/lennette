@@ -17,12 +17,14 @@ Rectangle {
     required property bool lastOpen
     required property var lastTime   // last_time.get reply for the current series, or null
     property var brief: null         // the pre-meeting brief (#130): brief.get's reply, {} while it loads, or null
+    property string kindFilter: ""   // when non-empty, show only this item kind ("action", "decision", "question")
     readonly property bool briefing: root.brief !== null
 
     signal lastOpenToggled()
     signal prepareRequested()   // the empty question bank: open the Candidate tab
     signal itemsChanged()   // an earlier item was marked done: reload last_time
     signal briefClosed()
+    signal clearFilter()
 
     readonly property real iconPx: root.theme.title
     readonly property string iDown: String.fromCodePoint(0xf0140)
@@ -75,7 +77,8 @@ Rectangle {
             Row {
                 visible: !root.briefing
                 spacing: Style.spacing.md
-                UiText { anchors.verticalCenter: parent.verticalCenter; textFormat: Text.PlainText; text: "Items"; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption; font.bold: true; }
+                UiText { anchors.verticalCenter: parent.verticalCenter; textFormat: Text.PlainText; text: root.kindFilter !== "" ? (root.kindFilter === "action" ? "Actions" : root.kindFilter === "decision" ? "Decisions" : root.kindFilter === "question" ? "Questions" : "Items") : "Items"; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption; font.bold: true; }
+                IconButton { objectName: "itemsShowAll"; ts: root.theme.ts; visible: root.kindFilter !== ""; text: "Show all"; bordered: true; tooltipText: "Show all item kinds"; onClicked: root.clearFilter() }
                 IconButton { ts: root.theme.ts; visible: root.lastTime && root.lastTime.meeting; iconText: root.lastOpen ? root.iDown : root.iRight; text: "Last time"; tooltipText: "Recap and open items of the previous meeting in this series"; onClicked: root.lastOpenToggled() }
             }
             Column {   // Last time drawer
@@ -118,9 +121,9 @@ Rectangle {
                 }
             }
             UiText {
-                visible: root.daemon.items.length === 0 && !root.briefing
+                visible: (root.daemon.items.length === 0 || (root.kindFilter !== "" && !root.daemon.items.some(function(i) { return i.kind === root.kindFilter; }))) && !root.briefing
                 textFormat: Text.PlainText
-                text: "Nothing captured yet"
+                text: root.kindFilter !== "" ? "No " + root.kindFilter + "s captured yet" : "Nothing captured yet"
                 color: Commons.Color.popups.text
                 opacity: root.theme.dim
                 font.italic: true
@@ -134,7 +137,7 @@ Rectangle {
                     readonly property var rows: root.daemon.items.filter(function(i) { return i.kind === grp.modelData.kind && !i.minor; })
                     readonly property var minorRows: root.daemon.items.filter(function(i) { return i.kind === grp.modelData.kind && i.minor === true; })
                     property bool minorOpen: false
-                    visible: rows.length + minorRows.length > 0 && !root.briefing
+                    visible: (root.kindFilter === "" || grp.modelData.kind === root.kindFilter) && rows.length + minorRows.length > 0 && !root.briefing
                     width: icol.width
                     spacing: Style.space(4)
                     UiText { textFormat: Text.PlainText; text: grp.modelData.title; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption; font.bold: true }

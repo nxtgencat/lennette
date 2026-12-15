@@ -75,6 +75,9 @@ Item {
     signal exportDone(var meeting, string path)
     signal meetingDiscardable(var meeting)   // a finished session that looks like it was not a meeting; the id only
     signal providersChanged()
+    signal voiceCommand(string kind, string line, string meeting)
+    signal fallbackUsed(string work, string provider, string model, string failed, string reason)
+    property var watchAlert: null
     signal lineRequested(string id)   // Transcript scrolls to the row and flashes it
     property bool viewingPast: false  // the rows are a window around a searched line: live lines are counted, not shown
     property int pastNew: 0
@@ -86,7 +89,7 @@ Item {
     property var pendingItems: null
     function setItems(list) { if (root.itemEditing) root.pendingItems = list; else root.items = list; }
     onItemEditingChanged: { if (!itemEditing && pendingItems !== null) { root.items = pendingItems; pendingItems = null; } }
-    onCurrentMeetingChanged: { root.earlierItem = null; root.pendingItems = null; if (currentMeeting === "") root.items = []; else root.refreshItems(currentMeeting); }
+    onCurrentMeetingChanged: { root.earlierItem = null; root.pendingItems = null; root.watchAlert = null; if (currentMeeting === "") root.items = []; else root.refreshItems(currentMeeting); }
     readonly property string currentCandidate: String(state.candidate || "")
     property string viewId: ""      // a candidate opened in the Library for viewing or deletion, without selecting it
     readonly property string shownCandidate: viewId !== "" ? viewId : currentCandidate
@@ -220,8 +223,19 @@ Item {
     function isLocked(key) { return (root.settings.locked || []).indexOf(key) >= 0; }
     function lockedLabel(key, label) { return root.isLocked(key) ? label + " (Set in Nix)" : label; }
 
-    function setSetting(key, value) {
+    function setSetting(key, value, cb) {
         if (root.isLocked(key)) return;
+        if (cb) {
+            root.send("settings.set", { key: key, value: value }, function(r) {
+                if (r.ok) {
+                    var next = Object.assign({}, root.settings);
+                    next[key] = value;
+                    root.settings = next;
+                }
+                cb(r);
+            });
+            return;
+        }
         var next = Object.assign({}, root.settings);
         next[key] = value;
         root.settings = next;
@@ -378,7 +392,7 @@ Item {
         if (ev.turn !== undefined && ev.turn < root.minTurn && (ev.event === "answer.delta" || ev.event === "answer.done" || ev.event === "answer.error")) return;
         switch (ev.event) {
         case "settings": root.settings = ev.settings || ({}); root.settingsReady = true; if (root.settings.voice_check_paused !== undefined) root.voice = Object.assign({}, root.voice, { paused: root.settings.voice_check_paused === true }); break;
-        case "session.reset": root.resetSession(); root.state = Object.assign({}, root.state, { capture: false }); break;
+        case "session.reset": root.resetSession(); root.watchAlert = null; root.state = Object.assign({}, root.state, { capture: false }); break;
         case "history":
             lines.clear();   // a reconnect replays the history: it replaces the transcript, it does not add to it
             for (var h = 0; h < (ev.rows || []).length; h++) {
@@ -466,6 +480,16 @@ Item {
         case "meeting.discardable": root.meetingDiscardable(ev.meeting); break;
         case "export.done": root.exportDone(ev.meeting, String(ev.path || "")); break;
         case "providers.changed": root.providersChanged(); break;
+        case "voice.command":
+            if (String(ev.meeting || "") !== root.currentMeeting) break;
+            root.voiceCommand(String(ev.kind || ""), String(ev.line || ""), String(ev.meeting || ""));
+            break;
+        case "watch.alert":
+            root.watchAlert = { line: String(ev.line || ""), severity: String(ev.severity || "info"), message: String(ev.message || ""), suggestion: String(ev.suggestion || "") };
+            break;
+        case "fallback.used":
+            root.fallbackUsed(String(ev.work || ""), String(ev.provider || ""), String(ev.model || ""), String(ev.failed || ""), String(ev.reason || ""));
+            break;
         case "error":
             var meeting = String(ev.meeting || "");
             var message = String(ev.message || "");
