@@ -9179,6 +9179,21 @@ impl Daemon {
                 let path = profiles::set_folder(c, &find(&a.name)?.id, &a.path)?;
                 Ok(json!({"project_folder": path}))
             }
+            "profiles.watch_rules" => {
+                let a: protocol::NameArg = parse(args).map_err(|_| "Provide a profile name.")?;
+                Ok(json!(profiles::watch_rules(c, &find(&a.name)?.id)))
+            }
+            "profiles.set_watch_rules" => {
+                #[derive(serde::Deserialize)]
+                struct SetWatchRules {
+                    name: String,
+                    rules: Vec<profiles::WatchRule>,
+                }
+                let a: SetWatchRules =
+                    parse(args).map_err(|_| "Provide a profile name and valid watch rules.")?;
+                profiles::set_watch_rules(c, &find(&a.name)?.id, &a.rules)?;
+                Ok(json!({}))
+            }
             "profiles.detach" => {
                 let a: protocol::ProfileDetach = parse(args)?;
                 let removed = profiles::remove_document(c, &find(&a.name)?.id, a.id)
@@ -10870,6 +10885,7 @@ impl Daemon {
                 Ok(out)
             }
             "profiles.attach" => self.profiles_attach(args).await,
+            "profiles.watch_rules" | "profiles.set_watch_rules" => self.profiles(cmd, args),
             "prompts.reset" => self.prompts_reset(parse(args)?),
             "prompts.get" | "prompts.set" => {
                 let mut args: protocol::PromptArg = parse(args)?;
