@@ -1048,6 +1048,30 @@ async fn chunk_pending(
 /// Characters of project excerpts in the notes prompt (#180).
 const PROJECT_NOTES_CHARS: usize = 16_000;
 
+fn recap_base_prompt(settings: &Settings, mode: MeetingMode) -> &str {
+    match mode {
+        MeetingMode::General => &settings.recap_prompt_general,
+        MeetingMode::Interview => &settings.recap_prompt_interview,
+        MeetingMode::TeamMeeting => &settings.recap_prompt_team,
+        MeetingMode::Interviewer => &settings.recap_prompt_interviewer,
+    }
+}
+
+fn folder_display_name(folder: &str) -> String {
+    Path::new(folder)
+        .file_name()
+        .map_or_else(|| folder.to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+fn selected_project_folder(c: &Connection) -> Option<(String, String)> {
+    let profile = crate::db::repos::profiles::selected(c).ok().flatten()?;
+    let folder = crate::db::repos::profiles::folder(c, &profile.id).ok()?;
+    if folder.is_empty() {
+        return None;
+    }
+    Some((profile.id, folder))
+}
+
 /// Excerpts from the selected profile's project folder for a meeting's notes (#180),
 /// searched with the meeting title and the most frequent words of its partial notes (or
 /// its transcript before any notes). The folder is rescanned first; while the daemon's own
@@ -1056,13 +1080,9 @@ async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
     let owned = id.to_owned();
     let found = db(path, move |db| {
         let c = db.connection();
-        let Some(profile) = crate::db::repos::profiles::selected(c)? else {
+        let Some((profile_id, folder)) = selected_project_folder(c) else {
             return Ok(None);
         };
-        let folder = crate::db::repos::profiles::folder(c, &profile.id)?;
-        if folder.is_empty() {
-            return Ok(None);
-        }
         let title = meetings::get(c, &owned)?
             .map(|m| m.title)
             .unwrap_or_default();
@@ -1080,7 +1100,7 @@ async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        Ok(Some((profile.id, folder, title, text)))
+        Ok(Some((profile_id, folder, title, text)))
     })
     .await;
     let Ok(Some((profile, folder, title, text))) = found else {
@@ -1096,9 +1116,7 @@ async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
         let chunks = index
             .search(&profile, &project_words(&title, &text), PROJECT_NOTES_CHARS)
             .ok()?;
-        let name = folder_path
-            .file_name()
-            .map_or(folder.clone(), |n| n.to_string_lossy().into_owned());
+        let name = folder_display_name(&folder);
         let mut block = String::new();
         crate::core::context::append_project(&mut block, &name, &chunks, interviewer);
         Some(block)
@@ -1279,6 +1297,53 @@ fn question_bank(c: &Connection, meeting: &str) -> Result<String, crate::db::DbE
     Ok(out)
 }
 
+pub(crate) async fn preview_prompts(
+    path: &Path,
+    meeting: Option<&str>,
+    language: &str,
+) -> Result<(String, String), String> {
+    let owned = meeting.map(str::to_owned);
+    let (settings, mode, folder, bank, glossary) = db(path, move |db| {
+        let c = db.connection();
+        let settings = Settings::load(db).unwrap_or_default();
+        let mode = owned
+            .as_deref()
+            .map_or(settings.meeting_mode, |id| meetings::mode(c, id));
+        let interview = mode == MeetingMode::Interviewer
+            || owned
+                .as_deref()
+                .is_some_and(|id| candidates::for_meeting(c, id).ok().flatten().is_some());
+        let folder = selected_project_folder(c).map(|(_, f)| folder_display_name(&f));
+        let bank = if interview {
+            Some(
+                owned
+                    .as_deref()
+                    .map_or_else(|| question_bank(c, ""), |id| question_bank(c, id))?,
+            )
+        } else {
+            None
+        };
+        let glossary = owned
+            .as_deref()
+            .map_or_else(Glossary::default, |id| glossary::for_meeting(c, id));
+        Ok((settings, mode, folder, bank, glossary))
+    })
+    .await?;
+    let mut prompt = recap_base_prompt(&settings, mode).to_owned();
+    if let Some(name) = folder {
+        prompt.push_str(&format!("\n\nProject folder: {name}"));
+    }
+    if let Some(bank) = bank {
+        prompt = format!("{prompt}\n\n{bank}\n\n");
+    }
+    Ok(consolidate_prompts(
+        &["[notes]".to_owned()],
+        &prompt,
+        language,
+        &glossary,
+    ))
+}
+
 pub(crate) const NO_RECAP_PROVIDER: &str =
     "Choose a configured AI provider in Settings to generate the recap.";
 
@@ -1340,12 +1405,7 @@ pub(crate) async fn generate_attempt(
             ))
         })
         .await?;
-        let prompt = match mode {
-            MeetingMode::General => &settings.recap_prompt_general,
-            MeetingMode::Interview => &settings.recap_prompt_interview,
-            MeetingMode::TeamMeeting => &settings.recap_prompt_team,
-            MeetingMode::Interviewer => &settings.recap_prompt_interviewer,
-        };
+        let prompt = recap_base_prompt(&settings, mode);
         let prompt = &format!("{prompt}{}", project_excerpts(path, id, interview).await);
         if interview {
             let owned = id.to_owned();

@@ -483,6 +483,13 @@ pub struct PromptArg {
     pub text: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PromptsPreview {
+    pub kind: String,
+    #[serde(default)]
+    pub recipe: Option<i64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
