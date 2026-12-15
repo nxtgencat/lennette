@@ -18,6 +18,11 @@ const SPEECH_RMS: f32 = 0.005;
 // all 121/7608 = 1.6% (bar 1 in 50). Other speakers caught: 78%; phone/speaker voices: 88%.
 // At 0.45 (provisional) owner lines were 2.4% clean, 4.9% / 12% with bleed.
 const ROOM_COSINE: f32 = 0.20;
+// Voice commands (#182), LibriSpeech test-clean via examples/voice_eval.rs,
+// 40 owners enrolled, 8408 trials: other speakers at or above 0.35: 14/800 = 1.75%
+// (bar 1 in 50; 34 NA count as not passing). Owner commands missed (below 0.35 or NA):
+// 421/7608 = 5.5% (153 NA). Lowest passing threshold 0.346.
+const COMMAND_COSINE: f32 = 0.35;
 
 /// Fixed-size history of microphone samples, indexed from recording start.
 pub struct MicRing {
@@ -203,9 +208,15 @@ pub fn score(e: &dyn Embedder, sample: &[f32], heard: &[f32], rate: u32) -> Opti
 
 /// Unclear or short audio keeps the initial owner label.
 pub fn check(e: &dyn Embedder, sample: &[f32], heard: &[f32], rate: u32) -> Verdict {
-    match score(e, sample, heard, rate) {
-        Some(score) if score < ROOM_COSINE => Verdict::Room,
-        _ => Verdict::Owner,
+    verdicts(score(e, sample, heard, rate)).0
+}
+
+/// Transcript label and whether the same score verifies a voice command.
+pub fn verdicts(score: Option<f32>) -> (Verdict, bool) {
+    match score {
+        Some(score) if score < ROOM_COSINE => (Verdict::Room, false),
+        Some(score) if score >= COMMAND_COSINE => (Verdict::Owner, true),
+        _ => (Verdict::Owner, false),
     }
 }
 
@@ -225,6 +236,16 @@ mod tests {
 
     fn fake(vectors: Vec<Vec<f32>>) -> Fake {
         Fake(RefCell::new(vectors))
+    }
+
+    #[test]
+    fn verdicts_for_missing_below_between_and_command_scores() {
+        assert_eq!(verdicts(None), (Verdict::Owner, false));
+        assert_eq!(verdicts(Some(0.19)), (Verdict::Room, false));
+        assert_eq!(verdicts(Some(0.20)), (Verdict::Owner, false));
+        assert_eq!(verdicts(Some(0.25)), (Verdict::Owner, false));
+        assert_eq!(verdicts(Some(0.35)), (Verdict::Owner, true));
+        assert_eq!(verdicts(Some(0.36)), (Verdict::Owner, true));
     }
 
     #[test]

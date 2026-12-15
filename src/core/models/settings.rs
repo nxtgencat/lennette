@@ -257,6 +257,8 @@ pub struct Settings {
     pub mcp_allow_write: bool,
     /// Temporarily skip checking recorded speech against the owner's voice.
     pub voice_check_paused: bool,
+    pub voice_commands: bool,
+    pub voice_command_phrase: String,
     pub export_folder: String,
     pub export_meetings: bool,
     /// Overlay position and size in pixels; -1 means the default, centred.
@@ -320,6 +322,8 @@ impl Default for Settings {
             mcp_allow_record: false,
             mcp_allow_write: false,
             voice_check_paused: false,
+            voice_commands: false,
+            voice_command_phrase: "hey meeting".into(),
             export_folder: String::new(),
             export_meetings: true,
             overlay_x: -1,
@@ -358,6 +362,8 @@ mod keys {
     pub const MCP_ALLOW_RECORD: &str = "mcp_allow_record";
     pub const MCP_ALLOW_WRITE: &str = "mcp_allow_write";
     pub const VOICE_CHECK_PAUSED: &str = "voice_check_paused";
+    pub const VOICE_COMMANDS: &str = "voice_commands";
+    pub const VOICE_COMMAND_PHRASE: &str = "voice_command_phrase";
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {
@@ -507,6 +513,8 @@ impl Settings {
             mcp_allow_record: flag(keys::MCP_ALLOW_RECORD, defaults.mcp_allow_record),
             mcp_allow_write: flag(keys::MCP_ALLOW_WRITE, defaults.mcp_allow_write),
             voice_check_paused: flag(keys::VOICE_CHECK_PAUSED, defaults.voice_check_paused),
+            voice_commands: flag(keys::VOICE_COMMANDS, defaults.voice_commands),
+            voice_command_phrase: text(keys::VOICE_COMMAND_PHRASE, &defaults.voice_command_phrase),
             export_folder: text("export_folder", &defaults.export_folder),
             export_meetings: flag("export_meetings", defaults.export_meetings),
             overlay_x: int("overlay_x"),
@@ -521,7 +529,7 @@ impl Settings {
         })
     }
 
-    fn pairs(&self) -> [(&'static str, String); 55] {
+    fn pairs(&self) -> [(&'static str, String); 57] {
         [
             ("chat_provider", self.chat_provider.clone()),
             ("reduce_motion", self.reduce_motion.to_string()),
@@ -611,6 +619,11 @@ impl Settings {
                 keys::VOICE_CHECK_PAUSED,
                 self.voice_check_paused.to_string(),
             ),
+            (keys::VOICE_COMMANDS, self.voice_commands.to_string()),
+            (
+                keys::VOICE_COMMAND_PHRASE,
+                self.voice_command_phrase.clone(),
+            ),
             ("export_folder", self.export_folder.clone()),
             ("export_meetings", self.export_meetings.to_string()),
             ("overlay_x", self.overlay_x.max(-1).to_string()),
@@ -625,7 +638,7 @@ impl Settings {
         ]
     }
 
-    /// Writes all 46 setting keys to `database`, normalizing bounded fields.
+    /// Writes all setting keys to `database`, normalizing bounded fields.
     pub fn save(&self, database: &Database) -> Result<()> {
         let conn = database.connection();
         for (key, value) in self.pairs() {
@@ -701,6 +714,8 @@ mod tests {
         assert_eq!(settings.speech_provider, "parakeet-local");
         assert!(!settings.auto_record_on_call);
         assert!(!settings.voice_check_paused);
+        assert!(!settings.voice_commands);
+        assert_eq!(settings.voice_command_phrase, "hey meeting");
         assert_eq!(settings.recap_prompt_general, RECAP_PROMPT_GENERAL);
         assert_eq!(settings.meeting_mode, MeetingMode::General);
         assert!(settings.export_folder.is_empty());
@@ -782,6 +797,8 @@ mod tests {
             mcp_allow_record: true,
             mcp_allow_write: true,
             voice_check_paused: true,
+            voice_commands: true,
+            voice_command_phrase: "hello orbit".into(),
             export_folder: "/tmp/meetings".into(),
             export_meetings: false,
             overlay_x: 10,

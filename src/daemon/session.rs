@@ -26,6 +26,7 @@ use super::{
     ask, calendar,
     callstate::CallReading,
     protocol::{self, event, parse},
+    voice_command::{self, Command as VoiceCommand},
     watch::Watch,
 };
 use crate::ai::providers::{
@@ -4770,8 +4771,24 @@ impl Daemon {
                         self.watch_line(g, &line.text, row.as_deref());
                         if line.channel == 0
                             && let Some(row) = row
+                            && !g.settings.voice_check_paused
+                            && let Ok(Some(sample)) = voice::load(g.db.connection())
+                            && let Some(meeting) = g.meeting_id.clone()
                         {
-                            self.voice_check(g, row, (line.start, line.end), (start, end));
+                            let command = if g.settings.voice_commands {
+                                voice_command::parse(&g.settings.voice_command_phrase, &line.text)
+                                    .map(|command| (command, row.clone(), meeting.clone()))
+                            } else {
+                                None
+                            };
+                            self.voice_check(
+                                g,
+                                (row, meeting),
+                                (line.start, line.end),
+                                (start, end),
+                                sample,
+                                command,
+                            );
                         }
                         if line.channel == 0 && g.settings.meeting_mode == MeetingMode::Interviewer
                         {
@@ -7317,15 +7334,16 @@ impl Daemon {
     }
 
     /// Check a final mic line off the audio thread; `Room` relabels the stored line `row`.
-    fn voice_check(self: &Arc<Self>, g: &Inner, row: String, span: (f64, f64), stored: (f64, f64)) {
-        if g.settings.voice_check_paused {
-            return;
-        }
-        let (Some(meeting), Ok(Some(sample)), Ok(runtime)) = (
-            g.meeting_id.clone(),
-            voice::load(g.db.connection()),
-            tokio::runtime::Handle::try_current(),
-        ) else {
+    fn voice_check(
+        self: &Arc<Self>,
+        g: &Inner,
+        (row, meeting): (String, String),
+        span: (f64, f64),
+        stored: (f64, f64),
+        sample: voice::VoiceSample,
+        command: Option<(VoiceCommand, String, String)>,
+    ) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         if Some(sample.model.as_str()) != self.model_name() {
@@ -7342,15 +7360,86 @@ impl Daemon {
             .or_default() += 1;
         let guard = CheckGuard(self.clone(), meeting.clone());
         let me = self.clone();
+        let epoch = self.send_epoch.load(Ordering::Relaxed);
         drop(runtime.spawn_blocking(move || {
             let _guard = guard;
             let Some(e) = me.embedder() else { return };
-            if voice_check::check(&*e, &sample.embedding, &heard, audio::SAMPLE_RATE)
-                == Verdict::Room
-            {
+            let score = voice_check::score(&*e, &sample.embedding, &heard, audio::SAMPLE_RATE);
+            let (verdict, command_ok) = voice_check::verdicts(score);
+            if verdict == Verdict::Room {
                 me.relabel_room(&meeting, &row, stored);
             }
+            if command_ok && let Some((command, row, meeting)) = command {
+                me.run_voice_command(command, row, meeting, epoch);
+            }
         }));
+    }
+
+    fn run_voice_command(
+        self: &Arc<Self>,
+        command: VoiceCommand,
+        row: String,
+        meeting: String,
+        epoch: u64,
+    ) {
+        let kind = match command {
+            VoiceCommand::Bookmark => {
+                if self
+                    .bookmark_set(protocol::BookmarkSet {
+                        line: row.clone(),
+                        on: true,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                "bookmark"
+            }
+            VoiceCommand::Actions => "actions",
+            VoiceCommand::Decisions => "decisions",
+            VoiceCommand::Questions => "questions",
+            VoiceCommand::Ask(text) => {
+                if self.inner.lock().meeting_id.as_deref() != Some(&meeting) {
+                    return;
+                }
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let sent = me
+                        .chat_send(
+                            protocol::ChatSend {
+                                text,
+                                bound: Some((meeting.clone(), epoch)),
+                                ..Default::default()
+                            },
+                            false,
+                        )
+                        .await;
+                    let current = {
+                        let g = me.inner.lock();
+                        g.meeting_id.as_deref() == Some(&meeting)
+                            && me.send_epoch.load(Ordering::Relaxed) == epoch
+                    };
+                    if current {
+                        me.emit(
+                            "voice.command",
+                            json!({"kind": "ask", "line": row, "meeting": meeting}),
+                        );
+                        if let Err(error) = sent {
+                            me.error(error);
+                        }
+                    }
+                });
+                return;
+            }
+        };
+        let current =
+            kind == "bookmark" || self.inner.lock().meeting_id.as_deref() == Some(&meeting);
+        if current {
+            self.emit(
+                "voice.command",
+                json!({"kind": kind, "line": row, "meeting": meeting}),
+            );
+        }
     }
 
     fn relabel_room(&self, meeting: &str, row: &str, (t0, t1): (f64, f64)) {
@@ -8718,10 +8807,11 @@ impl Daemon {
         Ok(all
             .into_iter()
             .map(|(key, value)| {
-                let typed = match value.as_str() {
-                    "true" => Value::Bool(true),
-                    "false" => Value::Bool(false),
-                    v if NUMERIC_SETTINGS.contains(&key.as_str()) => v
+                let typed = match (key.as_str(), value.as_str()) {
+                    ("voice_command_phrase", _) => value.into(),
+                    (_, "true") => Value::Bool(true),
+                    (_, "false") => Value::Bool(false),
+                    (key, v) if NUMERIC_SETTINGS.contains(&key) => v
                         .parse::<i64>()
                         .map_or_else(|_| value.clone().into(), Value::from),
                     _ => value.clone().into(),
@@ -8784,6 +8874,17 @@ impl Daemon {
         }
         if args.key == "export_folder" && !text.is_empty() && !Path::new(&text).is_absolute() {
             return Err("Choose an absolute folder.".into());
+        }
+        if args.key == "voice_commands" && text == "true" {
+            if g.settings.voice_check_paused {
+                return Err("Resume the voice check before turning on voice commands.".into());
+            }
+            let enrolled = voice::load(g.db.connection())
+                .map_err(|e| e.to_string())?
+                .is_some_and(|sample| Some(sample.model.as_str()) == self.model_name());
+            if !enrolled {
+                return Err("Enroll your voice before turning on voice commands.".into());
+            }
         }
         let before = resolve_speech(&g.settings);
         Settings::set(&g.db, &args.key, &text).map_err(|e| e.to_string())?;
@@ -15497,9 +15598,14 @@ mod command_tests {
 
     /// Recording with a fake embedder, a sample, and 3 s of mic at `level` in the ring.
     async fn voice_daemon(sample: bool, level: f32) -> Arc<Daemon> {
+        let d = voice_fixture(sample, level).await;
+        use_fake(&d, Fake);
+        d
+    }
+
+    async fn voice_fixture(sample: bool, level: f32) -> Arc<Daemon> {
         let d = daemon();
         d.handle("record.start", json!({}), None).await.unwrap();
-        use_fake(&d, Fake);
         if sample {
             let g = d.inner.lock();
             voice::save(
@@ -15517,6 +15623,306 @@ mod command_tests {
             .ring
             .push_interleaved(&vec![level; 2 * 16_000 * 3]);
         d
+    }
+
+    async fn wake_cmd_fixture(sample: bool, level: f32) -> Arc<Daemon> {
+        let d = voice_daemon(sample, level).await;
+        d.inner.lock().settings.voice_commands = true;
+        d
+    }
+
+    fn voice_command_events(rx: &mut broadcast::Receiver<Value>) -> Vec<Value> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|e| e["event"] == "voice.command")
+            .collect()
+    }
+
+    async fn command_line(d: &Arc<Daemon>, line: LiveEvent) -> (String, String) {
+        let meeting = d.inner.lock().meeting_id.clone().unwrap();
+        d.inject_live(line);
+        d.settle_checks(&meeting).await;
+        let row = d
+            .inner
+            .lock()
+            .transcript
+            .last()
+            .unwrap()
+            .id
+            .clone()
+            .unwrap();
+        (meeting, row)
+    }
+
+    fn command_bookmarks(d: &Daemon, meeting: &str) -> HashSet<String> {
+        meetings::bookmarked_ids(d.inner.lock().db.connection(), meeting).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_loud_mic_bookmarks_its_own_line() {
+        let d = wake_cmd_fixture(true, 0.8).await;
+        let mut rx = d.subscribe();
+        let (meeting, row) = command_line(&d, mic_line("Hey meeting, bookmark!", 0.0)).await;
+        assert_eq!(
+            command_bookmarks(&d, &meeting),
+            HashSet::from([row.clone()])
+        );
+        assert_eq!(
+            voice_command_events(&mut rx),
+            [json!({
+                "event": "voice.command", "kind": "bookmark", "line": row, "meeting": meeting,
+            })]
+        );
+    }
+
+    async fn assert_no_wake_bookmark(d: &Arc<Daemon>, line: LiveEvent) -> String {
+        let mut rx = d.subscribe();
+        let (meeting, _) = command_line(d, line).await;
+        assert!(command_bookmarks(d, &meeting).is_empty());
+        assert!(voice_command_events(&mut rx).is_empty());
+        meeting
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_quiet_mic_does_nothing() {
+        let d = wake_cmd_fixture(true, 0.2).await;
+        let meeting = assert_no_wake_bookmark(&d, mic_line("Hey meeting, bookmark", 0.0)).await;
+        let lines = meetings::lines(d.inner.lock().db.connection(), &meeting).unwrap();
+        assert_eq!(lines[0].who, "room");
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_channel_one_does_nothing() {
+        let d = wake_cmd_fixture(true, 0.8).await;
+        let LiveEvent::Transcript(mut line) = mic_line("Hey meeting, bookmark", 0.0) else {
+            unreachable!();
+        };
+        line.channel = 1;
+        assert_no_wake_bookmark(&d, LiveEvent::Transcript(line)).await;
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_setting_off_does_nothing() {
+        let d = voice_daemon(true, 0.8).await;
+        assert_no_wake_bookmark(&d, mic_line("Hey meeting, bookmark", 0.0)).await;
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_without_sample_does_nothing() {
+        let d = wake_cmd_fixture(false, 0.8).await;
+        assert_no_wake_bookmark(&d, mic_line("Hey meeting, bookmark", 0.0)).await;
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_when_paused_does_nothing() {
+        let d = wake_cmd_fixture(true, 0.8).await;
+        d.inner.lock().settings.voice_check_paused = true;
+        assert_no_wake_bookmark(&d, mic_line("Hey meeting, bookmark", 0.0)).await;
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_without_span_does_nothing() {
+        let d = wake_cmd_fixture(true, 0.8).await;
+        assert_no_wake_bookmark(&d, mic_line("Hey meeting, bookmark", 4.0)).await;
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_without_embedder_does_nothing() {
+        let d = voice_fixture(true, 0.8).await;
+        // A sample still matches the configured model name when its embedder fails to load.
+        d.voice.name.set("m.onnx".into()).unwrap();
+        d.inner.lock().settings.voice_commands = true;
+        assert_no_wake_bookmark(&d, mic_line("Hey meeting, bookmark", 0.0)).await;
+        assert!(d.voice.failed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_between_thresholds_stays_mine_without_a_command() {
+        let d = wake_cmd_fixture(true, 0.8).await;
+        voice::save(
+            d.inner.lock().db.connection(),
+            &voice::VoiceSample {
+                embedding: vec![0.25, 0.9375_f32.sqrt()],
+                model: "m.onnx".into(),
+                created: 1,
+            },
+        )
+        .unwrap();
+        let meeting = assert_no_wake_bookmark(&d, mic_line("Hey meeting, bookmark", 0.0)).await;
+        let lines = meetings::lines(d.inner.lock().db.connection(), &meeting).unwrap();
+        assert_eq!(lines[0].who, "me");
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_each_item_kind_emits_once() {
+        let d = wake_cmd_fixture(true, 0.8).await;
+        let mut rx = d.subscribe();
+        for kind in ["actions", "decisions", "questions"] {
+            let (meeting, row) =
+                command_line(&d, mic_line(&format!("Hey meeting, {kind}"), 0.0)).await;
+            assert_eq!(
+                voice_command_events(&mut rx),
+                [json!({
+                    "event": "voice.command", "kind": kind, "line": row, "meeting": meeting,
+                })]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_ask_emits_once_and_sends_the_question() {
+        let d = wake_cmd_fixture(true, 0.8).await;
+        let request = reply_test_provider(
+            &d,
+            "where are the rockets",
+            "At the hangar.",
+            Duration::ZERO,
+        )
+        .await;
+        let mut rx = d.subscribe();
+        let (meeting, row) =
+            command_line(&d, mic_line("Hey meeting, Where are the rockets?", 0.0)).await;
+        let event = wait_for_event(&mut rx, "voice.command").await;
+        assert_eq!(
+            event,
+            json!({
+                "event": "voice.command", "kind": "ask", "line": row, "meeting": meeting,
+            })
+        );
+        assert!(
+            sent_request(request)
+                .await
+                .contains("where are the rockets")
+        );
+        assert!(voice_command_events(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_verdict_after_switch_drops_ask_and_items_but_bookmarks() {
+        struct HeldVoice(Mutex<std::sync::mpsc::Receiver<()>>);
+        impl Embedder for HeldVoice {
+            fn embed(&self, samples: &[f32]) -> Option<Vec<f32>> {
+                self.0.lock().recv().ok()?;
+                Fake.embed(samples)
+            }
+        }
+        let d = voice_fixture(true, 0.8).await;
+        let (release, wait) = std::sync::mpsc::channel();
+        use_fake(&d, HeldVoice(Mutex::new(wait)));
+        d.inner.lock().settings.voice_commands = true;
+        let mut rx = d.subscribe();
+        let meeting = d.inner.lock().meeting_id.clone().unwrap();
+        for text in [
+            "actions",
+            "decisions",
+            "questions",
+            "Where are the rockets",
+            "bookmark",
+        ] {
+            d.inject_live(mic_line(&format!("Hey meeting, {text}"), 0.0));
+        }
+        let row = {
+            let mut g = d.inner.lock();
+            let row = g.transcript.last().unwrap().id.clone().unwrap();
+            d.reset_session(&mut g);
+            g.meeting_id = Some("other".into());
+            row
+        };
+        for _ in 0..5 {
+            release.send(()).unwrap();
+        }
+        d.settle_checks(&meeting).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            command_bookmarks(&d, &meeting),
+            HashSet::from([row.clone()])
+        );
+        assert_eq!(
+            voice_command_events(&mut rx),
+            [json!({
+                "event": "voice.command", "kind": "bookmark", "line": row, "meeting": meeting,
+            })]
+        );
+        assert!(d.inner.lock().conversation.messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_switch_after_verdict_before_begin_send_drops_ask() {
+        let d = wake_cmd_fixture(true, 0.8).await;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/test", listener.local_addr().unwrap());
+        let provider = local_custom(&d, "lm-studio", &url).await;
+        {
+            let mut g = d.inner.lock();
+            g.settings.chat_provider = provider;
+            g.settings.use_image_on_send = true;
+            g.settings.capture_delay_seconds = 0;
+        }
+        let daemon = Arc::downgrade(&d);
+        let switched = Arc::new(tokio::sync::Notify::new());
+        let ready = switched.clone();
+        *d.chat_capture.lock() = Some(Box::new(move || {
+            let d = daemon.upgrade().unwrap();
+            // A finished meeting can cease being active without changing the send epoch.
+            d.inner.lock().meeting_id = Some("other".into());
+            ready.notify_one();
+            Err("No image.".into())
+        }));
+        let mut rx = d.subscribe();
+        command_line(&d, mic_line("Hey meeting, where are the rockets?", 0.0)).await;
+        tokio::time::timeout(Duration::from_secs(3), switched.notified())
+            .await
+            .expect("Ask never reached pre-send capture");
+        assert!(voice_command_events(&mut rx).is_empty());
+        assert!(d.inner.lock().conversation.messages().is_empty());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_cmd_settings_require_unpaused_enrollment() {
+        let enable = json!({"key": "voice_commands", "value": true});
+        let d = voice_daemon(false, 0.8).await;
+        assert!(
+            d.handle("settings.set", enable.clone(), None)
+                .await
+                .unwrap_err()
+                .contains("Enroll")
+        );
+        let d = voice_daemon(true, 0.8).await;
+        d.handle(
+            "settings.set",
+            json!({"key": "voice_check_paused", "value": true}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            d.handle("settings.set", enable.clone(), None)
+                .await
+                .unwrap_err()
+                .contains("Resume")
+        );
+        d.handle(
+            "settings.set",
+            json!({"key": "voice_check_paused", "value": false}),
+            None,
+        )
+        .await
+        .unwrap();
+        d.handle("settings.set", enable, None).await.unwrap();
+        assert!(d.inner.lock().settings.voice_commands);
+        d.handle(
+            "settings.set",
+            json!({"key": "voice_command_phrase", "value": "true"}),
+            None,
+        )
+        .await
+        .unwrap();
+        let settings = d.handle("settings.get", json!({}), None).await.unwrap();
+        assert_eq!(settings["voice_command_phrase"], json!("true"));
     }
 
     async fn relabelled(rx: &mut broadcast::Receiver<Value>) -> bool {

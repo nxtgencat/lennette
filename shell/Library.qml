@@ -2207,6 +2207,7 @@ Item {
                     // #154: an on switch that cannot work yet says why.
                     text: root.client.lockedLabel(srow.modelData.key, root.labelOverrides[srow.modelData.key] || srow.modelData.label || srow.modelData.key)
                         + (srow.modelData.key === "gmail_drafts" && srow.modelData.value === true && root.client.state.gmail_drafts_ready !== true ? " — gog is not installed or not signed in" : "")
+                        + (srow.modelData.key === "voice_commands" ? ". Commands need about 1.5 seconds of clear speech. In testing, about 1 in 20 commands from the enrolled speaker were missed." : "")
                     color: Commons.Color.popups.text
                     font.pixelSize: root.theme.body
                 }
