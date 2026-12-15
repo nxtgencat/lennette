@@ -976,6 +976,55 @@ fn series_summary(s: items::SeriesRecord) -> Value {
     json!({"id":s.id,"name":s.name})
 }
 
+fn speaker_stats(
+    lines: &[(String, Option<i64>, f64, f64)],
+    names: &BTreeMap<String, String>,
+) -> Vec<Value> {
+    struct Stat {
+        label: String,
+        seconds: f64,
+        turns: usize,
+    }
+    let mut stats: BTreeMap<String, Stat> = BTreeMap::new();
+    let mut prev_key: Option<String> = None;
+    for (who, speaker, t0, t1) in lines {
+        let key = match who.as_str() {
+            "me" | "room" => who.clone(),
+            _ => match speaker {
+                Some(s) => s.to_string(),
+                None => "them".to_owned(),
+            },
+        };
+        let is_new_turn = prev_key.as_deref() != Some(key.as_str());
+        let entry = stats.entry(key.clone()).or_insert_with(|| Stat {
+            label: meetings::label(names, who, *speaker),
+            seconds: 0.0,
+            turns: 0,
+        });
+        entry.seconds += (t1 - t0).max(0.0);
+        if is_new_turn {
+            entry.turns += 1;
+            prev_key = Some(key);
+        }
+    }
+    let mut out: Vec<(String, Stat)> = stats.into_iter().collect();
+    out.sort_by(|a, b| {
+        b.1.seconds
+            .total_cmp(&a.1.seconds)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out.into_iter()
+        .map(|(key, s)| {
+            json!({
+                "label": s.label,
+                "speaker_key": key,
+                "seconds": s.seconds,
+                "turns": s.turns,
+            })
+        })
+        .collect()
+}
+
 fn series_name(c: &rusqlite::Connection, title: &str) -> db::Result<String> {
     let names: HashSet<_> = items::series_list(c)?.into_iter().map(|s| s.name).collect();
     let title = title.trim();
@@ -8075,6 +8124,18 @@ impl Daemon {
             .collect())
     }
 
+    fn meetings_speaker_stats(&self, meeting: &str) -> Result<Value, String> {
+        let g = self.inner.lock();
+        let c = g.db.connection();
+        let names = meetings::speaker_names(c, meeting).map_err(|e| e.to_string())?;
+        let lines: Vec<_> = meetings::lines(c, meeting)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|l| (l.who, l.speaker, l.start_time, l.end_time))
+            .collect();
+        Ok(Value::Array(speaker_stats(&lines, &names)))
+    }
+
     /// A meeting whose excerpts may go to a provider: not a local-only interview, and its privacy
     /// decided as shareable (#132). Applied before any ranking or limit.
     fn askable(&self, g: &Inner, hidden: &HashSet<String>, id: &str) -> bool {
@@ -10521,6 +10582,9 @@ impl Daemon {
             }
             "session.list" => self.session_list(false),
             "meetings.search" => self.meetings_search(parse(args)?),
+            "meetings.speaker_stats" => {
+                self.meetings_speaker_stats(&parse::<protocol::MeetingArg>(args)?.meeting)
+            }
             "project.search" | "project.read" => self.project_tool(cmd, args).await,
             "meetings.ask" => self.meetings_ask(parse(args)?).await,
             "session.delete.preview" | "candidates.delete.preview" => {
@@ -17713,6 +17777,72 @@ cat "$0.json"
                 .unwrap()
                 .iter()
                 .any(|v| v["id"] == json!(a) && v["started_at"].is_string())
+        );
+    }
+
+    #[test]
+    fn speaker_stats_merges_runs_and_keeps_me_and_room_apart() {
+        let mut names = BTreeMap::new();
+        names.insert("0".into(), "Robin".into());
+        let lines = vec![
+            ("me".into(), None, 0.0, 2.0),
+            ("me".into(), None, 2.5, 4.0),
+            ("room".into(), None, 4.5, 6.0),
+            ("them".into(), Some(0), 6.0, 10.0),
+            ("me".into(), None, 10.5, 11.5),
+            ("them".into(), None, 12.0, 14.0),
+        ];
+        let stats = speaker_stats(&lines, &names);
+        assert_eq!(stats.len(), 4);
+        assert_eq!(stats[0]["speaker_key"], "me");
+        assert_eq!(stats[0]["label"], "You");
+        assert_eq!(stats[0]["seconds"], 4.5);
+        assert_eq!(stats[0]["turns"], 2);
+        assert_eq!(stats[1]["speaker_key"], "0");
+        assert_eq!(stats[1]["label"], "Robin");
+        assert_eq!(stats[1]["seconds"], 4.0);
+        assert_eq!(stats[1]["turns"], 1);
+        assert_eq!(stats[2]["speaker_key"], "them");
+        assert_eq!(stats[2]["label"], "Them");
+        assert_eq!(stats[2]["seconds"], 2.0);
+        assert_eq!(stats[2]["turns"], 1);
+        assert_eq!(stats[3]["speaker_key"], "room");
+        assert_eq!(stats[3]["label"], "Someone in the room");
+        assert_eq!(stats[3]["seconds"], 1.5);
+        assert_eq!(stats[3]["turns"], 1);
+    }
+
+    #[tokio::test]
+    async fn meetings_speaker_stats_reads_stored_meeting() {
+        let d = daemon();
+        let meeting = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let m = meetings::start(c, "Weekly sync", "", "en", None, Default::default()).unwrap();
+            meetings::add_line(c, &m, "me", None, "Hello team.", 0.0, 1.5).unwrap();
+            meetings::add_line(c, &m, "me", None, "Ready to start.", 1.5, 3.0).unwrap();
+            meetings::add_line(c, &m, "room", None, "Sounds good.", 3.5, 5.0).unwrap();
+            meetings::add_line(c, &m, "them", Some(0), "First item is ready.", 5.0, 10.0).unwrap();
+            meetings::name_speaker(c, &m, "0", "Alex").unwrap();
+            m
+        };
+        let stats = d
+            .handle("meetings.speaker_stats", json!({"meeting": meeting}), None)
+            .await
+            .unwrap();
+        let rows = stats.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0],
+            json!({"label": "Alex", "speaker_key": "0", "seconds": 5.0, "turns": 1})
+        );
+        assert_eq!(
+            rows[1],
+            json!({"label": "You", "speaker_key": "me", "seconds": 3.0, "turns": 1})
+        );
+        assert_eq!(
+            rows[2],
+            json!({"label": "Someone in the room", "speaker_key": "room", "seconds": 1.5, "turns": 1})
         );
     }
 
