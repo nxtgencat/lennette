@@ -1154,7 +1154,7 @@ fn visible_follow_ups(generated: &[String]) -> Vec<String> {
     out
 }
 
-/// Try each provider in turn; only a CLI failure before any text was streamed moves on.
+/// Try the next provider on eligible errors before any text was streamed.
 async fn try_chain<'a, Fut>(
     chain: &'a [ProviderConfig],
     streamed: &AtomicBool,
@@ -1166,9 +1166,9 @@ where
     let mut result = Ok(String::new());
     for (i, config) in chain.iter().enumerate() {
         result = attempt(i, config).await;
-        let spawn_failed =
-            matches!(result, Err(engine::ChatError::Cli(_))) && !streamed.load(Ordering::Relaxed);
-        if !spawn_failed {
+        let moves_on = result.as_ref().err().is_some_and(engine::moves_on)
+            && !streamed.load(Ordering::Relaxed);
+        if !moves_on {
             break;
         }
     }
@@ -11660,7 +11660,25 @@ mod routing_tests {
     }
 
     #[tokio::test]
-    async fn the_chain_stops_after_text_streamed_or_on_a_non_cli_error() {
+    async fn the_chain_moves_on_after_a_429_before_streaming() {
+        let chain = ["a", "b"].map(cli_config);
+        let streamed = AtomicBool::new(false);
+        let result = try_chain(&chain, &streamed, |i, _| async move {
+            if i == 0 {
+                Err(engine::ChatError::Status {
+                    status: 429,
+                    message: "rate limited".into(),
+                })
+            } else {
+                Ok("answer".into())
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "answer");
+    }
+
+    #[tokio::test]
+    async fn the_chain_stops_after_text_streamed_or_on_a_400() {
         let chain: Vec<_> = ["a", "b", "c"].map(cli_config).to_vec();
         let streamed = AtomicBool::new(true);
         let calls = std::cell::Cell::new(0);
@@ -11674,7 +11692,12 @@ mod routing_tests {
         calls.set(0);
         let result = try_chain(&chain, &streamed, |_, _| {
             calls.set(calls.get() + 1);
-            async { Err(engine::ChatError::Protocol("bad".into())) }
+            async {
+                Err(engine::ChatError::Status {
+                    status: 400,
+                    message: "bad request".into(),
+                })
+            }
         })
         .await;
         assert!(result.is_err() && calls.get() == 1);
